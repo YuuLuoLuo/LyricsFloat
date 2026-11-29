@@ -29,7 +29,9 @@ import {
   downloadUpdate,
   exportLog,
   gameForeground,
+  gameListProcesses,
   gameSetMarked,
+  pickExePath,
   listenUpdateProgress,
   updateReady,
   lyricOutDir,
@@ -1042,6 +1044,51 @@ async function refreshForeground(): Promise<void> {
   fg.value = await gameForeground()
 }
 
+/** 下拉列表里的候选：当前有可见窗口的程序 */
+const procs = ref<ForegroundInfo[]>([])
+/** 下拉框选中的路径；'' = 没选，'__browse' 是"从文件选择" */
+const procPick = ref('')
+
+async function refreshProcs(): Promise<void> {
+  if (!isTauri) return
+  procs.value = await gameListProcesses()
+}
+
+/** 把一组程序加进标记列表（已存在的跳过） */
+function addMarked(list: { path: string; name: string }[]): number {
+  let added = 0
+  for (const it of list) {
+    if (settings.game.marked.some((g) => samePath(g.path, it.path))) continue
+    settings.game.marked.push({ path: it.path, name: it.name, hide: false })
+    added += 1
+  }
+  if (added) {
+    saveSettings()
+    pushGameMarked()
+  }
+  return added
+}
+
+/** 下拉框：选中程序 → 加入列表；选中"从文件选择" → 弹选择器 */
+async function addFromList(): Promise<void> {
+  const v = procPick.value
+  procPick.value = ''
+  if (!v) return
+  if (v === '__browse') {
+    if (!isTauri) {
+      say('浏览器预览里没有文件选择器')
+      return
+    }
+    const path = await pickExePath()
+    if (!path) return
+    say(addMarked([{ path, name: shortName(path) }]) ? `已添加：${shortName(path)}` : '这个程序已经在列表里了')
+    return
+  }
+  const hit = procs.value.find((p) => p.path === v)
+  if (!hit) return
+  say(addMarked([{ path: hit.path, name: hit.name }]) ? `已添加：${hit.name}` : '这个程序已经在列表里了')
+}
+
 /** 当前前台程序在标记列表里的那一项（没有就 null） */
 const markedCurrent = computed(() => {
   const cur = fg.value
@@ -1126,7 +1173,11 @@ watch(
     }
     if (v === 'game') {
       void refreshForeground()
-      fgTimer = window.setInterval(() => void refreshForeground(), 1000)
+      void refreshProcs()
+      fgTimer = window.setInterval(() => {
+        void refreshForeground()
+        void refreshProcs()
+      }, 2000)
     }
     if (v !== 'lyrics') return
     void refreshPlayers()
@@ -1669,10 +1720,7 @@ onBeforeUnmount(() => {
           <!-- ---------------------------------------------------- 游戏模式 -->
           <section v-show="tab === 'game'">
             <h3>游戏模式 <em class="betatag">BETA</em></h3>
-            <p class="hint">
-              测试功能，可能出现问题。每隔一秒看一眼前台窗口，命中下面标记的程序时才生效；
-              切走或退出游戏后立刻恢复原来的设置，标记会一直保留。
-            </p>
+            <p class="hint">测试功能，可能出现问题。</p>
 
             <div class="row">
               <span class="lbl">当前前台</span>
@@ -1685,6 +1733,20 @@ onBeforeUnmount(() => {
             </div>
             <p class="hint">
               显示的是"切到本设置页之前"的那个程序 —— 本软件自己的窗口会被忽略。
+            </p>
+
+            <div class="row">
+              <span class="lbl">添加程序</span>
+              <select v-model="procPick" class="sel" @change="addFromList">
+                <option value="">从列表里选一个…</option>
+                <option v-for="p in procs" :key="p.path" :value="p.path">
+                  {{ p.name }}
+                </option>
+                <option value="__browse">从文件选择…</option>
+              </select>
+            </div>
+            <p class="hint">
+              列表只收当前有窗口的程序；选「从文件选择…」可以手动指定 exe。
             </p>
 
             <h3>已标记的程序</h3>
@@ -1702,35 +1764,47 @@ onBeforeUnmount(() => {
                 <button class="rowdel" @click="removeMarked(g.path)">删除</button>
               </div>
             </div>
-            <p v-else class="hint">还没有标记任何程序。开着一个游戏（或任何不想被打扰的软件）时再来这一页。</p>
+            <p v-else class="hint">还没有标记任何程序。</p>
 
-            <h3>命中时的行为</h3>
+            <h3>行为</h3>
             <div class="swrow">
-              <label class="switch">
+              <label class="switch" :class="{ off: settings.behavior.locked }">
                 <span>自动锁定</span>
-                <input v-model="settings.game.autoLock" type="checkbox" />
+                <input
+                  v-model="settings.game.autoLock"
+                  type="checkbox"
+                  :disabled="settings.behavior.locked"
+                />
                 <i></i>
               </label>
-              <label class="switch">
+              <label class="switch" :class="{ off: !settings.glass.always }">
                 <span>隐藏背景</span>
-                <input v-model="settings.game.hideBg" type="checkbox" />
+                <input
+                  v-model="settings.game.hideBg"
+                  type="checkbox"
+                  :disabled="!settings.glass.always"
+                />
                 <i></i>
               </label>
             </div>
             <div class="swrow">
-              <label class="switch">
+              <label class="switch" :class="{ off: !settings.media.show }">
                 <span>禁用媒体控件</span>
-                <input v-model="settings.game.disableMedia" type="checkbox" />
+                <input
+                  v-model="settings.game.disableMedia"
+                  type="checkbox"
+                  :disabled="!settings.media.show"
+                />
                 <i></i>
               </label>
               <label class="switch">
-                <span>独立不透明度</span>
+                <span>词板不透明度</span>
                 <input v-model="settings.game.opacityOn" type="checkbox" />
                 <i></i>
               </label>
             </div>
-            <div class="row">
-              <span class="lbl">不透明度</span>
+            <div v-if="settings.game.opacityOn" class="row">
+              <span class="lbl"></span>
               <input
                 v-model.number="settings.game.opacity"
                 class="range"
@@ -1738,12 +1812,12 @@ onBeforeUnmount(() => {
                 min="1"
                 max="255"
                 step="1"
-                :disabled="!settings.game.opacityOn"
               />
               <span class="val">{{ settings.game.opacity }}</span>
             </div>
             <p class="hint">
-              勾上「关闭词板」的程序在前台时，词板整个收起；其余几项对上面列表里的所有程序生效。
+              「自动锁定」只在没开「锁定词板」时有效，「隐藏背景」只在开了「背景常显」时有效；
+              勾了「关闭词板」的程序在前台时，词板整个收起。
             </p>
           </section>
 
@@ -2515,7 +2589,9 @@ onBeforeUnmount(() => {
 
 .nav button {
   height: 32px;
-  padding: 0 11px;
+  padding: 0 8px;
+  /* BETA 角标必须和名字同一行：换行会把整行高度撑开、和邻居错开 */
+  white-space: nowrap;
   border: none;
   border-radius: 7px;
   background: transparent;
@@ -2703,6 +2779,27 @@ section > h3:first-child {
 
 .txt:focus {
   border-color: rgba(127, 212, 255, 0.45);
+}
+
+/* 游戏模式的程序下拉 */
+.sel {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.8);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  cursor: pointer;
+}
+
+.sel option {
+  background: #1c1c22;
+  color: #e8e8ec;
 }
 
 .dlbox {
@@ -3456,6 +3553,12 @@ section > h3:first-child {
   opacity: 0.45;
   cursor: default;
   pointer-events: none;
+}
+
+/* 当前基础设置已经覆盖了这一项（比如早就锁上了），开关置灰 */
+.switch.off {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .switch {

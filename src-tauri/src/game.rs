@@ -85,6 +85,17 @@ pub fn game_foreground() -> Option<ForegroundInfo> {
     }
 }
 
+/// 当前有可见窗口的程序（去重，按文件名排序）。设置页下拉列表用。
+///
+/// 只收「可见 + 有标题」的顶层窗口：托盘宿主、隐藏消息窗一大堆，
+/// 全列出来用户反而找不到要标记的那个。
+#[tauri::command]
+pub async fn game_list_processes() -> Vec<ForegroundInfo> {
+    tauri::async_runtime::spawn_blocking(visible_processes)
+        .await
+        .unwrap_or_default()
+}
+
 /// 开始盯前台窗口。900ms 一次：人眼能接受，CPU 开销可以忽略。
 pub fn spawn(app: AppHandle) {
     std::thread::spawn(move || {
@@ -151,19 +162,16 @@ fn off() -> GameEvent {
 }
 
 #[cfg(windows)]
-fn foreground_app() -> Option<ForegroundInfo> {
+fn app_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<ForegroundInfo> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
 
     unsafe {
-        let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() {
             return None;
         }
@@ -202,6 +210,52 @@ fn foreground_app() -> Option<ForegroundInfo> {
             .to_string();
         Some(ForegroundInfo { path, name, title })
     }
+}
+
+#[cfg(windows)]
+fn foreground_app() -> Option<ForegroundInfo> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    app_of_window(unsafe { GetForegroundWindow() })
+}
+
+#[cfg(windows)]
+fn visible_processes() -> Vec<ForegroundInfo> {
+    use std::collections::HashSet;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() && unsafe { GetWindowTextLengthW(hwnd) } > 0 {
+            list.push(hwnd);
+        }
+        TRUE
+    }
+
+    let mut hwnds: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut _ as isize));
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<ForegroundInfo> = Vec::new();
+    for h in hwnds {
+        let Some(info) = app_of_window(h) else { continue };
+        // 本软件自己不给标记（标了也没意义），同名进程只留一条
+        if is_self(&info.path) || !seen.insert(lower(&info.path)) {
+            continue;
+        }
+        out.push(info);
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out
+}
+
+#[cfg(not(windows))]
+fn visible_processes() -> Vec<ForegroundInfo> {
+    Vec::new()
 }
 
 #[cfg(not(windows))]

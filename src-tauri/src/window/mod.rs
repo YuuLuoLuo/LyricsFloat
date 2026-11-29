@@ -252,6 +252,16 @@ pub fn set_glass_color(app: AppHandle, tint: String, alpha: f64) {
     }
 }
 
+/// 整窗不透明度（游戏模式的「词板不透明度」，1~255）。
+///
+/// 走窗口 alpha 而不是 CSS opacity：词板开着「背景常显」时底下是系统亚克力，
+/// CSS 只能让玻璃层更透，露出来的还是那块亚克力 —— 看起来反而更实。
+#[tauri::command]
+pub fn set_board_alpha(app: AppHandle, alpha: u8) {
+    let Some(win) = board(&app) else { return };
+    effects::set_board_alpha(&win, alpha);
+}
+
 /// 尺寸 + 玻璃色，一次性下发。设置页拖滑块时高频调用。
 #[tauri::command]
 pub fn apply_board(app: AppHandle, width: f64, height: f64, tint: String, alpha: f64) {

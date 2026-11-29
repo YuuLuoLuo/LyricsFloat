@@ -50,6 +50,7 @@ pub fn run() {
             window::set_board_parked,
             window::set_glass_always,
             window::set_glass_color,
+            window::set_board_alpha,
             window::set_media_clickable,
             window::set_media_rects,
             about::app_version,
@@ -94,6 +95,8 @@ pub fn run() {
             game::game_set_marked,
             game::game_is_on,
             game::game_foreground,
+            game::game_list_processes,
+            settings_io::pick_exe_path,
         ])
         .setup(|app| {
             // 先判断上次有没有正常退出，再开始写这一轮的日志

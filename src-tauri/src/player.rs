@@ -419,71 +419,88 @@ where
     f(&session)
 }
 
+/// 四个媒体命令都必须走 `spawn_blocking`。
+///
+/// 它们是同步的 `#[tauri::command]` 时跑在**主线程**上，而 `op.get()` 是阻塞等待
+/// WinRT 异步操作完成 —— 播放器慢一点（有的要一两秒）整个窗口就跟着冻住：
+/// 不重绘、不响应点击，只有播放器那边真的切了。用户看到的就是
+/// "点了暂停，词板卡住不动，但歌确实暂停了"。
+async fn run_ctl<F>(f: F) -> bool
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f).await.unwrap_or(false)
+}
+
 /// 播放 / 暂停切换
 #[tauri::command]
-pub fn media_toggle() -> bool {
-    #[cfg(windows)]
-    {
-        with_session(|s| {
-            s.TryTogglePlayPauseAsync()
-                .and_then(|op| op.get())
-                .unwrap_or(false)
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+pub async fn media_toggle() -> bool {
+    run_ctl(|| {
+        #[cfg(windows)]
+        {
+            with_session(|s| {
+                s.TryTogglePlayPauseAsync()
+                    .and_then(|op| op.get())
+                    .unwrap_or(false)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn media_next() -> bool {
-    #[cfg(windows)]
-    {
-        with_session(|s| {
-            s.TrySkipNextAsync()
-                .and_then(|op| op.get())
-                .unwrap_or(false)
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+pub async fn media_next() -> bool {
+    run_ctl(|| {
+        #[cfg(windows)]
+        {
+            with_session(|s| s.TrySkipNextAsync().and_then(|op| op.get()).unwrap_or(false))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn media_prev() -> bool {
-    #[cfg(windows)]
-    {
-        with_session(|s| {
-            s.TrySkipPreviousAsync()
-                .and_then(|op| op.get())
-                .unwrap_or(false)
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+pub async fn media_prev() -> bool {
+    run_ctl(|| {
+        #[cfg(windows)]
+        {
+            with_session(|s| s.TrySkipPreviousAsync().and_then(|op| op.get()).unwrap_or(false))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+    .await
 }
 
 /// 跳转到指定进度（秒）。SMTC 要的是 100ns 单位的 tick。
 #[tauri::command]
-pub fn media_seek(position: f64) -> bool {
-    #[cfg(windows)]
-    {
-        let ticks = (position.max(0.0) * 10_000_000.0).round() as i64;
-        with_session(|s| {
-            s.TryChangePlaybackPositionAsync(ticks)
-                .and_then(|op| op.get())
-                .unwrap_or(false)
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+pub async fn media_seek(position: f64) -> bool {
+    run_ctl(move || {
+        #[cfg(windows)]
+        {
+            let ticks = (position.max(0.0) * 10_000_000.0).round() as i64;
+            with_session(|s| {
+                s.TryChangePlaybackPositionAsync(ticks)
+                    .and_then(|op| op.get())
+                    .unwrap_or(false)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+    .await
 }
 
 #[tauri::command]

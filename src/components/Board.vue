@@ -12,6 +12,7 @@ import {
   savePosition,
   onMoved,
   setLocked,
+  setBoardAlpha,
   setGlassColor,
   setMediaClickable,
   setMediaRects,
@@ -33,15 +34,20 @@ const glassTint = computed(() => {
  */
 const gameOn = computed(() => runtime.gameOn)
 const glassAlways = computed(() => settings.glass.always && !(gameOn.value && settings.game.hideBg))
-const glassAlpha = computed(() => {
-  if (gameOn.value && settings.game.opacityOn) {
-    return Math.min(255, Math.max(1, settings.game.opacity)) / 255
-  }
-  return settings.glass.alpha
-})
+/**
+ * 整窗不透明度：游戏模式开着「词板不透明度」时用它，否则 255。
+ *
+ * 走窗口 alpha 而不是 CSS opacity —— 词板开着「背景常显」时底下是系统亚克力，
+ * CSS 只会让玻璃层更透、露出那块亚克力，看着反而更实。
+ */
+const boardAlpha = computed(() =>
+  gameOn.value && settings.game.opacityOn
+    ? Math.min(255, Math.max(1, settings.game.opacity))
+    : 255,
+)
 
 const glassStyle = computed(() => ({
-  background: `rgba(${hexToRgb(glassTint.value)}, ${glassAlpha.value})`,
+  background: `rgba(${hexToRgb(glassTint.value)}, ${settings.glass.alpha})`,
 }))
 
 /**
@@ -50,11 +56,16 @@ const glassStyle = computed(() => ({
  * 换歌时（取色变了）会闪一下。
  */
 watch(
-  () => [glassTint.value, glassAlpha.value] as const,
+  () => [glassTint.value, settings.glass.alpha] as const,
   ([tint, alpha]) => {
     if (isTauri) void setGlassColor(tint, alpha)
   },
 )
+
+// 游戏模式的整窗不透明度：进/出游戏、拖滑块都要重新下发
+watch(boardAlpha, (a) => {
+  if (isTauri) void setBoardAlpha(a)
+})
 
 function hexToRgb(hex: string): string {
   const h = hex.replace('#', '')
@@ -194,6 +205,7 @@ onMounted(async () => {
   if (!isTauri) return
   // 窗口尺寸以 settings 为准，挂载时对齐一次
   void applyBoard(settings)
+  void setBoardAlpha(boardAlpha.value)
   offMoved = await onMoved(() => {
     if (saveTimer) clearTimeout(saveTimer)
     saveTimer = setTimeout(() => void savePosition(), 500)

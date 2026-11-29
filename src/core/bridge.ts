@@ -490,6 +490,11 @@ export async function setGlassColor(tint: string, alpha: number): Promise<void> 
   await call('set_glass_color', { tint, alpha })
 }
 
+/** 整窗不透明度 1~255（游戏模式用）。255 = 恢复完全不透明 */
+export async function setBoardAlpha(alpha: number): Promise<void> {
+  await call('set_board_alpha', { alpha })
+}
+
 /* --------------------------------------------------------------- 媒体控制 */
 
 /** 播放 / 暂停。返回播放器是否真的接受了这次操作 */
@@ -677,6 +682,16 @@ export function gameSetMarked(marked: string[], hide: string[]): Promise<void> {
 /** 当前前台窗口属于哪个程序；拿不到时返回 null */
 export function gameForeground(): Promise<ForegroundInfo | null> {
   return call<ForegroundInfo | null>('game_foreground') as Promise<ForegroundInfo | null>
+}
+
+/** 当前有可见窗口的程序（下拉列表用） */
+export function gameListProcesses(): Promise<ForegroundInfo[]> {
+  return call<ForegroundInfo[]>('game_list_processes').then((v) => v ?? [])
+}
+
+/** 打开文件对话框选一个 exe；取消时返回空串 */
+export async function pickExePath(): Promise<string> {
+  return (await call<string | null>('pick_exe_path')) ?? ''
 }
 
 export function gameIsOn(): Promise<boolean> {

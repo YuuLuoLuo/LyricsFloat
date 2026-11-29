@@ -16,7 +16,33 @@
 //!   偶尔冒出来的标题文字）；
 //! - 亚克力背板跟着窗口区域一起被裁，四角不会出现对不齐的直角。
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use tauri::WebviewWindow;
+
+/// 词板窗口期望的 alpha（255 = 完全不透明）。游戏模式的「词板不透明度」写这里。
+///
+/// 为什么要一个全局量：`WS_EX_LAYERED` 的 alpha 会被 tao 的样式重写、被
+/// `set_ex_transparent` 的 255 兜底覆盖，散在各处写一遍就会被抹掉。
+/// 统一存这里，谁动样式谁按这个值兜底。
+static BOARD_ALPHA: AtomicU8 = AtomicU8::new(255);
+
+/// 设置整窗 alpha（1~255）。游戏模式用，**绝不允许传 0** ——
+/// layered 窗口 alpha=0 就是整窗不合成，词板会彻底消失（踩过一次）。
+pub fn set_board_alpha(win: &WebviewWindow, alpha: u8) {
+    let a = alpha.max(1);
+    BOARD_ALPHA.store(a, Ordering::Relaxed);
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::apply_alpha(hwnd, a);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
 
 /// 圆角半径（逻辑像素）。对齐 Win11 默认的 8px 观感。
 const CORNER_RADIUS: f64 = 8.0;
@@ -370,8 +396,13 @@ mod imp {
 
         unsafe {
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let want = super::BOARD_ALPHA.load(std::sync::atomic::Ordering::Relaxed);
+            // 半透明（游戏模式）时 LAYERED 必须留着：alpha 只有 layered 窗口才生效。
+            // 不透明时照旧摘掉，回到普通窗口的渲染路径。
             let next = if on {
                 ex | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0
+            } else if want < 255 {
+                ex & !WS_EX_TRANSPARENT.0
             } else {
                 ex & !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0)
             };
@@ -389,16 +420,37 @@ mod imp {
                 );
             }
 
-            if !on {
+            // 带 LAYERED 就必须有 alpha，否则 DWM 按 0 合成 —— 整窗连歌词一起消失。
+            if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0) == 0 {
                 return;
             }
-            // 有 LAYERED 就必须有 alpha，否则 DWM 按 0 合成 —— 整窗连歌词一起消失。
             let mut alpha: u8 = 0;
             let mut flags = LWA_ALPHA;
             let ok = GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags));
-            if ok.is_err() || alpha != 255 {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            if ok.is_err() || alpha != want {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), want, LWA_ALPHA);
             }
+        }
+    }
+
+    /// 直接把窗口设成指定 alpha。没有 `WS_EX_LAYERED` 就先补上。
+    pub fn apply_alpha(hwnd: HWND, alpha: u8) {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetLayeredWindowAttributes, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+        };
+
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_LAYERED.0) == 0 {
+                // 恢复不透明时不要去加 LAYERED：走普通窗口的渲染路径最省事，
+                // 只有真要半透明才补这个样式位
+                if alpha >= 255 {
+                    return;
+                }
+                SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as i32);
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha.max(1), LWA_ALPHA);
         }
     }
 

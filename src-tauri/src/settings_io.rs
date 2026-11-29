@@ -351,6 +351,49 @@ pub fn pick_lyric_folder() -> Option<String> {
     pick_folder("选择本地歌词文件夹")
 }
 
+/// 选一个 exe（游戏模式里手动指定要标记的程序）。
+#[cfg(target_os = "windows")]
+fn pick_exe_dialog() -> Option<String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let filter: Vec<u16> = "程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择要标记的程序\0".encode_utf16().collect();
+
+    let mut buf = vec![0u16; 1024];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = unsafe { GetForegroundWindow() };
+    ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+    ofn.lpstrFile = PWSTR(buf.as_mut_ptr());
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = PCWSTR(title.as_ptr());
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+
+    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_exe_dialog() -> Option<String> {
+    None
+}
+
+/// 选一个程序文件，前端把它加进游戏模式的标记列表。
+#[tauri::command]
+pub fn pick_exe_path() -> Option<String> {
+    pick_exe_dialog()
+}
+
 #[cfg(target_os = "windows")]
 fn pick_open_path() -> Option<String> {
     use windows::core::{PCWSTR, PWSTR};

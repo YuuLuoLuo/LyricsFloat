@@ -163,9 +163,9 @@ export interface AppSettings {
     hideBg: boolean
     /** 命中时禁用媒体控件，免得全屏游戏里误触 */
     disableMedia: boolean
-    /** 命中时用一套独立的背景不透明度 */
+    /** 命中时把整个词板调成半透明 */
     opacityOn: boolean
-    /** 1~255，对着 alpha 用 */
+    /** 1~255，直接对窗口 alpha 用（整窗，含亚克力底） */
     opacity: number
   }
 }
