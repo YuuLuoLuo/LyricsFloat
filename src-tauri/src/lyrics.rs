@@ -106,6 +106,14 @@ pub struct CandidateBoard {
 
 static LAST: Mutex<Option<CandidateBoard>> = Mutex::new(None);
 
+/// 上一次真实搜索的结果：(曲目, 词源签名, 候选, 取词句柄)。
+///
+/// 用户点候选时 `pick` 变了、缓存 key 也就变了，按理要重新搜一遍网络才能拿到
+/// 那条的歌词。把句柄留在这里，点候选就只是"从上次那批里取一条"，
+/// 不再等一轮 1~2 秒的搜索。
+static LAST_SEARCH: Mutex<Option<(String, String, Vec<LyricCandidate>, Vec<Handle>)>> =
+    Mutex::new(None);
+
 #[tauri::command]
 pub fn last_candidates() -> Option<CandidateBoard> {
     LAST.lock().ok().and_then(|g| g.as_ref().cloned())
@@ -212,62 +220,94 @@ fn fetch_sync(
     // 发起时刻。回来得晚不代表更新的选择，竞态判定用它而不是完成时刻。
     let started = now_ms();
     let sig = source_sig(sources);
+    let track = track_key(title, artist);
     let key = cache_key(title, artist, &sig, pick);
-    if let Some(hit) = read_cache(&key) {
-        crate::logbuf::info(&format!(
-            "歌词命中缓存：{title} - {artist}（{} → {} / {}）",
-            hit.source, hit.matched_title, hit.matched_artist
-        ));
-        // 缓存里只有一条结果，但板块要的是"这次搜到了哪些"。
-        //
-        // 之前这里无条件 publish 单条，于是在两个源之间快速来回切的时候，
-        // 谁命中缓存谁就把整份清单压成一条 —— 用户看到的就是"自动时一堆，
-        // 切一下只剩一条"。这里改成：同曲已有完整清单就留着，只把选中标到
-        // 缓存那条上；实在没有清单才发单条垫底。
-        let track = track_key(title, artist);
-        let keep = LAST
+
+    // 点候选时优先复用同一套词源上次的搜索结果，省掉一整轮网络请求
+    let reused = if pick.is_empty() {
+        None
+    } else {
+        LAST_SEARCH
             .lock()
             .ok()
             .and_then(|g| g.as_ref().cloned())
-            .filter(|b| b.track == track && b.items.len() > 1);
+            .filter(|(t, s, _, _)| *t == track && *s == sig)
+    };
 
-        match keep {
-            Some(mut b) => {
-                b.prefer = sig.clone();
-                for c in b.items.iter_mut() {
-                    c.chosen = c.source_id == hit.source_id
-                        && c.title == hit.matched_title
-                        && c.artist == hit.matched_artist;
+    if let Some(hit) = read_cache(&key) {
+        let board = LAST.lock().ok().and_then(|g| g.as_ref().cloned());
+        // 清单是**另一套词源**搜出来的（刚启停了某个源、或改了顺序）：
+        // 它回答的是上一次的问题，不能拿来当这次的结果。缓存只当歌词兜底，
+        // 下面照常完整搜一遍，把清单换成当前这套词源的。
+        //
+        // 这正是"关掉网易云再打开，只剩一条"的成因：重新打开的签名回到
+        // 更早那次搜索，缓存命中就直接返回了，清单还停在上一次的残缺结果上。
+        let stale = matches!(&board, Some(b) if b.track == track && b.prefer != sig);
+        if !stale {
+            crate::logbuf::info(&format!(
+                "歌词命中缓存：{title} - {artist}（{} → {} / {}）",
+                hit.source, hit.matched_title, hit.matched_artist
+            ));
+            // 缓存里只有一条结果，但板块要的是"这次搜到了哪些"。
+            // 同曲已有完整清单就留着，只把选中标到缓存那条上；
+            // 实在没有清单才发单条垫底。
+            match board {
+                Some(mut b) if b.track == track && b.items.len() > 1 => {
+                    b.prefer = sig.clone();
+                    for c in b.items.iter_mut() {
+                        c.chosen = c.source_id == hit.source_id
+                            && c.title == hit.matched_title
+                            && c.artist == hit.matched_artist;
+                    }
+                    if let Ok(mut g) = LAST.lock() {
+                        *g = Some(b);
+                    }
                 }
-                if let Ok(mut g) = LAST.lock() {
-                    *g = Some(b);
-                }
+                _ => publish_candidates(
+                    title,
+                    artist,
+                    &sig,
+                    &[LyricCandidate {
+                        source: hit.source.clone(),
+                        source_id: hit.source_id.clone(),
+                        title: hit.matched_title.clone(),
+                        artist: hit.matched_artist.clone(),
+                        duration,
+                        synced: true,
+                        score: 0.0,
+                        chosen: false,
+                    }],
+                    Some(0),
+                    // 单条垫底清单给最低优先级：任何真正的搜索结果都能顶掉它，
+                    // 免得"命中缓存"这一下把正在跑的完整列表挡在外面。
+                    0,
+                ),
             }
-            None => publish_candidates(
-                title,
-                artist,
-                &sig,
-                &[LyricCandidate {
-                    source: hit.source.clone(),
-                    source_id: hit.source_id.clone(),
-                    title: hit.matched_title.clone(),
-                    artist: hit.matched_artist.clone(),
-                    duration,
-                    synced: true,
-                    score: 0.0,
-                    chosen: false,
-                }],
-                Some(0),
-                // 单条垫底清单给最低优先级：任何真正的搜索结果都能顶掉它，
-                // 免得"命中缓存"这一下把正在跑的完整列表挡在外面。
-                0,
-            ),
+            return Some(hit);
         }
-        return Some(hit);
+        crate::logbuf::info(&format!(
+            "缓存里的歌词对应另一套词源，重新搜索候选：{title} - {artist}"
+        ));
     }
 
     let t0 = Instant::now();
-    let (cands, handles) = collect(title, artist, duration, sources);
+    let (cands, handles) = match reused {
+        Some((_, _, c, h)) => {
+            crate::logbuf::info(&format!(
+                "复用上次搜索结果装载用户选择：{title} - {artist}（{} 条候选）",
+                c.len()
+            ));
+            (c, h)
+        }
+        None => {
+            let got = collect(title, artist, duration, sources);
+            // 留一份给"点候选"用。句柄里只有元数据和 lrc.cx 那一份文本，不大。
+            if let Ok(mut g) = LAST_SEARCH.lock() {
+                *g = Some((track.clone(), sig.clone(), got.0.clone(), got.1.clone()));
+            }
+            got
+        }
+    };
 
     // 用户手动点过某一条：只用它。这一条取不到就当没有 ——
     // 悄悄退回打分最优会让人以为"点了没生效"。
@@ -360,6 +400,7 @@ fn pick_best(
 
 // ---------------------------------------------------------------- 汇总
 
+#[derive(Clone)]
 enum Handle {
     Netease {
         id: i64,
@@ -439,7 +480,20 @@ fn collect(
             handles.push(h);
         }
     }
-    (cands, handles)
+
+    // 同一个源常把同一首歌返回多条（不同专辑 / 不同 id），`candidate_id` 完全一样。
+    // 画出来就是两行一模一样的候选，点哪条也分不清。按 id 去重留第一条 ——
+    // 各源内部已按分数降序，第一条就是最好的那条。
+    let mut seen = std::collections::HashSet::new();
+    let mut dc = Vec::with_capacity(cands.len());
+    let mut dh = Vec::with_capacity(cands.len());
+    for (c, h) in cands.into_iter().zip(handles) {
+        if seen.insert(candidate_id(&c)) {
+            dc.push(c);
+            dh.push(h);
+        }
+    }
+    (dc, dh)
 }
 
 // ---------------------------------------------------------------- 本地词源

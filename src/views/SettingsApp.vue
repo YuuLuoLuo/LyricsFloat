@@ -242,8 +242,82 @@ const lyricSource = computed(() => {
 
 /* ------------------------------------------------------------- 歌词源 */
 
+/* 拖动排序：上面优先。拖的过程中只画指示线，松手才真正挪位置 */
+
 /** 正在被拖动的词源下标；-1 = 没在拖 */
-const dragIdx = ref(-1)
+const dragFrom = ref(-1)
+/** 将要插入的位置（插到第几行之前，取值 0..len）；-1 = 没在拖 */
+const dropAt = ref(-1)
+
+/** 指示线画在第几行之前。放回原位（等于当前下标或后一位）就不画 */
+const dropLine = computed(() => {
+  const from = dragFrom.value
+  const to = dropAt.value
+  if (from < 0 || to < 0) return -1
+  if (to === from || to === from + 1) return -1
+  return to
+})
+
+function onSrcPointerDown(e: PointerEvent, i: number): void {
+  if (e.button !== 0 || runtime.searching) return
+  // 开关和删除是"点"的，按下去不能开始拖
+  if ((e.target as HTMLElement).closest('.tinyswitch, .rowdel')) return
+  e.preventDefault()
+  dragFrom.value = i
+  dropAt.value = i
+  document.body.classList.add('src-dragging')
+  window.addEventListener('pointermove', onSrcPointerMove)
+  window.addEventListener('pointerup', onSrcPointerUp)
+  window.addEventListener('pointercancel', onSrcPointerUp)
+}
+
+function onSrcPointerMove(e: PointerEvent): void {
+  if (dragFrom.value < 0) return
+  // 指针下面是哪一行；落在行的一半以下就算插到它后面
+  const el = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest<HTMLElement>(
+    '[data-src-row]',
+  )
+  if (!el) return
+  const idx = Number(el.dataset.srcRow)
+  const r = el.getBoundingClientRect()
+  dropAt.value = e.clientY > r.top + r.height / 2 ? idx + 1 : idx
+}
+
+function onSrcPointerUp(): void {
+  window.removeEventListener('pointermove', onSrcPointerMove)
+  window.removeEventListener('pointerup', onSrcPointerUp)
+  window.removeEventListener('pointercancel', onSrcPointerUp)
+  document.body.classList.remove('src-dragging')
+  const from = dragFrom.value
+  const to = dropAt.value
+  dragFrom.value = -1
+  dropAt.value = -1
+  if (from < 0 || to < 0) return
+  const list = settings.lyric.sources
+  // to 是"插到第 to 行之前"，元素取走后后面整体前移一位
+  const target = Math.min(list.length - 1, Math.max(0, to > from ? to - 1 : to))
+  if (target === from) return
+  const [item] = list.splice(from, 1)
+  list.splice(target, 0, item)
+  commitSources()
+}
+
+/**
+ * 候选里高亮哪一条：**只能有一条**，所以按下标算。
+ *
+ * 用户点过某条就以 `pick` 为准，否则用 Rust 标出来的 `chosen`。
+ * 以前两个条件各自画一次，pick 和 chosen 指向不同候选时（点了 A、Rust 那边
+ * 这次装载还没回来，或装载失败）两行会同时亮；用 id 比也会撞 —— 同一个源
+ * 返回两条同曲名同歌手的候选时 id 一模一样。按下标取第一条，绝不会亮两行。
+ */
+const selIndex = computed(() => {
+  const list = candList.value
+  if (settings.lyric.pick) {
+    const i = list.findIndex((c) => candidateId(c) === settings.lyric.pick)
+    if (i >= 0) return i
+  }
+  return list.findIndex((c) => c.chosen)
+})
 
 const board = ref<CandidateBoard | null>(null)
 
@@ -312,28 +386,6 @@ async function addLocalSource(): Promise<void> {
   })
   commitSources()
   say(`已加入本地词源：${name}`)
-}
-
-/* 拖动排序：上面优先。拖的过程中直接改数组，松手才落盘 */
-
-function onSrcDragStart(i: number): void {
-  dragIdx.value = i
-  settings.lyric.pick = ''
-}
-
-function onSrcDragOver(e: DragEvent, i: number): void {
-  if (dragIdx.value < 0 || dragIdx.value === i) return
-  e.preventDefault()
-  const list = settings.lyric.sources
-  const [item] = list.splice(dragIdx.value, 1)
-  list.splice(i, 0, item)
-  dragIdx.value = i
-}
-
-function onSrcDragEnd(): void {
-  if (dragIdx.value < 0) return
-  dragIdx.value = -1
-  commitSources()
 }
 
 /**
@@ -1001,20 +1053,20 @@ onBeforeUnmount(() => {
             </div>
             <div class="swrow">
               <label class="switch">
-                <span>锁定词板</span>
-                <input
-                  type="checkbox"
-                  :checked="settings.behavior.locked"
-                  @change="toggleLocked(($event.target as HTMLInputElement).checked)"
-                />
-                <i></i>
-              </label>
-              <label class="switch">
                 <span>无播放时关闭词板</span>
                 <input
                   type="checkbox"
                   :checked="settings.behavior.hideWhenIdle"
                   @change="toggleHideWhenIdle(($event.target as HTMLInputElement).checked)"
+                />
+                <i></i>
+              </label>
+              <label class="switch">
+                <span>锁定词板</span>
+                <input
+                  type="checkbox"
+                  :checked="settings.behavior.locked"
+                  @change="toggleLocked(($event.target as HTMLInputElement).checked)"
                 />
                 <i></i>
               </label>
@@ -1178,13 +1230,18 @@ onBeforeUnmount(() => {
                 v-for="(s, i) in settings.lyric.sources"
                 :key="s.id"
                 class="srcrow"
-                :class="{ dim: !s.enabled, dragging: dragIdx === i }"
-                draggable="true"
-                @dragstart="onSrcDragStart(i)"
-                @dragover="onSrcDragOver($event, i)"
-                @dragend="onSrcDragEnd"
+                :class="{
+                  dim: !s.enabled,
+                  'drag-src': dragFrom === i,
+                  'drop-before': dropLine === i,
+                  'drop-after':
+                    i === settings.lyric.sources.length - 1 &&
+                    dropLine === settings.lyric.sources.length,
+                }"
+                :data-src-row="i"
+                @pointerdown="onSrcPointerDown($event, i)"
               >
-                <span class="grab" title="拖动调整优先级">⋮⋮</span>
+                <span class="grab" title="按住拖动调整优先级">⋮⋮</span>
                 <span class="sname" :title="s.path || s.name">{{ s.name }}</span>
                 <span class="skind">{{ s.kind === 'local' ? '本地' : '内置' }}</span>
                 <label class="tinyswitch">
@@ -1219,10 +1276,10 @@ onBeforeUnmount(() => {
 
             <div v-if="candList.length" class="candbox">
               <div
-                v-for="(c, i) in candList"
-                :key="i"
+                v-for="(c, ci) in candList"
+                :key="ci"
                 class="cand"
-                :class="{ sel: c.chosen || candidateId(c) === settings.lyric.pick, cur: c.chosen }"
+                :class="{ sel: ci === selIndex }"
                 :title="c.title ? `${c.title} — ${c.artist}` : ''"
                 @click="pickCandidate(c)"
               >
@@ -2151,6 +2208,12 @@ section > h3:first-child {
   color: rgba(255, 255, 255, 0.6);
 }
 
+/* 拖动中：整页别跟着选中文字，光标保持一致 */
+:global(body.src-dragging) {
+  user-select: none;
+  cursor: grabbing;
+}
+
 /* 歌词源列表：一行一个，拖动排序；上面优先 */
 .srclist {
   margin: 8px 0 0;
@@ -2172,7 +2235,38 @@ section > h3:first-child {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.72);
   cursor: grab;
+  user-select: none;
+  position: relative;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* 拖动中：被拿起的那行变淡，插入位置画一条线 */
+.srcrow.drag-src {
+  opacity: 0.4;
+  cursor: grabbing;
+}
+
+.srcrow.drop-before::before,
+.srcrow.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: #7fd4ff;
+  z-index: 2;
+}
+
+.srcrow.drop-before::before {
+  top: -1px;
+}
+
+.srcrow.drop-after::after {
+  bottom: -1px;
+}
+
+.srcrow .grab {
+  cursor: grab;
 }
 
 .srcrow:first-child {
@@ -2185,10 +2279,6 @@ section > h3:first-child {
 
 .srcrow.dim {
   color: rgba(255, 255, 255, 0.38);
-}
-
-.srcrow.dragging {
-  background: rgba(127, 212, 255, 0.1);
 }
 
 .srcrow .grab {
