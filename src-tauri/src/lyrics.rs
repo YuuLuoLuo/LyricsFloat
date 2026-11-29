@@ -19,7 +19,7 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 
 /// 匹配算法版本，参与缓存 key 的哈希。
 /// 改了打分规则就 +1：用户不用手动清缓存，旧结果自动作废。
-const MATCH_VERSION: u32 = 4;
+const MATCH_VERSION: u32 = 5;
 
 const SRC_NETEASE: &str = "netease";
 const SRC_LRCLIB: &str = "lrclib";
@@ -28,6 +28,10 @@ const SRC_LOCAL: &str = "local";
 
 /// 低于这个分不算"有效歌词"。宁可报没有，也别把营销号条目放上词板。
 const MIN_SCORE: f64 = 30.0;
+
+/// 词源优先级成立的门槛：歌名完全相同就是 60 分。
+/// 高于它说明这一条至少"就是这首歌"，才值得为它压过下面的词源。
+const GOOD_MATCH: f64 = 60.0;
 
 /// 前端传来的词源项。数组顺序 = 用户的优先级（上面优先）。
 #[derive(Clone, Debug, Deserialize)]
@@ -127,10 +131,19 @@ fn now_ms() -> u64 {
 }
 
 /// 写入候选清单，带"新旧"判定：更早发起、更晚返回的请求不许覆盖更新的清单。
+///
+/// **判断只看发起时刻，不看是不是同一首歌**。以前只在 track 相同时才比较，
+/// 于是切歌时上一首还在跑的搜索（LRCLIB 一次能拖到 10 秒）回来得晚，
+/// 照样把新歌的清单整个顶掉 —— 歌词页看到的就是"刚搜出来一堆，突然变成没有结果"。
+/// 现在先发起的请求无论哪首歌都是过期结果，一律丢掉。
 fn store_board(board: CandidateBoard, at: u64) {
     if let Ok(mut g) = LAST.lock() {
         if let Some(old) = g.as_ref() {
-            if old.track == board.track && old.at > at {
+            if old.at > at {
+                crate::logbuf::info(&format!(
+                    "丢弃过期的候选清单：{}（发起于 {at}，当前清单 {} 发起于 {}）",
+                    board.track, old.track, old.at
+                ));
                 return;
             }
         }
@@ -338,7 +351,45 @@ fn fetch_sync(
     }
 }
 
-/// 自动模式：按「分数从高到低、同分看词源优先级」逐个试，第一份真能取出歌词的胜出。
+/// 按词源优先级挑首选：从上往下找第一个"歌名对得上"的源，取它分数最高的那条。
+///
+/// 阈值是 `GOOD_MATCH`（歌名完全相同 60 分）。低于这个分说明只是歌名沾边
+/// （蹭名条目被压到 45），换下一个源更划算。
+fn claim_index(cands: &[LyricCandidate], sources: &[SourceSpec]) -> Option<usize> {
+    let prio = |id: &str| {
+        sources
+            .iter()
+            .position(|s| s.id == id)
+            .unwrap_or(usize::MAX)
+    };
+
+    let mut best: Option<usize> = None;
+    for (i, c) in cands.iter().enumerate() {
+        if c.score < GOOD_MATCH {
+            continue;
+        }
+        let p = prio(&c.source_id);
+        match best {
+            None => best = Some(i),
+            Some(j) => {
+                let bp = prio(&cands[j].source_id);
+                if p < bp || (p == bp && c.score > cands[j].score) {
+                    best = Some(i);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// 自动模式：**词源优先级优先**，同一个源里再比分数。
+///
+/// 以前是先全局比分数，只在同分时才看优先级 —— 结果网易云永远赢：它有时长信息，
+/// 分数天生比本地文件高 24 分（60 歌名 + 26 歌手 + 24 时长）。用户把本地文件夹
+/// 拖到第一位也不管用，看到的就是"明明本地最优先，却选了网易云"。
+///
+/// 现在：按优先级从上往下，第一个有"歌名对得上"候选的源说了算；它取不出有效歌词，
+/// 才顺延到下一个源。所有源都够不着 GOOD_MATCH 时，退回全局最高分（宁可差一点也别没有）。
 fn pick_best(
     title: &str,
     artist: &str,
@@ -349,22 +400,35 @@ fn pick_best(
     cands: Vec<LyricCandidate>,
     handles: Vec<Handle>,
 ) -> Option<LyricResult> {
-    // 同分时词源优先级说了算：用户在列表里把它拖到上面，就代表更信这个源
     let prio = |id: &str| {
         sources
             .iter()
             .position(|s| s.id == id)
             .unwrap_or(usize::MAX)
     };
-
-    let mut order: Vec<usize> = (0..cands.len()).collect();
-    order.sort_by(|a, b| {
-        let (ca, cb) = (&cands[*a], &cands[*b]);
-        cb.score
-            .partial_cmp(&ca.score)
+    let by_score = |a: &usize, b: &usize| {
+        cands[*b]
+            .score
+            .partial_cmp(&cands[*a].score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| prio(&ca.source_id).cmp(&prio(&cb.source_id)))
-    });
+    };
+
+    // 首选那条排最前；同一个源里其它够格的跟着试；剩下的按分数兜底
+    let claim = claim_index(&cands, sources);
+    let mut order: Vec<usize> = Vec::with_capacity(cands.len());
+    if let Some(first) = claim {
+        let src = cands[first].source_id.clone();
+        let mut same: Vec<usize> = (0..cands.len())
+            .filter(|i| cands[*i].source_id == src && cands[*i].score >= GOOD_MATCH)
+            .collect();
+        same.sort_by(&by_score);
+        order.extend(same);
+    }
+    let mut rest: Vec<usize> = (0..cands.len())
+        .filter(|i| !order.contains(i))
+        .collect();
+    rest.sort_by(|a, b| by_score(a, b).then_with(|| prio(&cands[*a].source_id).cmp(&prio(&cands[*b].source_id))));
+    order.extend(rest);
 
     for idx in order {
         if cands[idx].score < MIN_SCORE {
@@ -372,11 +436,12 @@ fn pick_best(
         }
         if let Some(r) = take_lyric(&handles[idx]) {
             crate::logbuf::info(&format!(
-                "歌词选定：{title} - {artist} → {} / {}（{}，{} 分，耗时 {}ms）",
+                "歌词选定：{title} - {artist} → {} / {}（{}，{} 分，{}，耗时 {}ms）",
                 r.matched_title,
                 r.matched_artist,
                 r.source,
                 cands[idx].score as i64,
+                if Some(idx) == claim { "优先级首选" } else { "顺延" },
                 t0.elapsed().as_millis()
             ));
             write_cache(key, &r);
@@ -440,7 +505,7 @@ fn collect(
 
         for (i, spec) in sources.iter().enumerate() {
             if spec.kind == "local" {
-                let got = local_candidates(&spec.path, title, artist, duration);
+                let got = local_candidates(&spec.id, &spec.path, title, artist, duration);
                 parts.push((i, got));
                 continue;
             }
@@ -542,6 +607,7 @@ fn split_name(stem: &str) -> (String, String) {
 
 /// 扫一个文件夹里的 .lrc，按文件名打分。
 fn local_candidates(
+    source_id: &str,
     dir: &str,
     title: &str,
     artist: &str,
@@ -588,7 +654,9 @@ fn local_candidates(
         out.push((
             LyricCandidate {
                 source: label.clone(),
-                source_id: SRC_LOCAL.into(),
+                // 每个本地文件夹是列表里独立的一项，id 必须用它自己的（`local:<ts>`），
+                // 否则按优先级排序时所有本地源都被当成同一个、而且对不上号
+                source_id: source_id.to_string(),
                 title: ct.clone(),
                 artist: ca.clone(),
                 duration: 0.0,
@@ -1496,14 +1564,18 @@ pub async fn download_lyric(
 
         let mut got: Option<LyricResult> = None;
         if id.is_empty() {
-            // 没有指定候选：按分数从高到低试，第一条真能取到内容的就是它
-            let mut order: Vec<usize> = (0..cands.len()).collect();
-            order.sort_by(|x, y| {
+            // 没有指定候选：和播放用同一套规则 —— 词源优先级说的那句先试，
+            // 不行再按分数从高到低
+            let claim = claim_index(&cands, &sources);
+            let mut order: Vec<usize> = claim.into_iter().collect();
+            let mut rest: Vec<usize> = (0..cands.len()).filter(|i| !order.contains(i)).collect();
+            rest.sort_by(|x, y| {
                 cands[*y]
                     .score
                     .partial_cmp(&cands[*x].score)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            order.extend(rest);
             for i in order {
                 if let Some(r) = take_lyric(&handles[i]) {
                     got = Some(r);
@@ -1737,6 +1809,57 @@ mod tests {
         let body = fs::read_to_string(&path).expect("读回失败");
         assert!(body.contains("第一句"));
         let _ = fs::remove_file(&path);
+    }
+
+    fn fake(id: &str, score: f64) -> LyricCandidate {
+        LyricCandidate {
+            source: id.into(),
+            source_id: id.into(),
+            title: "t".into(),
+            artist: "a".into(),
+            duration: 0.0,
+            synced: true,
+            score,
+            chosen: false,
+        }
+    }
+
+    /// 用户把本地文件夹拖到第一位，就该用本地那份 —— 哪怕网易云因为有时长加分更高
+    #[test]
+    fn priority_beats_higher_score() {
+        let specs = vec![
+            SourceSpec {
+                id: "local:1".into(),
+                kind: "local".into(),
+                path: "D:/lrc".into(),
+            },
+            SourceSpec {
+                id: "netease".into(),
+                kind: "builtin".into(),
+                path: String::new(),
+            },
+        ];
+        let cands = vec![fake("netease", 110.0), fake("local:1", 86.0)];
+        assert_eq!(claim_index(&cands, &specs), Some(1));
+    }
+
+    /// 但第一位只有蹭名条目（被压到 45 分）时不认，顺延到下一位
+    #[test]
+    fn weak_top_source_falls_through() {
+        let specs = vec![
+            SourceSpec {
+                id: "local:1".into(),
+                kind: "local".into(),
+                path: "D:/lrc".into(),
+            },
+            SourceSpec {
+                id: "netease".into(),
+                kind: "builtin".into(),
+                path: String::new(),
+            },
+        ];
+        let cands = vec![fake("local:1", 45.0), fake("netease", 110.0)];
+        assert_eq!(claim_index(&cands, &specs), Some(1));
     }
 
     #[test]

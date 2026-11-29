@@ -331,6 +331,12 @@ async function refreshBoard(): Promise<void> {
   board.value = await lastCandidates()
 }
 
+/** 清单还是上一首歌的（刚切歌、搜索还没回来）。这时不能说"没有结果" */
+const boardStale = computed(() => {
+  const b = board.value
+  return !!b && b.track !== `${runtime.trackTitle}\u0001${runtime.trackArtist}`
+})
+
 /** 只显示当前这首歌的候选：Rust 那边切歌后会整份换掉清单 */
 const candList = computed(() => {
   const b = board.value
@@ -1382,7 +1388,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <p class="hint">
-              上面的词源优先。搜索时按顺序查询所有启用的词源，打分最高的胜出；分数相同时取靠前的那个。
+              上面的词源优先：按顺序找第一个能对上这首歌的词源，取它分数最高的那条；对不上才往下顺延。
             </p>
             <p v-if="runtime.searching" class="hint">正在搜索，稍等一下…</p>
 
@@ -1404,6 +1410,7 @@ onBeforeUnmount(() => {
                 </span>
               </div>
             </div>
+            <p v-else-if="boardStale" class="hint">正在换成这首歌的搜索结果…</p>
             <p v-else class="hint">还没有搜索结果。</p>
             <p v-if="candList.length" class="hint">点一条即可改用那份歌词。</p>
             <p v-if="lyricSource" class="hint">
