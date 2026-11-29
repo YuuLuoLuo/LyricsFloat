@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import LyricStage from '../components/LyricStage.vue'
+import AppPicker from '../components/AppPicker.vue'
 import FontSelect from '../components/FontSelect.vue'
 import { settings, runtime, saveSettings, resetSettings, pullSettings } from '../core/store'
 import { clock } from '../core/clock'
@@ -1046,8 +1047,6 @@ async function refreshForeground(): Promise<void> {
 
 /** 下拉列表里的候选：当前有可见窗口的程序 */
 const procs = ref<ForegroundInfo[]>([])
-/** 下拉框选中的路径；'' = 没选，'__browse' 是"从文件选择" */
-const procPick = ref('')
 
 async function refreshProcs(): Promise<void> {
   if (!isTauri) return
@@ -1069,24 +1068,27 @@ function addMarked(list: { path: string; name: string }[]): number {
   return added
 }
 
-/** 下拉框：选中程序 → 加入列表；选中"从文件选择" → 弹选择器 */
-async function addFromList(): Promise<void> {
-  const v = procPick.value
-  procPick.value = ''
-  if (!v) return
-  if (v === '__browse') {
-    if (!isTauri) {
-      say('浏览器预览里没有文件选择器')
-      return
-    }
-    const path = await pickExePath()
-    if (!path) return
-    say(addMarked([{ path, name: shortName(path) }]) ? `已添加：${shortName(path)}` : '这个程序已经在列表里了')
-    return
-  }
-  const hit = procs.value.find((p) => p.path === v)
+/** 下拉列表的选项：程序名 + 窗口标题（同名进程靠标题区分） */
+const procItems = computed(() =>
+  procs.value.map((p) => ({ value: p.path, label: p.name, hint: p.title })),
+)
+
+/** 从下拉里选了一个程序 → 加入标记列表 */
+function addProc(path: string): void {
+  const hit = procs.value.find((p) => p.path === path)
   if (!hit) return
   say(addMarked([{ path: hit.path, name: hit.name }]) ? `已添加：${hit.name}` : '这个程序已经在列表里了')
+}
+
+/** 面板最底下「从文件选择…」：手动指定 exe */
+async function browseExe(): Promise<void> {
+  if (!isTauri) {
+    say('浏览器预览里没有文件选择器')
+    return
+  }
+  const path = await pickExePath()
+  if (!path) return
+  say(addMarked([{ path, name: shortName(path) }]) ? `已添加：${shortName(path)}` : '这个程序已经在列表里了')
 }
 
 /** 当前前台程序在标记列表里的那一项（没有就 null） */
@@ -1737,13 +1739,15 @@ onBeforeUnmount(() => {
 
             <div class="row">
               <span class="lbl">添加程序</span>
-              <select v-model="procPick" class="sel" @change="addFromList">
-                <option value="">从列表里选一个…</option>
-                <option v-for="p in procs" :key="p.path" :value="p.path">
-                  {{ p.name }}
-                </option>
-                <option value="__browse">从文件选择…</option>
-              </select>
+              <AppPicker
+                label="从列表里选一个程序…"
+                :items="procItems"
+                footer="从文件选择…"
+                placeholder="搜索程序名…"
+                empty="没读到程序（可能刚打开，稍等一下）"
+                @pick="addProc"
+                @footer="browseExe"
+              />
             </div>
             <p class="hint">
               列表只收当前有窗口的程序；选「从文件选择…」可以手动指定 exe。
@@ -2779,27 +2783,6 @@ section > h3:first-child {
 
 .txt:focus {
   border-color: rgba(127, 212, 255, 0.45);
-}
-
-/* 游戏模式的程序下拉 */
-.sel {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 0 6px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.05);
-  color: rgba(255, 255, 255, 0.8);
-  font-family: inherit;
-  font-size: 12px;
-  outline: none;
-  cursor: pointer;
-}
-
-.sel option {
-  background: #1c1c22;
-  color: #e8e8ec;
 }
 
 .dlbox {

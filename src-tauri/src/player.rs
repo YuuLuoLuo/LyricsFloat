@@ -413,9 +413,14 @@ where
     let Some(mgr) = manager() else { return false };
     // 命令必须发到"词板正在读的那个会话"上，选会话逻辑与 read_snapshot 共用。
     // 用 GetCurrentSession 会在指定了播放来源、或有别的会话抢走 current 时打错对象。
+    let t0 = std::time::Instant::now();
     let Some(session) = pick_session(&mgr) else {
         return false;
     };
+    let pick_ms = t0.elapsed().as_millis();
+    if pick_ms >= 150 {
+        crate::logbuf::info(&format!("会话选择耗时 {pick_ms}ms（GetSessions 在慢播放器上会拖）"));
+    }
     f(&session)
 }
 
@@ -425,17 +430,24 @@ where
 /// WinRT 异步操作完成 —— 播放器慢一点（有的要一两秒）整个窗口就跟着冻住：
 /// 不重绘、不响应点击，只有播放器那边真的切了。用户看到的就是
 /// "点了暂停，词板卡住不动，但歌确实暂停了"。
-async fn run_ctl<F>(f: F) -> bool
+async fn run_ctl<F>(name: &'static str, f: F) -> bool
 where
     F: FnOnce() -> bool + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(f).await.unwrap_or(false)
+    let t0 = std::time::Instant::now();
+    let ok = tauri::async_runtime::spawn_blocking(f).await.unwrap_or(false);
+    // 播放器回话慢的时候要能一眼看出来是它慢，别再去猜主线程被卡住了
+    let ms = t0.elapsed().as_millis();
+    if ms >= 300 {
+        crate::logbuf::info(&format!("媒体命令 {name} 耗时 {ms}ms（结果 {ok}）"));
+    }
+    ok
 }
 
 /// 播放 / 暂停切换
 #[tauri::command]
 pub async fn media_toggle() -> bool {
-    run_ctl(|| {
+    run_ctl("toggle", || {
         #[cfg(windows)]
         {
             with_session(|s| {
@@ -454,7 +466,7 @@ pub async fn media_toggle() -> bool {
 
 #[tauri::command]
 pub async fn media_next() -> bool {
-    run_ctl(|| {
+    run_ctl("next", || {
         #[cfg(windows)]
         {
             with_session(|s| s.TrySkipNextAsync().and_then(|op| op.get()).unwrap_or(false))
@@ -469,7 +481,7 @@ pub async fn media_next() -> bool {
 
 #[tauri::command]
 pub async fn media_prev() -> bool {
-    run_ctl(|| {
+    run_ctl("prev", || {
         #[cfg(windows)]
         {
             with_session(|s| s.TrySkipPreviousAsync().and_then(|op| op.get()).unwrap_or(false))
@@ -485,7 +497,7 @@ pub async fn media_prev() -> bool {
 /// 跳转到指定进度（秒）。SMTC 要的是 100ns 单位的 tick。
 #[tauri::command]
 pub async fn media_seek(position: f64) -> bool {
-    run_ctl(move || {
+    run_ctl("seek", move || {
         #[cfg(windows)]
         {
             let ticks = (position.max(0.0) * 10_000_000.0).round() as i64;

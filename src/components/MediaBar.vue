@@ -5,6 +5,7 @@
  * 只负责发命令 —— 位置由 Board.vue 按「歌词信息文本在哪一侧」摆，
  * 这里不做任何布局判断。
  */
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { runtime } from '../core/store'
 import { mediaNext, mediaPrev, mediaToggle } from '../core/bridge'
 
@@ -19,13 +20,59 @@ function prev(): void {
   void mediaPrev()
 }
 
-function toggle(): void {
-  void mediaToggle()
-}
-
 function next(): void {
   void mediaNext()
 }
+
+/**
+ * 乐观状态：点下去先按"已经切了"画图标。
+ *
+ * SMTC 的 TryTogglePlayPauseAsync 要等播放器回话才算完（网易云这类常在 0.5~1 秒），
+ * 而且等待期间我们那条 250ms 的采样也会被同一个会话对象挡住 —— 干等真实状态
+ * 的话，按钮要过一秒才变，看着就像"没点上"。这里先翻转，真实状态回来后对齐。
+ */
+const optimistic = ref<boolean | null>(null)
+const shownPlaying = computed(() => optimistic.value ?? runtime.playing)
+let holdTimer: number | null = null
+
+function clearHold(): void {
+  if (holdTimer) {
+    clearTimeout(holdTimer)
+    holdTimer = null
+  }
+}
+
+watch(
+  () => runtime.playing,
+  (v) => {
+    // 真实状态追上了（播放器已经切过去），或者和预期相反，都交给真实值
+    if (optimistic.value !== null) {
+      optimistic.value = null
+      clearHold()
+    }
+    void v
+  },
+)
+
+async function toggle(): Promise<void> {
+  // 上一次还没落地就忽略连点，否则会连发两次把播放器切回原样
+  if (optimistic.value !== null) return
+  optimistic.value = !runtime.playing
+  const ok = await mediaToggle()
+  if (!ok) {
+    optimistic.value = null
+    clearHold()
+    return
+  }
+  clearHold()
+  // 兜底：万一真实状态一直没变（播放器不回报），2 秒后回到真实值
+  holdTimer = window.setTimeout(() => {
+    optimistic.value = null
+    holdTimer = null
+  }, 2000)
+}
+
+onBeforeUnmount(clearHold)
 </script>
 
 <template>
@@ -39,11 +86,11 @@ function next(): void {
     <button
       v-if="props.parts.toggle"
       class="mbtn play"
-      :title="runtime.playing ? '暂停' : '播放'"
+      :title="shownPlaying ? '暂停' : '播放'"
       @click.stop="toggle"
     >
       <svg
-        v-if="runtime.playing"
+        v-if="shownPlaying"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
@@ -91,6 +138,16 @@ function next(): void {
 }
 
 /* 底色可能是任意取色出来的深色，hover 只能靠提亮而不是叠白 */
+/* 点完不要留一圈系统焦点框：词板是无边框浮层，那圈蓝边特别扎眼 */
+.mbtn:focus,
+.mbtn:focus-visible {
+  outline: none;
+}
+
+.mbtn {
+  -webkit-tap-highlight-color: transparent;
+}
+
 .mbtn:hover {
   filter: brightness(1.45);
   color: #fff;
