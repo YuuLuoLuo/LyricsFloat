@@ -26,10 +26,23 @@ const glassTint = computed(() => {
   return runtime.coverColor || '#808080'
 })
 
-const glassStyle = computed(() => {
-  const { alpha } = settings.glass
-  return { background: `rgba(${hexToRgb(glassTint.value)}, ${alpha})` }
+/**
+ * 游戏模式覆写的两项：
+ * - 背景常显：命中时强制收起（设置里开着也不显示）
+ * - 独立不透明度：1~255，命中且开启时顶替 settings.glass.alpha
+ */
+const gameOn = computed(() => runtime.gameOn)
+const glassAlways = computed(() => settings.glass.always && !(gameOn.value && settings.game.hideBg))
+const glassAlpha = computed(() => {
+  if (gameOn.value && settings.game.opacityOn) {
+    return Math.min(255, Math.max(1, settings.game.opacity)) / 255
+  }
+  return settings.glass.alpha
 })
+
+const glassStyle = computed(() => ({
+  background: `rgba(${hexToRgb(glassTint.value)}, ${glassAlpha.value})`,
+}))
 
 /**
  * 背景色变了就通知 Rust 换亚克力底色。
@@ -37,7 +50,7 @@ const glassStyle = computed(() => {
  * 换歌时（取色变了）会闪一下。
  */
 watch(
-  () => [glassTint.value, settings.glass.alpha] as const,
+  () => [glassTint.value, glassAlpha.value] as const,
   ([tint, alpha]) => {
     if (isTauri) void setGlassColor(tint, alpha)
   },
@@ -278,7 +291,10 @@ const cardText = computed(() => settings.info.text)
 
 /* ------------------------------------------------------------ 媒体控件 */
 
-const mediaOn = computed(() => settings.media.show)
+// 游戏模式里禁用控件：全屏游戏时误触到就麻烦了
+const mediaOn = computed(
+  () => settings.media.show && !(runtime.gameOn && settings.game.disableMedia),
+)
 const mediaParts = computed(() => settings.media.parts)
 
 /** 三个按钮里只要还有一个开着，按钮组就要渲染 */
@@ -434,7 +450,7 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
     :class="{
       revealed,
       locked: runtime.locked,
-      'glass-always': settings.glass.always,
+      'glass-always': glassAlways,
       'pause-hidden': pausedLyricsHidden,
       'pause-hidden-all': pausedLyricsHidden && settings.behavior.hideMediaOnPause,
     }"

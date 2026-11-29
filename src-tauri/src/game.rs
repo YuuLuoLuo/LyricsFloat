@@ -1,0 +1,210 @@
+//! 游戏模式：盯着前台窗口，命中用户标记过的程序时通知两个窗口。
+//!
+//! 判定放在 Rust 而不用前端轮询，有两个原因：
+//! 1. 词板和设置是两个进程内的两个 webview，各轮询一遍纯属浪费；
+//! 2. 只有 Rust 能直接拿前台窗口的进程路径，前端既拿不到也没必要拿。
+//!
+//! 标记列表由前端推过来（和「播放来源」同一套做法），退出软件后自然保留 ——
+//! 它存在 settings.json 里。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+#[derive(Clone, Serialize)]
+pub struct GameEvent {
+    /// 当前前台是不是"标记过的游戏"
+    pub on: bool,
+    pub path: String,
+    pub name: String,
+    /// 这个程序是否在"开启时关闭词板"的子列表里
+    pub hide: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ForegroundInfo {
+    pub path: String,
+    pub name: String,
+    pub title: String,
+}
+
+/// 标记过的程序（完整路径，统一小写做比较）
+static MARKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 其中要求在运行时关闭词板的那部分
+static HIDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 当前是否处于游戏模式（给别的地方查询用）
+static ON: AtomicBool = AtomicBool::new(false);
+/// 最近一次"不是本软件"的前台程序。
+///
+/// 用户要标记一个游戏，得先把设置页点出来 —— 那一刻前台是**我们自己**，
+/// 光看 GetForegroundWindow 只会拿到 LyricsFloat.exe。这里记住切过来之前是谁，
+/// 设置页就显示它。
+static LAST_OTHER: Mutex<Option<ForegroundInfo>> = Mutex::new(None);
+
+/// 前台窗口是不是本进程（设置页 / 词板）
+fn is_self(path: &str) -> bool {
+    std::env::current_exe()
+        .ok()
+        .map(|p| lower(&p.to_string_lossy()) == lower(path))
+        .unwrap_or(false)
+}
+
+fn lower(s: &str) -> String {
+    s.replace('/', "\\").to_lowercase()
+}
+
+/// 前端在设置变化时推一次全量列表。
+#[tauri::command]
+pub fn game_set_marked(marked: Vec<String>, hide: Vec<String>) {
+    let marked: Vec<String> = marked.iter().map(|s| lower(s)).filter(|s| !s.is_empty()).collect();
+    let hide: Vec<String> = hide.iter().map(|s| lower(s)).filter(|s| !s.is_empty()).collect();
+    if let Ok(mut g) = MARKED.lock() {
+        *g = marked;
+    }
+    if let Ok(mut g) = HIDE.lock() {
+        *g = hide;
+    }
+    crate::logbuf::info("游戏模式：标记列表已更新");
+}
+
+#[tauri::command]
+pub fn game_is_on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// 当前前台窗口属于哪个程序（设置页"标记当前程序"用）。
+/// 前台是本软件自己时，返回切过来之前的那个程序。
+#[tauri::command]
+pub fn game_foreground() -> Option<ForegroundInfo> {
+    match foreground_app() {
+        Some(f) if !is_self(&f.path) => Some(f),
+        _ => LAST_OTHER.lock().ok().and_then(|g| g.clone()),
+    }
+}
+
+/// 开始盯前台窗口。900ms 一次：人眼能接受，CPU 开销可以忽略。
+pub fn spawn(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut last: Option<GameEvent> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(900));
+            let fg = foreground_app();
+            // 记下"最近一个不是自己的前台程序"，给设置页显示用
+            if let Some(f) = &fg {
+                if !is_self(&f.path) {
+                    if let Ok(mut g) = LAST_OTHER.lock() {
+                        *g = Some(f.clone());
+                    }
+                }
+            }
+            // 命中判定只认真正的当前前台：切到本软件就算离开游戏
+            let fg = fg.filter(|f| !is_self(&f.path));
+            let ev = match fg {
+                Some(fg) => {
+                    let key = lower(&fg.path);
+                    let hit = MARKED.lock().map(|g| g.iter().any(|x| *x == key)).unwrap_or(false);
+                    if hit {
+                        let hide = HIDE.lock().map(|g| g.iter().any(|x| *x == key)).unwrap_or(false);
+                        GameEvent {
+                            on: true,
+                            path: fg.path,
+                            name: fg.name,
+                            hide,
+                        }
+                    } else {
+                        off()
+                    }
+                }
+                None => off(),
+            };
+
+            let changed = match &last {
+                None => true,
+                Some(p) => p.on != ev.on || p.path != ev.path || p.hide != ev.hide,
+            };
+            if !changed {
+                continue;
+            }
+            ON.store(ev.on, Ordering::Relaxed);
+            crate::logbuf::info(&format!(
+                "游戏模式：{}（{}{}）",
+                if ev.on { "开" } else { "关" },
+                if ev.name.is_empty() { "无前台程序" } else { &ev.name },
+                if ev.hide { "，关闭词板" } else { "" }
+            ));
+            last = Some(ev.clone());
+            let _ = app.emit("game-mode", ev);
+        }
+    });
+}
+
+fn off() -> GameEvent {
+    GameEvent {
+        on: false,
+        path: String::new(),
+        name: String::new(),
+        hide: false,
+    }
+}
+
+#[cfg(windows)]
+fn foreground_app() -> Option<ForegroundInfo> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let got = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        if got.is_err() || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+
+        let mut tbuf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut tbuf);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&tbuf[..tlen as usize])
+        } else {
+            String::new()
+        };
+
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Some(ForegroundInfo { path, name, title })
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_app() -> Option<ForegroundInfo> {
+    None
+}

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 const UA: &str = "lyricsfloat-update-check";
 
 /// 更新检查的仓库。启动时后台查一次，设置页打开时再取出提示。
-const REPO: &str = "YuuLuoLuo/LyricsFloat";
+pub(crate) const REPO: &str = "YuuLuoLuo/LyricsFloat";
 
 /// 启动时查到的新版本号，等用户打开设置页再提示；`take_update_notice` 取走即清空。
 static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
@@ -23,7 +23,7 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.11_26";
+pub const APP_VERSION: &str = "26.11_27";
 
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInfo {

@@ -10,16 +10,28 @@ import { exportSettingsFile, importSettingsFile, initSettingsFile } from '../cor
 import { ABOUT } from '../core/about'
 import type { LyricLine } from '../core/types'
 import type { PlayerInfo } from '../core/bridge'
-import type { CandidateBoard, LyricCandidate, LyricSourceSpec } from '../core/bridge'
+import type {
+  CandidateBoard,
+  ForegroundInfo,
+  LyricCandidate,
+  LyricSourceSpec,
+} from '../core/bridge'
 import {
   appVersion,
   checkUpdate,
   clearLyricCache,
   takeUpdateNotice,
   closeSettingsWindow,
+  applyUpdate,
+  cancelUpdate,
   dataDir,
   downloadLyric,
+  downloadUpdate,
   exportLog,
+  gameForeground,
+  gameSetMarked,
+  listenUpdateProgress,
+  updateReady,
   lyricOutDir,
   openLyricOutDir,
   searchLyrics,
@@ -68,9 +80,11 @@ const fonts = ref<string[]>([...CURATED])
 
 const TABS = [
   { id: 'general', label: '常规' },
-  { id: 'lyrics', label: '歌词' },
-  { id: 'download', label: '下载' },
   { id: 'look', label: '外观' },
+  { id: 'lyrics', label: '歌词' },
+  { id: 'download', label: '歌词下载' },
+  // 判定靠盯前台窗口，且只在这批行为上做叠加，所以标 BETA 提醒一句
+  { id: 'game', label: '游戏模式' },
   { id: 'about', label: '关于' },
 ] as const
 
@@ -857,6 +871,7 @@ async function doImport(file: string): Promise<void> {
 }
 
 let offDrop: (() => void) | null = null
+let offUpdateProgress: (() => void) | null = null
 
 /* --------------------------------------------------------------- 关于 */
 
@@ -969,6 +984,109 @@ async function openLink(url: string): Promise<void> {
   else window.open(url, '_blank')
 }
 
+/* --------------------------------------------------------------- 下载更新 */
+
+/**
+ * idle → downloading → ready。
+ * 「稍后重启」不做成按钮：关掉设置页不动就行，下次打开时 `update_ready`
+ * 会把状态恢复成 ready，已下好的文件继续有效。
+ */
+const dlState = ref<'idle' | 'downloading' | 'ready'>('idle')
+const dlProgress = ref({ received: 0, total: 0, percent: 0 })
+const dlError = ref('')
+
+const dlText = computed(() => {
+  const { received, total, percent } = dlProgress.value
+  const mb = (n: number) => (n / 1048576).toFixed(1)
+  if (!total) return `已下载 ${mb(received)} MB`
+  return `${mb(received)} / ${mb(total)} MB（${percent}%）`
+})
+
+async function doDownloadUpdate(): Promise<void> {
+  if (dlState.value === 'downloading') return
+  dlState.value = 'downloading'
+  dlError.value = ''
+  dlProgress.value = { received: 0, total: 0, percent: 0 }
+  const r = await downloadUpdate()
+  if (r.path) {
+    dlState.value = 'ready'
+  } else {
+    dlState.value = 'idle'
+    dlError.value = r.error || '下载失败'
+  }
+}
+
+function doCancelDownload(): void {
+  cancelUpdate()
+  dlState.value = 'idle'
+  dlError.value = ''
+}
+
+async function doApplyUpdate(): Promise<void> {
+  const r = await applyUpdate()
+  // 成功的话进程马上就没了，这里只会拿到失败
+  if (r.error) dlError.value = r.error
+}
+
+/* --------------------------------------------------------------- 游戏模式 */
+
+const fg = ref<ForegroundInfo | null>(null)
+let fgTimer: number | null = null
+
+function samePath(a: string, b: string): boolean {
+  return a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase()
+}
+
+async function refreshForeground(): Promise<void> {
+  if (!isTauri) return
+  fg.value = await gameForeground()
+}
+
+/** 当前前台程序在标记列表里的那一项（没有就 null） */
+const markedCurrent = computed(() => {
+  const cur = fg.value
+  if (!cur) return null
+  return settings.game.marked.find((g) => samePath(g.path, cur.path)) ?? null
+})
+
+function pushGameMarked(): void {
+  if (!isTauri) return
+  void gameSetMarked(
+    settings.game.marked.map((g) => g.path),
+    settings.game.marked.filter((g) => g.hide).map((g) => g.path),
+  )
+}
+
+function toggleMarkCurrent(): void {
+  const cur = fg.value
+  if (!cur) {
+    say('没有读到前台程序')
+    return
+  }
+  const hit = markedCurrent.value
+  if (hit) {
+    settings.game.marked = settings.game.marked.filter((g) => g !== hit)
+    say(`已取消标记：${hit.name}`)
+  } else {
+    settings.game.marked.push({ path: cur.path, name: cur.name, hide: false })
+    say(`已标记：${cur.name}`)
+  }
+  saveSettings()
+  pushGameMarked()
+}
+
+function removeMarked(path: string): void {
+  settings.game.marked = settings.game.marked.filter((g) => g.path !== path)
+  saveSettings()
+  pushGameMarked()
+}
+
+function toggleHide(g: { path: string; hide: boolean }, on: boolean): void {
+  g.hide = on
+  saveSettings()
+  pushGameMarked()
+}
+
 /* --------------------------------------------------------------- 持久化 */
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
@@ -1001,6 +1119,14 @@ watch(
     if (playerTimer) {
       clearInterval(playerTimer)
       playerTimer = null
+    }
+    if (fgTimer) {
+      clearInterval(fgTimer)
+      fgTimer = null
+    }
+    if (v === 'game') {
+      void refreshForeground()
+      fgTimer = window.setInterval(() => void refreshForeground(), 1000)
     }
     if (v !== 'lyrics') return
     void refreshPlayers()
@@ -1038,6 +1164,13 @@ onMounted(async () => {
 
   // 输出目录在页面打开时取一次就够（exe 位置不会中途变）
   void loadOutDir()
+
+  // 上次已经下好更新、但没重启就关了设置：恢复成"立即重启"
+  offUpdateProgress = await listenUpdateProgress((p) => {
+    dlProgress.value = p
+  })
+  if (isTauri && (await updateReady())) dlState.value = 'ready'
+  pushGameMarked()
 
   // 设置窗口自己接一路播放器（SMTC + 本地歌词缓存）：
   // 预览要显示"当前这一句"，就不能再拿演示歌词凑数。
@@ -1079,6 +1212,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  offUpdateProgress?.()
+  if (fgTimer) clearInterval(fgTimer)
   cancelAnimationFrame(raf)
   if (saveTimer) clearTimeout(saveTimer)
   if (syncTimer) clearInterval(syncTimer)
@@ -1121,6 +1256,7 @@ onBeforeUnmount(() => {
           @click="tab = t.id"
         >
           {{ t.label }}
+          <em v-if="t.id === 'game'" class="betatag">BETA</em>
         </button>
         <div class="nav-spacer"></div>
         <div class="now" :title="trackLine">
@@ -1527,6 +1663,87 @@ onBeforeUnmount(() => {
             </div>
             <p class="hint">
               保存为 .lrc 文件。歌词来自第三方曲库，可能存在错字、缺句或时间轴偏差。
+            </p>
+          </section>
+
+          <!-- ---------------------------------------------------- 游戏模式 -->
+          <section v-show="tab === 'game'">
+            <h3>游戏模式 <em class="betatag">BETA</em></h3>
+            <p class="hint">
+              测试功能，可能出现问题。每隔一秒看一眼前台窗口，命中下面标记的程序时才生效；
+              切走或退出游戏后立刻恢复原来的设置，标记会一直保留。
+            </p>
+
+            <div class="row">
+              <span class="lbl">当前前台</span>
+              <div class="grow muted" :title="fg?.path || ''">
+                {{ fg ? fg.name : '没有读到（切到别的程序再看）' }}
+              </div>
+              <button class="mini" :disabled="!fg" @click="toggleMarkCurrent">
+                {{ markedCurrent ? '取消标记' : '标记为游戏' }}
+              </button>
+            </div>
+            <p class="hint">
+              显示的是"切到本设置页之前"的那个程序 —— 本软件自己的窗口会被忽略。
+            </p>
+
+            <h3>已标记的程序</h3>
+            <div v-if="settings.game.marked.length" class="gamelist">
+              <div v-for="g in settings.game.marked" :key="g.path" class="gamerow">
+                <span class="gname" :title="g.path">{{ g.name }}</span>
+                <label class="gcheck">
+                  <input
+                    type="checkbox"
+                    :checked="g.hide"
+                    @change="toggleHide(g, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span>关闭词板</span>
+                </label>
+                <button class="rowdel" @click="removeMarked(g.path)">删除</button>
+              </div>
+            </div>
+            <p v-else class="hint">还没有标记任何程序。开着一个游戏（或任何不想被打扰的软件）时再来这一页。</p>
+
+            <h3>命中时的行为</h3>
+            <div class="swrow">
+              <label class="switch">
+                <span>自动锁定</span>
+                <input v-model="settings.game.autoLock" type="checkbox" />
+                <i></i>
+              </label>
+              <label class="switch">
+                <span>隐藏背景</span>
+                <input v-model="settings.game.hideBg" type="checkbox" />
+                <i></i>
+              </label>
+            </div>
+            <div class="swrow">
+              <label class="switch">
+                <span>禁用媒体控件</span>
+                <input v-model="settings.game.disableMedia" type="checkbox" />
+                <i></i>
+              </label>
+              <label class="switch">
+                <span>独立不透明度</span>
+                <input v-model="settings.game.opacityOn" type="checkbox" />
+                <i></i>
+              </label>
+            </div>
+            <div class="row">
+              <span class="lbl">不透明度</span>
+              <input
+                v-model.number="settings.game.opacity"
+                class="range"
+                type="range"
+                min="1"
+                max="255"
+                step="1"
+                :disabled="!settings.game.opacityOn"
+              />
+              <span class="val">{{ settings.game.opacity }}</span>
+            </div>
+            <p class="hint">
+              勾上「关闭词板」的程序在前台时，词板整个收起；其余几项对上面列表里的所有程序生效。
             </p>
           </section>
 
@@ -2137,9 +2354,35 @@ onBeforeUnmount(() => {
             <p v-if="updateState.text" class="hint" :class="`up-${updateState.kind}`">
               {{ updateState.text }}
             </p>
-            <div v-if="updateState.url" class="update-actions">
+            <!--
+              已下载完成：这一块不看 updateState —— 用户上次下好没重启就关了设置页，
+              重开时没有"发现新版本"的上下文，但文件还在，仍然要能把更新装上。
+            -->
+            <template v-if="dlState === 'ready'">
+              <div class="update-actions">
+                <button class="primary" @click="doApplyUpdate">立即重启</button>
+                <span class="muted dlpct">已下载完成，重启后自动替换</span>
+              </div>
+              <p class="hint">不想现在重启就关掉设置页，下次打开还能继续装。</p>
+            </template>
+            <!-- 发现新版本：先下载，下载完再让用户决定什么时候重启 -->
+            <template v-else-if="updateState.kind === 'new'">
+              <div v-if="dlState === 'idle'" class="update-actions">
+                <button class="primary" @click="doDownloadUpdate">下载更新</button>
+                <button v-if="updateState.url" class="mini" @click="openLink(updateState.url)">
+                  浏览器下载
+                </button>
+              </div>
+              <div v-else class="update-actions">
+                <div class="dlbar"><i :style="{ width: `${dlProgress.percent}%` }"></i></div>
+                <span class="muted dlpct">{{ dlText }}</span>
+                <button class="mini" @click="doCancelDownload">取消</button>
+              </div>
+            </template>
+            <div v-else-if="updateState.url" class="update-actions">
               <button class="primary" @click="openLink(updateState.url)">前往下载</button>
             </div>
+            <p v-if="dlError" class="hint up-error">下载失败：{{ dlError }}</p>
             <div v-if="notesHtml" class="notesblock">
               <div class="noteshead">{{ notesTitle }}</div>
               <!-- eslint-disable-next-line vue/no-v-html -- renderNotes 已先转义 HTML -->
@@ -2948,8 +3191,88 @@ section > h3:first-child {
 
 .update-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
   margin-top: 4px;
+}
+
+/* 下载进度：细长条 + 右边百分比文字，不抢按钮的位置 */
+.dlbar {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.dlbar i {
+  display: block;
+  height: 100%;
+  background: rgba(127, 212, 255, 0.8);
+  transition: width 160ms linear;
+}
+
+.dlpct {
+  flex: none;
+}
+
+/* 页签上的 BETA 角标 */
+.betatag {
+  margin-left: 5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 196, 102, 0.18);
+  color: #ffd08a;
+  font-size: 9.5px;
+  font-style: normal;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  vertical-align: 1px;
+}
+
+/* 游戏模式：标记列表 */
+.gamelist {
+  margin: 6px 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.gamerow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 9px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.gamerow:first-child {
+  box-shadow: none;
+}
+
+.gname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gcheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.5);
+  cursor: pointer;
+}
+
+.gcheck input {
+  accent-color: #7fd4ff;
+  cursor: pointer;
 }
 
 /* Release 说明是纯文本（还带换行），别按 HTML 渲染 */

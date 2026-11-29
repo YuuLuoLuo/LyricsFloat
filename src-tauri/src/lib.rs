@@ -1,17 +1,28 @@
 mod about;
 mod autostart;
 mod fonts;
+mod game;
 mod logbuf;
 mod lyrics;
 mod player;
 mod settings_io;
 mod startup;
 mod tray;
+mod updater;
 mod window;
 
 use tauri::{Manager, WindowEvent};
 
 pub fn run() {
+    // 更新相关的两个特殊模式必须在所有闸门之前处理：
+    // - `--probe-version`：刚下好的 exe 被叫起来报一次自己的版本号
+    // - `--apply-update`：等旧进程退出 → 覆盖旧 exe → 启动它
+    // 它们都可能是"同一时间存在两个实例"的状态，抢单实例互斥会直接失败。
+    let argv: Vec<String> = std::env::args().collect();
+    if updater::handle_probe_args(&argv) || updater::handle_apply_args(&argv) {
+        return;
+    }
+
     // 两道闸都在 tauri 起来之前：没过闸就直接返回，不写日志、不碰配置文件。
     // 顺序不能反 —— 单实例要先抢，否则第二个进程会跟第一个抢 session.log 和 running.mark。
     if !startup::acquire_single_instance() {
@@ -76,6 +87,13 @@ pub fn run() {
             settings_io::open_data_dir,
             settings_io::settings_import_file,
             settings_io::pick_lyric_folder,
+            updater::update_download,
+            updater::update_cancel,
+            updater::update_ready,
+            updater::update_apply,
+            game::game_set_marked,
+            game::game_is_on,
+            game::game_foreground,
         ])
         .setup(|app| {
             // 先判断上次有没有正常退出，再开始写这一轮的日志
@@ -99,6 +117,10 @@ pub fn run() {
             window::setup(app.handle())?;
             tray::setup(app.handle())?;
             player::spawn(app.handle().clone());
+            // 上次更新留下的备份/半截文件，启动时清掉
+            updater::cleanup();
+            // 盯前台窗口，命中用户标记的程序就通知两个窗口
+            game::spawn(app.handle().clone());
             // 便携版被挪过位置时，自启登记项里的路径会失效 —— 后台校正一次
             std::thread::spawn(autostart::sync_path);
             // 每次启动后台查一次更新；结果等设置页打开时再提示

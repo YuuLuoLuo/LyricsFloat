@@ -151,6 +151,33 @@ export interface AppSettings {
     /** `artist-title` = 歌手 - 歌名；`title-artist` = 歌名 - 歌手 */
     nameFmt: 'artist-title' | 'title-artist'
   }
+  /**
+   * 游戏模式（BETA）：前台命中标记过的程序时，临时改掉几项行为。
+   * 标记按完整路径存，退出软件后保留，下次启动照样生效。
+   */
+  game: {
+    marked: GameApp[]
+    /** 命中时自动锁定词板（平时没锁也锁上） */
+    autoLock: boolean
+    /** 命中时把背景收起来（覆盖「背景常显」） */
+    hideBg: boolean
+    /** 命中时禁用媒体控件，免得全屏游戏里误触 */
+    disableMedia: boolean
+    /** 命中时用一套独立的背景不透明度 */
+    opacityOn: boolean
+    /** 1~255，对着 alpha 用 */
+    opacity: number
+  }
+}
+
+/** 一个被标记为"游戏/勿打扰"的程序 */
+export interface GameApp {
+  /** exe 完整路径，作为唯一标识（同名不同目录算两个） */
+  path: string
+  /** 文件名，列表里显示用 */
+  name: string
+  /** 这个程序在前台时把词板关掉 */
+  hide: boolean
 }
 
 export const DEFAULTS: AppSettings = {
@@ -204,6 +231,14 @@ export const DEFAULTS: AppSettings = {
     pick: '',
   },
   download: { nameFmt: 'artist-title' },
+  game: {
+    marked: [],
+    autoLock: false,
+    hideBg: false,
+    disableMedia: false,
+    opacityOn: false,
+    opacity: 200,
+  },
 }
 
 const KEY = 'lyricsfloat.settings.v3'
@@ -332,6 +367,21 @@ function tame(s: AppSettings): AppSettings {
 
   // 下载命名格式只认两种，导入的配置里写了别的一律回默认
   if (s.download.nameFmt !== 'title-artist') s.download.nameFmt = 'artist-title'
+
+  // 游戏模式：标记列表逐项校验（导入的配置可能是手写的），透明度夹到 1~255
+  const rawMarked = Array.isArray(s.game.marked) ? s.game.marked : []
+  const marked: { path: string; name: string; hide: boolean }[] = []
+  for (const it of rawMarked) {
+    if (!it || typeof it.path !== 'string' || !it.path.trim()) continue
+    if (marked.some((x) => x.path.toLowerCase() === it.path.toLowerCase())) continue
+    const name =
+      typeof it.name === 'string' && it.name.trim()
+        ? it.name
+        : it.path.split(/[\\/]/).filter(Boolean).pop() || it.path
+    marked.push({ path: it.path, name, hide: it.hide === true })
+  }
+  s.game.marked = marked
+  s.game.opacity = Math.min(255, Math.max(1, Math.round(s.game.opacity || 200)))
 
   // 词源：丢掉形状不对的条目，内置源缺了就补回末尾 —— 内置源不可删，
   // 导入的 json 里少一个也不该让歌词搜索直接失效
@@ -469,6 +519,12 @@ export interface Runtime {
   notice: string
   /** 右键菜单是否展开（仅词板窗口） */
   menuOpen: boolean
+  /** 游戏模式：当前前台是不是用户标记过的程序 */
+  gameOn: boolean
+  /** 命中的程序名（为空表示没有命中） */
+  gameName: string
+  /** 命中的程序是否要求"开启时关闭词板" */
+  gameHide: boolean
 }
 
 export const runtime = reactive<Runtime>({
@@ -492,6 +548,11 @@ export const runtime = reactive<Runtime>({
   sourceId: '',
   notice: '',
   menuOpen: false,
+  /** 游戏模式：当前前台是不是标记过的程序（Rust 侧推送） */
+  gameOn: false,
+  gameName: '',
+  /** 命中的程序是否要求"关闭词板" */
+  gameHide: false,
 })
 
 /** 是否显示玻璃底。显形状态由 Rust 的悬停轮询决定（设置页打开时会强制显形） */

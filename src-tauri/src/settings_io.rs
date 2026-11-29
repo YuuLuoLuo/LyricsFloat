@@ -207,7 +207,7 @@ pub fn settings_pick_import() -> Option<String> {
 /// 实际在用的数据目录：优先 settings.json 的父目录。
 /// APPDATA 被策略锁死时会退回 exe 目录，那时 report 的和 open 的必须是同一个地方，
 /// 所以两个命令都走这里。
-fn data_dir() -> Option<PathBuf> {
+pub(crate) fn data_dir() -> Option<PathBuf> {
     settings_path()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .or_else(appdata_dir)

@@ -600,6 +600,22 @@ export async function onMoved(cb: () => void): Promise<() => void> {
 
 /* --------------------------------------------------------------- 事件 */
 
+/** 游戏模式命中的前台程序 */
+export interface GamePayload {
+  on: boolean
+  path: string
+  name: string
+  /** 这个程序要求"开启时关闭词板" */
+  hide: boolean
+}
+
+/** 更新下载进度 */
+export interface UpdateProgress {
+  received: number
+  total: number
+  percent: number
+}
+
 export interface NativeHandlers {
   onReveal?: (on: boolean) => void
   onLocked?: (locked: boolean) => void
@@ -607,6 +623,8 @@ export interface NativeHandlers {
   onTrackChanged?: (p: unknown) => void
   onTick?: (p: unknown) => void
   onStopped?: () => void
+  onGameMode?: (p: GamePayload) => void
+  onUpdateProgress?: (p: UpdateProgress) => void
 }
 
 export async function listenNative(h: NativeHandlers): Promise<() => void> {
@@ -620,10 +638,84 @@ export async function listenNative(h: NativeHandlers): Promise<() => void> {
       await listen('track-changed', (e) => h.onTrackChanged?.(e.payload)),
       await listen('player-tick', (e) => h.onTick?.(e.payload)),
       await listen('player-stopped', () => h.onStopped?.()),
+      await listen<GamePayload>('game-mode', (e) => h.onGameMode?.(e.payload)),
+      await listen<UpdateProgress>('update-progress', (e) => h.onUpdateProgress?.(e.payload)),
     ]
     return () => offs.forEach((fn) => fn())
   } catch (err) {
     console.warn('[bridge] listenNative failed', err)
     return () => {}
+  }
+}
+
+/** 订阅更新下载进度（设置页单独用，不走 listenNative） */
+export async function listenUpdateProgress(
+  cb: (p: UpdateProgress) => void,
+): Promise<() => void> {
+  if (!isTauri) return () => {}
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    return await listen<UpdateProgress>('update-progress', (e) => cb(e.payload))
+  } catch {
+    return () => {}
+  }
+}
+
+/* ------------------------------------------------------------- 游戏模式 */
+
+export interface ForegroundInfo {
+  path: string
+  name: string
+  title: string
+}
+
+/** 推一份标记列表给 Rust（它在后台盯前台窗口） */
+export function gameSetMarked(marked: string[], hide: string[]): Promise<void> {
+  return call<void>('game_set_marked', { marked, hide }).then(() => undefined)
+}
+
+/** 当前前台窗口属于哪个程序；拿不到时返回 null */
+export function gameForeground(): Promise<ForegroundInfo | null> {
+  return call<ForegroundInfo | null>('game_foreground') as Promise<ForegroundInfo | null>
+}
+
+export function gameIsOn(): Promise<boolean> {
+  return call<boolean>('game_is_on').then((v) => v === true)
+}
+
+/* --------------------------------------------------------------- 更新 */
+
+/** 下载最新版 exe；失败时返回 error（网络问题居多） */
+export async function downloadUpdate(): Promise<{ path?: string; error?: string }> {
+  try {
+    if (!isTauri) return { error: '浏览器预览里不能更新' }
+    const mod = await import('@tauri-apps/api/core')
+    const path = await mod.invoke<string>('update_download')
+    return { path }
+  } catch (err) {
+    void logLine('WARN', `更新下载失败：${String(err)}`)
+    return { error: String(err) }
+  }
+}
+
+export function cancelUpdate(): void {
+  void call('update_cancel')
+}
+
+/** 已经下好、等着重启安装的版本文件路径 */
+export async function updateReady(): Promise<string> {
+  return (await call<string | null>('update_ready')) ?? ''
+}
+
+/** 启动更新程序并退出当前进程；失败返回错误文案 */
+export async function applyUpdate(): Promise<{ error?: string }> {
+  try {
+    if (!isTauri) return { error: '浏览器预览里不能更新' }
+    const mod = await import('@tauri-apps/api/core')
+    await mod.invoke('update_apply')
+    return {}
+  } catch (err) {
+    void logLine('WARN', `应用更新失败：${String(err)}`)
+    return { error: String(err) }
   }
 }

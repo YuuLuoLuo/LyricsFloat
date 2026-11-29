@@ -7,6 +7,7 @@ import { initPlayer, reapplyOffset } from './core/player'
 import { initSettingsFile } from './core/persist'
 import {
   isTauri,
+  gameSetMarked,
   listenNative,
   logLine,
   restorePosition,
@@ -44,7 +45,9 @@ function loop(now: number) {
  * 换歌的瞬间曲名会短暂变化，所以藏之前等 900ms，避免每切一首歌闪一下。
  */
 function syncPark(): void {
-  const want = settings.behavior.hideWhenIdle && !runtime.trackTitle
+  // 游戏模式里被标记"关闭词板"的程序在前台时，立刻收起，不等那 900ms
+  const byGame = runtime.gameOn && runtime.gameHide
+  const want = byGame || (settings.behavior.hideWhenIdle && !runtime.trackTitle)
   if (want === parked) return
   if (parkTimer) clearTimeout(parkTimer)
   parkTimer = setTimeout(
@@ -53,7 +56,29 @@ function syncPark(): void {
       parked = want
       void setBoardParked(want)
     },
-    want ? 900 : 0,
+    want && !byGame ? 900 : 0,
+  )
+}
+
+/**
+ * 游戏模式里的锁定：命中且开了「自动锁定」就强制锁上；
+ * 离开游戏（或关掉这个开关）时回到用户原本的设置。
+ *
+ * 注意别把强制锁定写回 `settings.behavior.locked` —— 那会把用户的偏好改掉，
+ * 下次退出游戏就变成"一直锁着"。lock-changed 回调里也加了同样的判断。
+ */
+async function syncGameLock(): Promise<void> {
+  if (!isTauri) return
+  const want = runtime.gameOn && settings.game.autoLock ? true : settings.behavior.locked
+  if (runtime.locked !== want) await setLocked(want)
+}
+
+/** 标记列表推给 Rust，它负责盯前台窗口 */
+function pushGameMarked(): void {
+  if (!isTauri) return
+  void gameSetMarked(
+    settings.game.marked.map((g) => g.path),
+    settings.game.marked.filter((g) => g.hide).map((g) => g.path),
   )
 }
 
@@ -75,7 +100,12 @@ watch(
   scheduleResize,
 )
 
-watch(() => [settings.behavior.hideWhenIdle, runtime.trackTitle], syncPark)
+watch(
+  () => [settings.behavior.hideWhenIdle, runtime.trackTitle, runtime.gameOn, runtime.gameHide],
+  syncPark,
+)
+watch([() => runtime.gameOn, () => settings.game.autoLock], () => void syncGameLock())
+watch(() => settings.game.marked, pushGameMarked, { deep: true })
 
 // 播放来源：词板窗口也推一次，保证「只开词板、不打开设置」时偏好同样生效
 watch(
@@ -112,10 +142,17 @@ onMounted(async () => {
       onLocked: (v) => {
         runtime.locked = v
         if (v) runtime.revealed = false
+        // 游戏模式的强制锁定不是用户的设置，别写回去
+        if (runtime.gameOn) return
         if (settings.behavior.locked !== v) {
           settings.behavior.locked = v
           saveSettings()
         }
+      },
+      onGameMode: (g) => {
+        runtime.gameOn = g.on
+        runtime.gameName = g.name
+        runtime.gameHide = g.hide
       },
     })
     offNative = () => {
@@ -123,6 +160,7 @@ onMounted(async () => {
       off()
     }
 
+    pushGameMarked()
     await setPlayerPref(settings.lyric.player)
     await setPlayerPin(settings.lyric.pinPlayer)
     await applyBoard(settings)
