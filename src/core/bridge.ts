@@ -140,7 +140,7 @@ export async function downloadLyric(args: {
       duration,
       sources,
       id,
-      nameFmt,
+      fmt: nameFmt,
     })
     return { path }
   } catch (err) {

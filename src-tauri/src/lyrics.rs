@@ -1463,7 +1463,8 @@ pub async fn download_lyric(
     duration: f64,
     sources: Option<Vec<SourceSpec>>,
     id: String,
-    name_fmt: String,
+    // 参数名不用 name_fmt：单成 fmt，免得前端 camelCase 映射出岔子
+    fmt: String,
 ) -> Result<String, String> {
     let sources = sources.unwrap_or_default();
     let t = title.trim().to_string();
@@ -1478,7 +1479,7 @@ pub async fn download_lyric(
         // 手动搜索不会走这里：搜索结果的 id 带具体候选，缓存 key 也对得上时同样能命中。
         if let Some(hit) = read_cache(&cache_key(&t, &a, &sig, &id)) {
             crate::logbuf::info(&format!("下载命中本地缓存：{t} - {a}"));
-            return save_lyric_file(&hit, &name_fmt, &t, &a);
+            return save_lyric_file(&hit, &fmt, &t, &a);
         }
 
         let tk = track_key(&t, &a);
@@ -1518,7 +1519,7 @@ pub async fn download_lyric(
         }
 
         let r = got.ok_or_else(|| "这份歌词没有可用内容".to_string())?;
-        save_lyric_file(&r, &name_fmt, &t, &a)
+        save_lyric_file(&r, &fmt, &t, &a)
     })
     .await
     .map_err(|e| e.to_string())?
