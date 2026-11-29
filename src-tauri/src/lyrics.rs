@@ -19,7 +19,7 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 
 /// 匹配算法版本，参与缓存 key 的哈希。
 /// 改了打分规则就 +1：用户不用手动清缓存，旧结果自动作废。
-const MATCH_VERSION: u32 = 5;
+const MATCH_VERSION: u32 = 6;
 
 const SRC_NETEASE: &str = "netease";
 const SRC_LRCLIB: &str = "lrclib";
@@ -519,7 +519,7 @@ fn collect(
                     let got: Vec<(LyricCandidate, Handle)> = match id.as_str() {
                         SRC_NETEASE => netease_candidates(&t, &a, duration),
                         SRC_LRCLIB => lrclib_candidates(&t, &a, duration),
-                        SRC_LRCCX => lrccx_lookup(&t, &a, duration).into_iter().collect(),
+                        SRC_LRCCX => lrccx_candidates(&t, &a, duration),
                         _ => Vec::new(),
                     };
                     log_source(&id, &got, t0);
@@ -938,44 +938,80 @@ fn lrclib_lyric(item: &LrItem) -> Option<LyricResult> {
 /// 好处是只要「歌名 + 歌手」，不吃时长，能捞到网易云/LRCLIB 都没有的中文歌；
 /// 代价是个人维护的公开实例，说不准哪天限流或关停，所以只当兜底用。
 /// 它返回的是纯文本 LRC，还带 `[Verse]` / `[Chorus]` 段落标签（sanitize 会丢掉）。
-fn lrccx_lookup(
+/// lrc.cx（LrcApi 公开实例，背后是 Apple Music / 酷狗曲库）的搜索结果。
+#[derive(Deserialize)]
+struct LrcCxItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    duration: Option<f64>,
+    /// 多数条目直接带整份 LRC；没有的要再请求一次，这里一律当没有
+    #[serde(default)]
+    lrc: Option<String>,
+}
+
+/// 搜 lrc.cx 的候选。
+///
+/// **必须用 `/jsonapi` 这个搜索接口**：它会返回十来条带曲名/歌手/时长的结果。
+/// 老的 `/lyrics?title=` 是"模糊匹配直接给一首"，既没有曲名也没有歌手，
+/// 歌名没打全时它会固定返回一首毫不相干的歌，还被我们当成用户搜的那首显示出来
+/// （下载页里那条"曲名=用户输入、歌手未知"的假结果就是这么来的）。
+fn lrccx_candidates(
     title: &str,
     artist: &str,
     duration: f64,
-) -> Option<(LyricCandidate, Handle)> {
-    let url = format!(
-        "https://api.lrc.cx/lyrics?title={}&artist={}",
-        encode(title),
-        encode(artist)
-    );
-    let body = http_get(&url, None)?;
-    let text = body.trim();
-    // 出错时会返回 JSON 或 HTML，直接当没找到
-    if text.is_empty() || text.starts_with('{') || text.starts_with('<') {
-        return None;
+) -> Vec<(LyricCandidate, Handle)> {
+    let mut url = format!("https://api.lrc.cx/jsonapi?title={}", encode(title));
+    if !artist.trim().is_empty() {
+        url.push_str(&format!("&artist={}", encode(artist)));
     }
-    let lrc = sanitize(text)?;
-    let synced = lrc.lines().any(is_time_tag);
+    let Some(body) = http_get(&url, None) else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<LrcCxItem>>(&body) else {
+        return Vec::new();
+    };
 
-    Some((
-        LyricCandidate {
-            source: source_label(SRC_LRCCX).into(),
-            source_id: SRC_LRCCX.into(),
-            title: title.to_string(),
-            artist: artist.to_string(),
-            duration,
-            synced,
-            // 它内部已经按歌名+歌手匹配过，但外面没法交叉验证，
-            // 固定给 60：高于 MIN_SCORE 能用，低于 GOOD_ENOUGH 不抢自动模式的位。
-            score: 60.0,
-            chosen: false,
-        },
-        Handle::Lrccx {
-            lrc,
-            title: title.to_string(),
-            artist: artist.to_string(),
-        },
-    ))
+    let mut out: Vec<(LyricCandidate, Handle)> = Vec::new();
+    for it in items {
+        let Some(raw) = it.lrc.as_deref().filter(|x| !x.trim().is_empty()) else {
+            continue;
+        };
+        let Some(lrc) = sanitize(raw) else {
+            continue;
+        };
+        let synced = lrc.lines().any(is_time_tag);
+        let dur = it.duration.unwrap_or(0.0);
+        let score = unified_score(title, artist, duration, &it.title, &it.artist, dur, synced);
+        if score < MIN_SCORE {
+            continue;
+        }
+        out.push((
+            LyricCandidate {
+                source: source_label(SRC_LRCCX).into(),
+                source_id: SRC_LRCCX.into(),
+                title: it.title.clone(),
+                artist: it.artist.clone(),
+                duration: dur,
+                synced,
+                score,
+                chosen: false,
+            },
+            Handle::Lrccx {
+                lrc,
+                title: it.title,
+                artist: it.artist,
+            },
+        ));
+    }
+    out.sort_by(|a, b| {
+        b.0.score
+            .partial_cmp(&a.0.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
 }
 
 // ---------------------------------------------------------------- 取歌词
@@ -1094,8 +1130,16 @@ fn unified_score(
     if !target.is_empty() && !name.is_empty() {
         if name == target {
             score += 60.0;
-        } else if name.contains(&target) || target.contains(&name) {
+        } else if name.contains(&target) {
+            // 候选名比查询长：用户没打全（"晴天" → "晴天(Live版)"），正常
             score += 34.0;
+        } else if target.contains(&name) {
+            // 反过来：候选只是查询里的一小段，多半是另一首歌。
+            // 查"奥黛塔，快去陪我堆个雪人吧"却捞到《雪人》就是这么来的 ——
+            // 短到不足查询一半时只算弱匹配，交给 MIN_SCORE 丢掉。
+            let n = name.chars().count();
+            let t = target.chars().count();
+            score += if n * 2 >= t { 34.0 } else { 15.0 };
         }
     }
 
@@ -1860,6 +1904,17 @@ mod tests {
         ];
         let cands = vec![fake("local:1", 45.0), fake("netease", 110.0)];
         assert_eq!(claim_index(&cands, &specs), Some(1));
+    }
+
+    /// 查询里只是"包含"了一个短歌名（《雪人》之于"奥黛塔，快去陪我堆个雪人吧"）
+    /// 不算匹配，不该出现在结果里
+    #[test]
+    fn short_snippet_in_query_is_weak() {
+        let s = unified_score("奥黛塔，快去陪我堆个雪人吧", "", 0.0, "雪人", "沈音音", 0.0, true);
+        assert!(s < MIN_SCORE, "弱匹配分数过高：{s}");
+        // 反过来（查询没打全）仍然算有效匹配
+        let p = unified_score("奥黛塔", "", 0.0, "奥黛塔，快去陪我堆个雪人吧", "洛天依", 0.0, true);
+        assert!(p >= MIN_SCORE, "没打全的歌名被误杀：{p}");
     }
 
     #[test]
