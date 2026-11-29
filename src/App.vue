@@ -20,6 +20,12 @@ import {
   setAlwaysOnTop,
 } from './core/bridge'
 
+/**
+ * 调试出口：`--remote-debugging-port` 起来后可以在 CDP 里直接读状态。
+ * 只暴露只读引用，不改任何行为；线上留着也无害（词板本来就是个本地浮层）。
+ */
+;(window as unknown as Record<string, unknown>).__lf = { runtime, settings, clock }
+
 let raf = 0
 let offNative: (() => void) | null = null
 let poll: ReturnType<typeof setInterval> | null = null

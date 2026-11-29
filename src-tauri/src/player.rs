@@ -252,7 +252,14 @@ pub fn spawn(app: AppHandle) {
         let mut ticks: u64 = 0;
 
         loop {
-            match read_snapshot(&mut pause) {
+            // 整拍的耗时：单次采样里任何一个 WinRT 调用卡住都会体现在这里
+            let t_tick = std::time::Instant::now();
+            let snap = read_snapshot(&mut pause);
+            let tick_ms = t_tick.elapsed().as_millis();
+            if tick_ms > 400 {
+                crate::logbuf::info(&format!("采样耗时 {tick_ms}ms（正常 < 20ms）"));
+            }
+            match snap {
                 Some(np) => {
                     was_alive = true;
                     store(Some(&np));
@@ -410,11 +417,15 @@ where
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let Some(mgr) = manager() else { return false };
+    let Some(mgr) = manager() else {
+        crate::logbuf::info("媒体命令：没有 SMTC 管理器");
+        return false;
+    };
     // 命令必须发到"词板正在读的那个会话"上，选会话逻辑与 read_snapshot 共用。
     // 用 GetCurrentSession 会在指定了播放来源、或有别的会话抢走 current 时打错对象。
     let t0 = std::time::Instant::now();
     let Some(session) = pick_session(&mgr) else {
+        crate::logbuf::info("媒体命令：没选中会话");
         return false;
     };
     let pick_ms = t0.elapsed().as_millis();
@@ -437,10 +448,10 @@ where
     let t0 = std::time::Instant::now();
     let ok = tauri::async_runtime::spawn_blocking(f).await.unwrap_or(false);
     // 播放器回话慢的时候要能一眼看出来是它慢，别再去猜主线程被卡住了
+    // 媒体命令是低频操作（用户手点），每次都记：出问题时能直接看出是"命令没发出去"
+    // 还是"播放器回话慢"，不用再靠猜。
     let ms = t0.elapsed().as_millis();
-    if ms >= 300 {
-        crate::logbuf::info(&format!("媒体命令 {name} 耗时 {ms}ms（结果 {ok}）"));
-    }
+    crate::logbuf::info(&format!("媒体命令 {name} 返回 {ok}，耗时 {ms}ms"));
     ok
 }
 
@@ -650,13 +661,25 @@ fn pick_session(
 fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
     // 复用缓存的管理器。**绝对不要在这里 RequestAsync**，那会每秒 4 次泄漏线程池线程。
     let mgr = manager()?;
+    let t_all = std::time::Instant::now();
     let session = pick_session(&mgr)?;
+    let t_pick = t_all.elapsed().as_millis();
     let aumid = aumid_of(&session);
     let app = app_name(&aumid);
+    let t0 = std::time::Instant::now();
     let playing = is_playing(&session);
+    let t_play = t0.elapsed().as_millis();
+    if t_pick > 200 || t_play > 200 {
+        crate::logbuf::info(&format!("采样慢：选会话 {t_pick}ms / 播放状态 {t_play}ms"));
+    }
 
     // 时间线属性是同步读取（`GetTimelineProperties` 不起异步操作），可以每拍读。
+    let t_tl = std::time::Instant::now();
     let tl = session.GetTimelineProperties().ok();
+    let t_tl = t_tl.elapsed().as_millis();
+    if t_tl > 200 {
+        crate::logbuf::info(&format!("采样慢：时间线 {t_tl}ms"));
+    }
     let raw = tl
         .as_ref()
         .and_then(|t| t.Position().ok())
@@ -678,7 +701,12 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
     // 实测过这笔开销到底有多大：`TryGetMediaPropertiesAsync` 跑 600 次线程只涨 2 个
     // （0.0033 次/次，而且会饱和），真正的泄漏源是 `Manager::RequestAsync`
     // （0.03 次/次），那个已经改成只取一次了。所以这里**每拍读，别省**。
+    let t_props = std::time::Instant::now();
     let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+    let t_props = t_props.elapsed().as_millis();
+    if t_props > 200 {
+        crate::logbuf::info(&format!("采样慢：读媒体属性 {t_props}ms"));
+    }
     let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
     let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();

@@ -161,15 +161,50 @@ fn off() -> GameEvent {
     }
 }
 
+/// 取窗口标题，**必须带超时**。
+///
+/// `GetWindowTextW` 对别的进程的窗口是「发 WM_GETTEXT 然后等对方处理」，
+/// 对方（播放器这类 Electron 应用）一忙就把我们卡住，顺手把它的消息队列也搅乱 ——
+/// 实测每 900ms 干一次，能让网易云的 SMTC 暂停延迟掉到 6~10 秒。
+/// `SendMessageTimeoutW` 只等 60ms，等不到就当没有标题。
 #[cfg(windows)]
-fn app_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<ForegroundInfo> {
+fn window_title(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT,
+    };
+
+    unsafe {
+        let mut buf = [0u16; 256];
+        let mut out: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            windows::Win32::Foundation::WPARAM(buf.len()),
+            windows::Win32::Foundation::LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            60,
+            Some(&mut out as *mut usize as *mut _),
+        );
+        if ok.0 == 0 || out == 0 {
+            return String::new();
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+    }
+}
+
+#[cfg(windows)]
+fn app_of_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    want_title: bool,
+) -> Option<ForegroundInfo> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     unsafe {
         if hwnd.is_invalid() {
@@ -195,13 +230,8 @@ fn app_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<ForegroundInf
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
 
-        let mut tbuf = [0u16; 256];
-        let tlen = GetWindowTextW(hwnd, &mut tbuf);
-        let title = if tlen > 0 {
-            String::from_utf16_lossy(&tbuf[..tlen as usize])
-        } else {
-            String::new()
-        };
+        // 轮询路径一律不读标题：那条路每 900ms 跑一次，碰一下对方窗口就够了
+        let title = if want_title { window_title(hwnd) } else { String::new() };
 
         let name = path
             .rsplit(['\\', '/'])
@@ -215,7 +245,7 @@ fn app_of_window(hwnd: windows::Win32::Foundation::HWND) -> Option<ForegroundInf
 #[cfg(windows)]
 fn foreground_app() -> Option<ForegroundInfo> {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    app_of_window(unsafe { GetForegroundWindow() })
+    app_of_window(unsafe { GetForegroundWindow() }, false)
 }
 
 #[cfg(windows)]
@@ -242,7 +272,8 @@ fn visible_processes() -> Vec<ForegroundInfo> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<ForegroundInfo> = Vec::new();
     for h in hwnds {
-        let Some(info) = app_of_window(h) else { continue };
+        // 列表里要显示窗口标题（同名进程靠它区分），这里有超时兜底
+        let Some(info) = app_of_window(h, true) else { continue };
         // 本软件自己不给标记（标了也没意义），同名进程只留一条
         if is_self(&info.path) || !seen.insert(lower(&info.path)) {
             continue;
