@@ -19,7 +19,7 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 
 /// 匹配算法版本，参与缓存 key 的哈希。
 /// 改了打分规则就 +1：用户不用手动清缓存，旧结果自动作废。
-const MATCH_VERSION: u32 = 3;
+const MATCH_VERSION: u32 = 4;
 
 const SRC_NETEASE: &str = "netease";
 const SRC_LRCLIB: &str = "lrclib";
@@ -1096,11 +1096,28 @@ fn sanitize(raw: &str) -> Option<String> {
 
         // `[Verse]` / `[Chorus]` 这种段落标签既不是歌词也不是时间行，整行丢掉。
         // lrc.cx（酷狗镜像）返回的 LRC 会带这些。
-        if t.starts_with('[') && !is_time_tag(t) {
+        //
+        // 逐字歌词（YRC）的行头是 `[开始ms,时长ms]`，**不是** `[mm:ss.xx]`。
+        // 以前这里只认后者，于是网易云返回的 yrc 整篇被当成"非时间行"扔光，
+        // 逐字高亮永远没有数据 —— 看起来就像"这功能大半时候不生效"。
+        if t.starts_with('[') && !is_time_tag(t) && !is_yrc_line(t) {
             continue;
         }
 
-        let body = t.split(']').last().unwrap_or("").trim().to_string();
+        let yrc = is_yrc_line(t);
+        // 逐字行的正文前面还挂着 `(开始,时长,0)`，得先剥掉才能认出"作词 : 某某"
+        let raw_body = t.split(']').last().unwrap_or("").trim();
+        let body = if yrc {
+            strip_yrc_words(raw_body)
+        } else {
+            raw_body.to_string()
+        };
+        let body = body.trim();
+
+        // 逐字稿里有一批 `[0,0](0,0,0)` 的空行，留着会变成词板上的空白句
+        if yrc && body.is_empty() {
+            continue;
+        }
 
         let is_credit = CREDITS
             .iter()
@@ -1109,7 +1126,7 @@ fn sanitize(raw: &str) -> Option<String> {
         if is_credit {
             continue;
         }
-        if is_time_tag(t) && !body.is_empty() {
+        if (is_time_tag(t) || yrc) && !body.is_empty() {
             timed += 1;
         }
         out.push(t.to_string());
@@ -1120,6 +1137,45 @@ fn sanitize(raw: &str) -> Option<String> {
     } else {
         Some(out.join("\n"))
     }
+}
+
+/// 去掉 YRC 正文里的 `(开始ms,时长ms,0)` 标记，只留字面。
+fn strip_yrc_words(body: &str) -> String {
+    let mut text = String::new();
+    let mut tail = body;
+    while let Some(i) = tail.find('(') {
+        match tail[i..].find(')') {
+            Some(j) => {
+                text.push_str(&tail[..i]);
+                tail = &tail[i + j + 1..];
+            }
+            None => break,
+        }
+    }
+    text.push_str(tail);
+    text
+}
+
+/// 是不是逐字歌词（YRC）的行头：`[开始ms,时长ms]`。
+fn is_yrc_line(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix('[') else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    let inner = &rest[..end];
+    let mut parts = inner.split(',');
+    let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    !a.is_empty()
+        && !b.is_empty()
+        && a.chars().all(|c| c.is_ascii_digit())
+        && b.chars().all(|c| c.is_ascii_digit())
 }
 
 /// 是不是 `[mm:ss.xx]` 形式的时间标签
@@ -1328,6 +1384,251 @@ pub fn clear_lyric_cache() -> CacheClearResult {
     out
 }
 
+// ---------------------------------------------------------------- 下载歌词
+
+/// 下载用的一次搜索结果。和播放用的 `LAST_SEARCH` 分开：这里搜的是用户手输的
+/// 歌名，不该影响词板上正在播的那首歌的候选清单。
+static DL_SEARCH: Mutex<Option<(String, String, Vec<LyricCandidate>, Vec<Handle>)>> =
+    Mutex::new(None);
+
+/// 下载输出目录：exe 同级的 `歌词` 文件夹（不存在就建）。
+pub fn out_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("歌词");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+#[tauri::command]
+pub fn lyric_out_dir() -> String {
+    out_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn open_lyric_out_dir() -> bool {
+    let Some(dir) = out_dir() else {
+        return false;
+    };
+    crate::settings_io::open_in_explorer(&dir)
+}
+
+/// 只搜索、不写盘：给「下载」页列候选用。
+///
+/// 和播放走同一套 `collect` + `unified_score`，所以手输歌名搜出来的排序
+/// 跟自动匹配时是一致的。
+#[tauri::command]
+pub async fn search_lyrics(
+    title: String,
+    artist: String,
+    duration: f64,
+    sources: Option<Vec<SourceSpec>>,
+) -> Vec<LyricCandidate> {
+    let sources = sources.unwrap_or_default();
+    let t = title.trim().to_string();
+    let a = artist.trim().to_string();
+    if t.is_empty() {
+        return Vec::new();
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let (cands, handles) = collect(&t, &a, duration, &sources);
+        if let Ok(mut g) = DL_SEARCH.lock() {
+            *g = Some((track_key(&t, &a), source_sig(&sources), cands.clone(), handles));
+        }
+        let mut out: Vec<LyricCandidate> = cands
+            .into_iter()
+            .filter(|c| c.score >= MIN_SCORE)
+            .collect();
+        out.sort_by(|x, y| {
+            y.score
+                .partial_cmp(&x.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out.truncate(12);
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 下载一条歌词到 `歌词` 文件夹，返回落盘路径。
+///
+/// `id` 是候选的 `candidate_id`；传空串表示"自己挑最好的一条"
+/// （词板上的「下载当前歌词」走这条路）。
+#[tauri::command]
+pub async fn download_lyric(
+    title: String,
+    artist: String,
+    duration: f64,
+    sources: Option<Vec<SourceSpec>>,
+    id: String,
+    name_fmt: String,
+) -> Result<String, String> {
+    let sources = sources.unwrap_or_default();
+    let t = title.trim().to_string();
+    let a = artist.trim().to_string();
+    if t.is_empty() {
+        return Err("没有可下载的曲目".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let sig = source_sig(&sources);
+
+        // 播放中的歌词多半已经在本地缓存里（词板刚取过），直接落盘，不用再联网。
+        // 手动搜索不会走这里：搜索结果的 id 带具体候选，缓存 key 也对得上时同样能命中。
+        if let Some(hit) = read_cache(&cache_key(&t, &a, &sig, &id)) {
+            crate::logbuf::info(&format!("下载命中本地缓存：{t} - {a}"));
+            return save_lyric_file(&hit, &name_fmt, &t, &a);
+        }
+
+        let tk = track_key(&t, &a);
+        // 刚才搜过同一首就直接用那批句柄，省掉一次重复搜索
+        let reuse = DL_SEARCH
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(rt, rs, _, _)| *rt == tk && *rs == sig);
+        let (cands, handles) = match reuse {
+            Some((_, _, c, h)) => (c, h),
+            None => collect(&t, &a, duration, &sources),
+        };
+
+        let mut got: Option<LyricResult> = None;
+        if id.is_empty() {
+            // 没有指定候选：按分数从高到低试，第一条真能取到内容的就是它
+            let mut order: Vec<usize> = (0..cands.len()).collect();
+            order.sort_by(|x, y| {
+                cands[*y]
+                    .score
+                    .partial_cmp(&cands[*x].score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for i in order {
+                if let Some(r) = take_lyric(&handles[i]) {
+                    got = Some(r);
+                    break;
+                }
+            }
+        } else {
+            let pos = cands
+                .iter()
+                .position(|c| candidate_id(c) == id)
+                .ok_or_else(|| "搜索结果里没有这一条，请重新搜索".to_string())?;
+            got = take_lyric(&handles[pos]);
+        }
+
+        let r = got.ok_or_else(|| "这份歌词没有可用内容".to_string())?;
+        save_lyric_file(&r, &name_fmt, &t, &a)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 落盘：`歌词/歌手 - 歌名.lrc`，返回绝对路径。
+///
+/// 逐字版本没有行级 LRC 时，退化成把 YRC 转成标准 LRC —— 下载出去的文件
+/// 要能被别的播放器读，不能只有本软件看得懂。
+fn save_lyric_file(
+    r: &LyricResult,
+    name_fmt: &str,
+    qtitle: &str,
+    qartist: &str,
+) -> Result<String, String> {
+    let text = if !r.lrc.trim().is_empty() {
+        r.lrc.clone()
+    } else {
+        yrc_to_lrc(&r.yrc)
+    };
+    if text.trim().is_empty() {
+        return Err("这份歌词没有可用内容".into());
+    }
+    let dir = out_dir().ok_or_else(|| "无法创建输出目录".to_string())?;
+    let stem = file_stem(name_fmt, &r.matched_title, &r.matched_artist, qtitle, qartist);
+    let path = dir.join(format!("{stem}.lrc"));
+    fs::write(&path, text).map_err(|e| format!("写入失败：{e}"))?;
+    crate::logbuf::info(&format!("歌词已下载：{}（{}）", path.display(), r.source));
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// 文件名里不能出现的字符换空格，顺手压掉连续空白和首尾的点/空格。
+fn safe_part(s: &str) -> String {
+    const BAD: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    let cleaned: String = s
+        .chars()
+        .map(|c| if BAD.contains(&c) || c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c| c == '.' || c == ' ')
+        .to_string()
+}
+
+/// 拼文件名主干。`name_fmt` 只有两种：`artist-title` / `title-artist`。
+fn file_stem(fmt: &str, mtitle: &str, martist: &str, qtitle: &str, qartist: &str) -> String {
+    let title = safe_part(if mtitle.trim().is_empty() { qtitle } else { mtitle });
+    let artist = safe_part(if martist.trim().is_empty() { qartist } else { martist });
+    let joined = if artist.is_empty() {
+        title.clone()
+    } else if title.is_empty() {
+        artist.clone()
+    } else if fmt == "title-artist" {
+        format!("{title} - {artist}")
+    } else {
+        format!("{artist} - {title}")
+    };
+    // 超长名字在 Windows 上容易碰到路径上限，按字符截断（别切坏汉字）
+    joined.chars().take(90).collect::<String>().trim_end().to_string()
+}
+
+/// YRC（逐字）转标准 LRC：只保留行时间轴。
+fn yrc_to_lrc(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let l = line.trim();
+        let Some(rest) = l.strip_prefix('[') else {
+            continue;
+        };
+        let Some(end) = rest.find(']') else {
+            continue;
+        };
+        let mut parts = rest[..end].split(',');
+        let Some(start) = parts.next().and_then(|x| x.trim().parse::<u64>().ok()) else {
+            continue;
+        };
+        if parts.next().is_none() {
+            continue;
+        }
+        // 去掉每个词前面的 (开始,时长,0)
+        let mut text = String::new();
+        let mut tail = &rest[end + 1..];
+        while let Some(i) = tail.find('(') {
+            if let Some(j) = tail[i..].find(')') {
+                text.push_str(&tail[..i]);
+                tail = &tail[i + j + 1..];
+            } else {
+                break;
+            }
+        }
+        text.push_str(tail);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let m = start / 60_000;
+        let sec = start % 60_000;
+        out.push_str(&format!(
+            "[{:02}:{:02}.{:02}]{}\n",
+            m,
+            sec / 1000,
+            (sec % 1000) / 10,
+            text
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,6 +1693,64 @@ mod tests {
         assert!(sanitize("[00:01.00]作词 : 某人\n[00:02.00]作曲 : 某人").is_none());
         let ok = sanitize("[00:01.00]作词 : 某人\n[00:12.00]第一句\n[00:15.00]第二句").unwrap();
         assert_eq!(ok.lines().count(), 2);
+    }
+
+    /// 逐字歌词（YRC）的行头是 `[开始ms,时长ms]`，不能被当成"非时间行"扔掉 ——
+    /// 这是逐字高亮大部分时候不生效的根因。
+    #[test]
+    fn sanitize_keeps_yrc_lines() {
+        let raw = "[1000,2000](1000,500,0)逐(1500,500,0)字\n[3000,1500](3000,750,0)第二句";
+        let ok = sanitize(raw).expect("yrc 整篇被扔了");
+        assert_eq!(ok.lines().count(), 2);
+        assert!(ok.contains("(1000,500,0)"));
+    }
+
+    /// 逐字稿开头的"作词/作曲"是 `[0,0](0,0,0) 作词 : 某某`，
+    /// 剥掉词标记后必须认得出来并丢掉，否则词板第一句就是署名。
+    #[test]
+    fn sanitize_drops_yrc_credits() {
+        let raw = "[0,0](0,0,0) 作词 : 唐恬\n[0,0](0,0,0) 作曲 : 钱雷\n\
+                   [1000,2000](1000,500,0)都(1500,500,0)是勇敢的\n\
+                   [3000,1500](3000,750,0)愛(3750,750,0)你";
+        let ok = sanitize(raw).expect("整篇被判成无效");
+        assert_eq!(ok.lines().count(), 2);
+        assert!(ok.contains("是勇敢的"));
+        assert!(!ok.contains("作词"));
+        assert_eq!(strip_yrc_words("(1000,500,0)都(1500,500,0)是"), "都是");
+    }
+
+    /// 落盘：路径 = exe 同级 `歌词/歌手 - 歌名.lrc`，内容是标准 LRC
+    #[test]
+    fn save_lyric_file_writes_lrc() {
+        let r = LyricResult {
+            lrc: "[00:01.00]第一句\n[00:03.00]第二句".into(),
+            trans: String::new(),
+            yrc: String::new(),
+            source: "网易云".into(),
+            source_id: "netease".into(),
+            matched_title: "歌名".into(),
+            matched_artist: "歌手".into(),
+        };
+        let path = save_lyric_file(&r, "artist-title", "x", "y").expect("写盘失败");
+        assert!(path.ends_with("歌手 - 歌名.lrc"), "{path}");
+        let body = fs::read_to_string(&path).expect("读回失败");
+        assert!(body.contains("第一句"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn yrc_to_lrc_keeps_line_times_only() {
+        let raw = "[61000,1200](61000,600,0)逐(61600,600,0)字";
+        assert_eq!(yrc_to_lrc(raw), "[01:01.00]逐字\n");
+    }
+
+    #[test]
+    fn file_stem_orders_and_sanitizing() {
+        assert_eq!(file_stem("artist-title", "歌名", "歌手", "x", "y"), "歌手 - 歌名");
+        assert_eq!(file_stem("title-artist", "歌名", "歌手", "x", "y"), "歌名 - 歌手");
+        assert_eq!(file_stem("artist-title", "", "", "歌名", "歌手"), "歌手 - 歌名");
+        assert_eq!(safe_part("a/b:c*?"), "a b c");
+        assert_eq!(safe_part("  尾巴有空格.  "), "尾巴有空格");
     }
 
     /// lrc.cx 的 LRC 带 [Verse] / [Chorus]，这些行不能算歌词

@@ -10,7 +10,7 @@ import { exportSettingsFile, importSettingsFile, initSettingsFile } from '../cor
 import { ABOUT } from '../core/about'
 import type { LyricLine } from '../core/types'
 import type { PlayerInfo } from '../core/bridge'
-import type { CandidateBoard, LyricCandidate } from '../core/bridge'
+import type { CandidateBoard, LyricCandidate, LyricSourceSpec } from '../core/bridge'
 import {
   appVersion,
   checkUpdate,
@@ -18,7 +18,11 @@ import {
   takeUpdateNotice,
   closeSettingsWindow,
   dataDir,
+  downloadLyric,
   exportLog,
+  lyricOutDir,
+  openLyricOutDir,
+  searchLyrics,
   pickLyricFolder,
   getAutostart,
   isTauri,
@@ -65,6 +69,7 @@ const fonts = ref<string[]>([...CURATED])
 const TABS = [
   { id: 'general', label: '常规' },
   { id: 'lyrics', label: '歌词' },
+  { id: 'download', label: '下载' },
   { id: 'look', label: '外观' },
   { id: 'about', label: '关于' },
 ] as const
@@ -409,6 +414,110 @@ function lockSearch(): void {
 /** 候选的稳定标识，与 Rust 侧 candidate_id 一致 */
 function candidateId(c: LyricCandidate): string {
   return `${c.source_id}|${c.title}|${c.artist}`
+}
+
+/* ------------------------------------------------------------- 下载歌词 */
+
+/** 「当前播放」/「手动搜索」 */
+const dlMode = ref<'now' | 'manual'>('now')
+const dlTitle = ref('')
+const dlArtist = ref('')
+const dlResults = ref<LyricCandidate[]>([])
+const dlSearched = ref(false)
+const dlBusy = ref(false)
+/** exe 同级的 `歌词` 文件夹，Rust 侧给绝对路径 */
+const outDir = ref('')
+
+/** 下载用的词源：和播放用同一套（已启用、按优先级） */
+function dlSources(): LyricSourceSpec[] {
+  return settings.lyric.sources
+    .filter((s) => s.enabled)
+    .map((s) => ({ id: s.id, kind: s.kind, path: s.path ?? '' }))
+}
+
+function shortName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() || path
+}
+
+async function loadOutDir(): Promise<void> {
+  if (!isTauri) return
+  outDir.value = await lyricOutDir()
+}
+
+async function openOutDir(): Promise<void> {
+  if (!isTauri) {
+    say('浏览器预览里没有资源管理器')
+    return
+  }
+  if (!(await openLyricOutDir())) say('打不开输出目录')
+}
+
+function setNameFmt(v: 'artist-title' | 'title-artist'): void {
+  if (settings.download.nameFmt === v) return
+  settings.download.nameFmt = v
+  saveSettings()
+}
+
+/** 下完统一提示：成功报文件名（路径太长塞不下），失败报原因 */
+function reportResult(r: { path?: string; error?: string }): void {
+  if (r.path) say(`已下载：${shortName(r.path)}`)
+  else say(`下载失败：${r.error || '未知原因'}`)
+}
+
+async function downloadNow(): Promise<void> {
+  if (!runtime.trackTitle) {
+    say('当前没有在播放的曲目')
+    return
+  }
+  dlBusy.value = true
+  try {
+    reportResult(
+      await downloadLyric({
+        title: runtime.trackTitle,
+        artist: runtime.trackArtist,
+        duration: runtime.duration,
+        sources: dlSources(),
+        // 用户在前面手动点过候选就下那一条，否则由后端按分数挑
+        id: settings.lyric.pick,
+        nameFmt: settings.download.nameFmt,
+      }),
+    )
+  } finally {
+    dlBusy.value = false
+  }
+}
+
+async function searchDownload(): Promise<void> {
+  const t = dlTitle.value.trim()
+  if (!t) {
+    say('先填歌名')
+    return
+  }
+  dlBusy.value = true
+  dlSearched.value = false
+  try {
+    dlResults.value = await searchLyrics(t, dlArtist.value.trim(), 0, dlSources())
+    dlSearched.value = true
+  } finally {
+    dlBusy.value = false
+  }
+}
+
+async function downloadItem(c: LyricCandidate): Promise<void> {
+  dlBusy.value = true
+  try {
+    reportResult(
+      await downloadLyric({
+        title: dlTitle.value.trim(),
+        artist: dlArtist.value.trim(),
+        sources: dlSources(),
+        id: candidateId(c),
+        nameFmt: settings.download.nameFmt,
+      }),
+    )
+  } finally {
+    dlBusy.value = false
+  }
 }
 
 /** 点一条候选就用它；再点一次取消，回到自动打分 */
@@ -921,6 +1030,9 @@ onMounted(async () => {
     autostart.value = settings.behavior.autostart
   }
 
+  // 输出目录在页面打开时取一次就够（exe 位置不会中途变）
+  void loadOutDir()
+
   // 设置窗口自己接一路播放器（SMTC + 本地歌词缓存）：
   // 预览要显示"当前这一句"，就不能再拿演示歌词凑数。
   stopPlayer = await initPlayer()
@@ -1313,6 +1425,104 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
+          <!-- ---------------------------------------------------- 下载 -->
+          <section v-show="tab === 'download'">
+            <h3>下载歌词</h3>
+            <div class="chips dlmode">
+              <button class="chip" :class="{ on: dlMode === 'now' }" @click="dlMode = 'now'">
+                当前播放
+              </button>
+              <button class="chip" :class="{ on: dlMode === 'manual' }" @click="dlMode = 'manual'">
+                手动搜索
+              </button>
+            </div>
+
+            <template v-if="dlMode === 'now'">
+              <div class="row">
+                <span class="lbl">曲目</span>
+                <div class="grow muted">
+                  {{ runtime.trackTitle ? `${runtime.trackTitle} — ${runtime.trackArtist}` : '当前没有在播放' }}
+                </div>
+                <button
+                  class="mini"
+                  :disabled="dlBusy || !runtime.trackTitle"
+                  @click="downloadNow"
+                >
+                  {{ dlBusy ? '下载中…' : '下载' }}
+                </button>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="row">
+                <span class="lbl">歌名</span>
+                <input
+                  v-model="dlTitle"
+                  class="txt"
+                  type="text"
+                  placeholder="必填"
+                  @keyup.enter="searchDownload"
+                />
+              </div>
+              <div class="row">
+                <span class="lbl">歌手</span>
+                <input
+                  v-model="dlArtist"
+                  class="txt"
+                  type="text"
+                  placeholder="可不填，填了匹配更准"
+                  @keyup.enter="searchDownload"
+                />
+              </div>
+              <div class="row">
+                <span class="lbl"></span>
+                <button class="mini" :disabled="dlBusy || !dlTitle.trim()" @click="searchDownload">
+                  {{ dlBusy ? '搜索中…' : '搜索' }}
+                </button>
+              </div>
+
+              <div v-if="dlResults.length" class="dlbox">
+                <div v-for="(c, ci) in dlResults" :key="ci" class="dlrow">
+                  <span class="csrc">{{ c.source }}</span>
+                  <span class="dname" :title="c.title">{{ c.title || '未知曲目' }}</span>
+                  <span class="dart" :title="c.artist">{{ c.artist || '未知歌手' }}</span>
+                  <span class="cdur">{{ c.duration > 1 ? fmtTime(c.duration) : '—' }}</span>
+                  <button class="dlbtn" :disabled="dlBusy" @click="downloadItem(c)">下载</button>
+                </div>
+              </div>
+              <p v-else-if="dlSearched && !dlBusy" class="hint">没有搜到合适的歌词。</p>
+            </template>
+
+            <h3>输出</h3>
+            <div class="row">
+              <span class="lbl">目录</span>
+              <div class="grow muted" :title="outDir">{{ outDir || '—' }}</div>
+              <button class="mini" @click="openOutDir">打开</button>
+            </div>
+            <div class="row">
+              <span class="lbl">命名格式</span>
+              <div class="chips">
+                <button
+                  class="chip"
+                  :class="{ on: settings.download.nameFmt === 'artist-title' }"
+                  @click="setNameFmt('artist-title')"
+                >
+                  歌手 - 歌名
+                </button>
+                <button
+                  class="chip"
+                  :class="{ on: settings.download.nameFmt === 'title-artist' }"
+                  @click="setNameFmt('title-artist')"
+                >
+                  歌名 - 歌手
+                </button>
+              </div>
+            </div>
+            <p class="hint">
+              保存为 .lrc 文件。歌词来自第三方曲库，可能存在错字、缺句或时间轴偏差。
+            </p>
+          </section>
+
           <!-- ---------------------------------------------------- 外观 -->
           <section v-show="tab === 'look'">
             <h3>歌词样式</h3>
@@ -1344,6 +1554,9 @@ onBeforeUnmount(() => {
                 <i></i>
               </label>
             </div>
+            <p v-if="settings.view.karaoke" class="hint">
+              有逐字时间轴时按原速点亮；没有的歌词按这一句的时长平均分配。
+            </p>
 
             <template v-if="show.card">
               <h3>歌词信息布局</h3>
@@ -2212,6 +2425,92 @@ section > h3:first-child {
 :global(body.src-dragging) {
   user-select: none;
   cursor: grabbing;
+}
+
+/* 下载页：一行一个搜索结果，最右边直接下 */
+
+.dlmode {
+  margin-bottom: 12px;
+}
+
+.txt {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.82);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.txt::placeholder {
+  color: rgba(255, 255, 255, 0.26);
+}
+
+.txt:focus {
+  border-color: rgba(127, 212, 255, 0.45);
+}
+
+.dlbox {
+  margin: 2px 0 8px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.dlrow {
+  display: grid;
+  grid-template-columns: 50px minmax(0, 1.5fr) minmax(0, 1fr) 46px 44px;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.54);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.dlrow:first-child {
+  box-shadow: none;
+}
+
+.dlrow:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.dname,
+.dart {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dname {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.dlbtn {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(127, 212, 255, 0.28);
+  background: rgba(127, 212, 255, 0.1);
+  color: #bfe9ff;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.dlbtn:hover {
+  background: rgba(127, 212, 255, 0.2);
+}
+
+.dlbtn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 /* 歌词源列表：一行一个，拖动排序；上面优先 */

@@ -12,7 +12,7 @@ import { clock } from './clock'
 import { runtime, settings, isTauriEnv } from './store'
 import { fetchLyric, getNowPlaying, listenNative, getCover, logLine } from './bridge'
 import type { LyricSourceSpec } from './bridge'
-import { parseLyric, mergeTranslation } from './parser'
+import { parseLyric, mergeTranslation, synthesizeWords } from './parser'
 import { buildDemoLyric, DEMO_TRACK } from './demo'
 import type { LyricDoc } from './types'
 
@@ -94,6 +94,8 @@ function buildDoc(): LyricDoc | null {
     if (doc.lines.length < plain.lines.length * 0.8) doc = plain
   }
   if (raw.trans.trim()) doc = mergeTranslation(doc, raw.trans)
+  // 没有官方逐字时间轴的行，用行时长均分兜底（外观页的逐字开关自己决定要不要用）
+  doc = synthesizeWords(doc)
 
   const off = settings.lyric.offsetMs
   if (off) {

@@ -146,6 +146,11 @@ export interface AppSettings {
      */
     pick: string
   }
+  /** 歌词下载：只影响「下载」页存出来的文件名 */
+  download: {
+    /** `artist-title` = 歌手 - 歌名；`title-artist` = 歌名 - 歌手 */
+    nameFmt: 'artist-title' | 'title-artist'
+  }
 }
 
 export const DEFAULTS: AppSettings = {
@@ -198,6 +203,7 @@ export const DEFAULTS: AppSettings = {
     sources: BUILTIN_SOURCES.map((s) => ({ ...s })),
     pick: '',
   },
+  download: { nameFmt: 'artist-title' },
 }
 
 const KEY = 'lyricsfloat.settings.v3'
@@ -323,6 +329,9 @@ function tame(s: AppSettings): AppSettings {
   // 旋转样式没有"居中"这种画法：圆心必须落在某一侧，
   // 存量的 center（老版本允许）统一收到左边。
   if (s.view.rotate && a.align === 'center') a.align = 'left'
+
+  // 下载命名格式只认两种，导入的配置里写了别的一律回默认
+  if (s.download.nameFmt !== 'title-artist') s.download.nameFmt = 'artist-title'
 
   // 词源：丢掉形状不对的条目，内置源缺了就补回末尾 —— 内置源不可删，
   // 导入的 json 里少一个也不该让歌词搜索直接失效

@@ -393,7 +393,7 @@ fn pick_open_path() -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn open_in_explorer(dir: &Path) -> bool {
+pub(crate) fn open_in_explorer(dir: &Path) -> bool {
     use windows::core::{PCWSTR, HSTRING};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;

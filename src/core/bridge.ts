@@ -97,6 +97,58 @@ export function clearLyricCache() {
   return call<CacheClearResult>('clear_lyric_cache')
 }
 
+/* ------------------------------------------------------------- 下载歌词 */
+
+/** exe 同级 `歌词` 文件夹的绝对路径（Rust 侧会顺手建出来） */
+export async function lyricOutDir(): Promise<string> {
+  return (await call<string>('lyric_out_dir')) ?? ''
+}
+
+export async function openLyricOutDir(): Promise<boolean> {
+  return (await call<boolean>('open_lyric_out_dir')) === true
+}
+
+/** 手输歌名搜一遍在线词源；不影响词板当前这首歌的候选 */
+export async function searchLyrics(
+  title: string,
+  artist: string,
+  duration = 0,
+  sources: LyricSourceSpec[] = [],
+): Promise<LyricCandidate[]> {
+  return (await call<LyricCandidate[]>('search_lyrics', { title, artist, duration, sources })) ?? []
+}
+
+/**
+ * 下载一条歌词到 `歌词` 文件夹，返回落盘路径。
+ * `id` 传空串 = 由 Rust 按分数挑最好的一条。
+ */
+export async function downloadLyric(args: {
+  title: string
+  artist: string
+  duration?: number
+  sources?: LyricSourceSpec[]
+  id?: string
+  nameFmt?: string
+}): Promise<{ path?: string; error?: string }> {
+  const { title, artist, duration = 0, sources = [], id = '', nameFmt = 'artist-title' } = args
+  try {
+    if (!isTauri) return { error: '浏览器预览里不能下载' }
+    const mod = await import('@tauri-apps/api/core')
+    const path = await mod.invoke<string>('download_lyric', {
+      title,
+      artist,
+      duration,
+      sources,
+      id,
+      nameFmt,
+    })
+    return { path }
+  } catch (err) {
+    void logLine('WARN', `歌词下载失败：${String(err)}`)
+    return { error: String(err) }
+  }
+}
+
 export interface NowPlayingInfo {
   title: string
   artist: string

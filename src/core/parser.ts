@@ -162,6 +162,69 @@ export function parseLyric(raw: string, totalDuration?: number): LyricDoc {
 }
 
 /**
+ * 没有逐字时间轴时，按字面宽度把这一行的时长均分下去，模拟"逐字"。
+ *
+ * 官方逐字歌词（网易云 yrc）只有一部分歌有 —— 抽样八首热门歌只有两首带。
+ * 没有数据的那些，如果什么也不做，逐字高亮就等于不存在。这里用行时间轴
+ * 推一个近似轨迹：汉字各占一份，连续的英文/数字按字符数折算，
+ * 空格和标点不单独占时间（并到前一个字里）。
+ *
+ * 只是兜底：行里已经有 `words` 就原样保留。
+ */
+export function synthesizeWords(doc: LyricDoc): LyricDoc {
+  const lines = doc.lines.map((line) => {
+    if (line.words?.length || !line.text) return line
+    const span = Math.max(200, line.end - line.start)
+    const units = splitUnits(line.text)
+    const total = units.reduce((n, u) => n + (u.gap ? 0 : u.w), 0)
+    if (!total) return line
+
+    const words: LyricWord[] = []
+    let acc = 0
+    for (const u of units) {
+      if (u.gap) {
+        // 标点/空格：贴着前一个字走，不单独占一个时间段
+        if (words.length) words[words.length - 1].text += u.t
+        continue
+      }
+      const start = line.start + (span * acc) / total
+      acc += u.w
+      const end = line.start + (span * acc) / total
+      words.push({ start, end, text: u.t })
+    }
+    return { ...line, words }
+  })
+  return { ...doc, lines }
+}
+
+const CJK = /[\u3400-\u9fff\uf900-\ufaff]/
+/** 空格、标点：不占时间，跟着前一个字点亮 */
+const GAP = /[\s，。！？、,.!?…—~·'"“”‘’:;：；（）()《》〈〉「」【】]/
+
+function splitUnits(text: string): { t: string; w: number; gap: boolean }[] {
+  const out: { t: string; w: number; gap: boolean }[] = []
+  let buf = ''
+  const flush = (): void => {
+    if (!buf) return
+    out.push({ t: buf, w: buf.length * 0.55, gap: false })
+    buf = ''
+  }
+  for (const ch of text) {
+    if (CJK.test(ch)) {
+      flush()
+      out.push({ t: ch, w: 1, gap: false })
+    } else if (GAP.test(ch)) {
+      flush()
+      out.push({ t: ch, w: 0, gap: true })
+    } else {
+      buf += ch
+    }
+  }
+  flush()
+  return out
+}
+
+/**
  * 合并翻译（按起始时间就近匹配，容差 400ms）。
  */
 export function mergeTranslation(doc: LyricDoc, transRaw: string): LyricDoc {
