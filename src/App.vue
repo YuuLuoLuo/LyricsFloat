@@ -39,12 +39,12 @@ function loop(now: number) {
 /**
  * 无播放时关闭词板。
  *
- * 判定用 `runtime.doc`：没有播放器、或者拿到歌但没匹配到歌词，都是 null，
- * 两种情况都该把窗口收起来（用户要的就是"没东西看的时候别占着"）。
- * 换歌的瞬间 doc 会短暂变空，所以藏之前等 900ms，避免每切一首歌闪一下。
+ * 判据是「有没有在播的曲目」，不是「有没有歌词」：一首歌没有歌词时信息栏和
+ * 媒体控件仍然要能用，把它一起收起来等于把控件锁死在看不见的地方（用户反馈的 bug）。
+ * 换歌的瞬间曲名会短暂变化，所以藏之前等 900ms，避免每切一首歌闪一下。
  */
 function syncPark(): void {
-  const want = settings.behavior.hideWhenIdle && !runtime.doc
+  const want = settings.behavior.hideWhenIdle && !runtime.trackTitle
   if (want === parked) return
   if (parkTimer) clearTimeout(parkTimer)
   parkTimer = setTimeout(
@@ -75,7 +75,7 @@ watch(
   scheduleResize,
 )
 
-watch(() => [settings.behavior.hideWhenIdle, !!runtime.doc], syncPark)
+watch(() => [settings.behavior.hideWhenIdle, runtime.trackTitle], syncPark)
 
 // 播放来源：词板窗口也推一次，保证「只开词板、不打开设置」时偏好同样生效
 watch(

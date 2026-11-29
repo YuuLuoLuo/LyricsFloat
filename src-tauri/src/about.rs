@@ -4,11 +4,18 @@
 //! 的 tag"和"交给系统默认浏览器打开一个 https 链接"，两个都是系统调用级别的活，
 //! 没必要为此多背两个插件和它们的权限声明。
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 const UA: &str = "lyricsfloat-update-check";
+
+/// 更新检查的仓库。启动时后台查一次，设置页打开时再取出提示。
+const REPO: &str = "YuuLuoLuo/LyricsFloat";
+
+/// 启动时查到的新版本号，等用户打开设置页再提示；`take_update_notice` 取走即清空。
+static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 
 /// 版本号：年份后两位.月份_当月第几次编译（例如 `26.11_3`）。
 /// 发 GitHub Release 时 tag 用同一个字符串（带不带 v 前缀都认）。
@@ -26,6 +33,32 @@ pub struct UpdateInfo {
     pub notes: String,
     pub published: String,
     pub newer: bool,
+}
+
+/// 启动时后台查一次更新。
+///
+/// 只记下来、不弹窗：用户没打开设置窗口之前不该被打断（尤其他在玩游戏）。
+/// 查到之后由设置页挂载时调 `take_update_notice` 取走提示。
+pub fn check_update_on_startup() {
+    std::thread::spawn(|| match fetch_latest(REPO) {
+        Ok(info) if info.newer => {
+            crate::logbuf::info(&format!(
+                "发现新版本：{}（当前 {}）",
+                info.latest, info.current
+            ));
+            if let Ok(mut g) = PENDING_UPDATE.lock() {
+                *g = Some(info.latest);
+            }
+        }
+        Ok(_) => crate::logbuf::info("更新检查：已是最新版本"),
+        Err(e) => crate::logbuf::info(&format!("更新检查失败：{e}")),
+    });
+}
+
+/// 设置页打开时取一次待提示的新版本号。取走就清空，只提示一次。
+#[tauri::command]
+pub fn take_update_notice() -> Option<String> {
+    PENDING_UPDATE.lock().ok().and_then(|mut g| g.take())
 }
 
 #[tauri::command]

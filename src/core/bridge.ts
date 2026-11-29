@@ -240,6 +240,22 @@ export interface UpdateInfo {
 }
 
 /** 读 GitHub 最新 Release。失败时 command 会 reject，这里统一返回 null 由调用方提示 */
+/**
+ * 取走"启动时查到的新版本号"。
+ *
+ * Rust 在启动时后台查一次，只记不弹；设置窗口挂载时取一次，取走即清空 ——
+ * 所以只在用户真正打开设置的时候提示，而且只提示一次。
+ */
+export async function takeUpdateNotice(): Promise<string> {
+  if (!isTauri) return ''
+  try {
+    const mod = await import('@tauri-apps/api/core')
+    return (await mod.invoke<string | null>('take_update_notice')) ?? ''
+  } catch {
+    return ''
+  }
+}
+
 export async function checkUpdate(repo: string): Promise<{ info?: UpdateInfo; error?: string }> {
   if (!isTauri) return { error: '仅桌面版支持检查更新' }
   try {

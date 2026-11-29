@@ -14,6 +14,8 @@ import { markUserSeek, clearSeekHold } from '../core/player'
 const props = defineProps<{ color: string }>()
 
 const dragging = ref(false)
+/** 真的拖动过（位移超过 3px）。只为"点击"和"拖拽"区分动画：点击要有过渡，拖拽不能有 */
+const moved = ref(false)
 const dragRatio = ref(0)
 /**
  * 松手后等待"真实位置追上来"的目标比例。
@@ -79,6 +81,7 @@ function ratioAt(e: PointerEvent): number {
 function onDown(e: PointerEvent): void {
   if (!runtime.duration) return
   dragging.value = true
+  moved.value = false
   dragRatio.value = ratioAt(e)
   try {
     ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
@@ -89,7 +92,12 @@ function onDown(e: PointerEvent): void {
 
 function onMove(e: PointerEvent): void {
   if (!dragging.value) return
-  dragRatio.value = ratioAt(e)
+  const r = ratioAt(e)
+  // 3px 以内的抖动不算拖动：单击时保持过渡动画，别一按就把动画关掉
+  if (Math.abs(r - dragRatio.value) * (e.currentTarget as HTMLElement).clientWidth > 3) {
+    moved.value = true
+  }
+  dragRatio.value = r
 }
 
 function onUp(e: PointerEvent): void {
@@ -122,7 +130,7 @@ function onUp(e: PointerEvent): void {
 <template>
   <div
     class="track"
-    :class="{ dragging }"
+    :class="{ dragging, 'no-anim': moved }"
     @pointerdown.stop="onDown"
     @pointermove.stop="onMove"
     @pointerup.stop="onUp"
@@ -163,8 +171,8 @@ function onUp(e: PointerEvent): void {
   transition: width 140ms linear;
 }
 
-/* 拖动时别插值，否则手指和线会打架 */
-.track.dragging .fill {
+/* 拖动时别插值，否则手指和线会打架；单击跳转保留 140ms 过渡 */
+.track.no-anim .fill {
   transition: none;
 }
 </style>

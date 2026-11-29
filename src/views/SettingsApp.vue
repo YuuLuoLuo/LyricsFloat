@@ -15,6 +15,7 @@ import {
   appVersion,
   checkUpdate,
   clearLyricCache,
+  takeUpdateNotice,
   closeSettingsWindow,
   dataDir,
   exportLog,
@@ -452,11 +453,11 @@ const pinnedLabel = computed(() => {
 /**
  * 「无播放时关闭词板」= 词板可能整个不在，尺寸/背景这些项就没意义了。
  *
- * 但只有"词板真的不在"时才该禁用：开关开着、此刻又有歌词在放，词板是在屏幕上的，
- * 调尺寸和背景当场就能看到效果，没理由拦着用户。
- * 判据跟 App.vue 里 syncPark 停放词板用的是同一个：`hideWhenIdle && !runtime.doc`。
+ * 但只有"词板真的不在"时才该禁用：开关开着、此刻又有歌在放（哪怕没歌词，
+ * 信息栏和控件还在），词板是在屏幕上的，调尺寸和背景当场就能看到效果。
+ * 判据跟 App.vue 里 syncPark 停放词板用的是同一个：`hideWhenIdle && !runtime.trackTitle`。
  */
-const parkMode = computed(() => settings.behavior.hideWhenIdle && !runtime.doc)
+const parkMode = computed(() => settings.behavior.hideWhenIdle && !runtime.trackTitle)
 
 function toggleHideWhenIdle(v: boolean) {
   settings.behavior.hideWhenIdle = v
@@ -588,6 +589,8 @@ async function onTitleDown(e: PointerEvent) {
 
 /* --------------------------------------------------------- 配置导入导出 */
 
+/** 启动时查到的新版本号。空串 = 不提示 */
+const updateNotice = ref('')
 const dataPath = ref('')
 const toast = ref('')
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -827,6 +830,8 @@ onMounted(async () => {
 
   // 设置文件 + 系统字体列表
   await initSettingsFile()
+  // 启动时后台查到的更新在这里取走：没打开设置就一直不提示
+  updateNotice.value = await takeUpdateNotice()
   dataPath.value = (await dataDir()) || ''
   const list = await listFonts()
   if (list && list.length) {
@@ -959,7 +964,7 @@ onBeforeUnmount(() => {
               </label>
             </div>
             <p v-if="settings.behavior.hideWhenIdle" class="hint">
-              没有播放、或没有歌词时词板整个关闭。
+              没有播放时词板整个关闭；有歌在放但没有歌词时会留着信息和控件。
             </p>
             <div class="swrow">
               <label class="switch">
@@ -1817,6 +1822,16 @@ onBeforeUnmount(() => {
     <transition name="toast">
       <div v-if="toast" class="toast">{{ toast }}</div>
     </transition>
+
+    <!-- 启动时查到的更新：只提示，不跳转；点确定关掉 -->
+    <div v-if="updateNotice" class="upmodal-mask" @click.self="updateNotice = ''">
+      <div class="upmodal">
+        <p class="upmodal-text">检测到新版本发布：{{ updateNotice }}，请及时更新。</p>
+        <div class="upmodal-actions">
+          <button class="primary" @click="updateNotice = ''">确定</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -2149,7 +2164,8 @@ section > h3:first-child {
 }
 
 .hint {
-  margin: 2px 0 0;
+  /* 往上贴、往下让：提示属于它上面那一组，别看着像下一行的抬头 */
+  margin: -6px 0 14px;
   font-size: 11.5px;
   line-height: 1.65;
   color: rgba(255, 255, 255, 0.34);
@@ -2662,6 +2678,36 @@ section > h3:first-child {
   opacity: 0.32;
   pointer-events: none;
   user-select: none;
+}
+
+.upmodal-mask {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 10, 12, 0.55);
+  z-index: 40;
+}
+
+.upmodal {
+  width: 340px;
+  padding: 20px 22px 16px;
+  border-radius: 12px;
+  background: #1c1c22;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.upmodal-text {
+  margin: 0 0 18px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.upmodal-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .toast {

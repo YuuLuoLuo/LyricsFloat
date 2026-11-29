@@ -44,6 +44,7 @@ pub fn run() {
             about::app_version,
             about::open_url,
             about::check_update,
+            about::take_update_notice,
             logbuf::export_log,
             logbuf::log_line,
             autostart::get_autostart,
@@ -95,6 +96,8 @@ pub fn run() {
             player::spawn(app.handle().clone());
             // 便携版被挪过位置时，自启登记项里的路径会失效 —— 后台校正一次
             std::thread::spawn(autostart::sync_path);
+            // 每次启动后台查一次更新；结果等设置页打开时再提示
+            about::check_update_on_startup();
             Ok(())
         })
         .on_window_event(|win, event| {
