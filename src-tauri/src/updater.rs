@@ -126,7 +126,7 @@ fn download_blocking(app: &AppHandle) -> Result<String, String> {
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
         .build();
 
     let resp = agent
