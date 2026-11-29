@@ -8,7 +8,7 @@
 //! 现在改成把候选全拉回来，用同一套规则打分再挑。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -19,23 +19,44 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 
 /// 匹配算法版本，参与缓存 key 的哈希。
 /// 改了打分规则就 +1：用户不用手动清缓存，旧结果自动作废。
-const MATCH_VERSION: u32 = 2;
+const MATCH_VERSION: u32 = 3;
 
 const SRC_NETEASE: &str = "netease";
 const SRC_LRCLIB: &str = "lrclib";
 const SRC_LRCCX: &str = "lrccx";
+const SRC_LOCAL: &str = "local";
 
 /// 低于这个分不算"有效歌词"。宁可报没有，也别把营销号条目放上词板。
 const MIN_SCORE: f64 = 30.0;
 
-/// 达到这个分且带时间轴，就不再麻烦 lrc.cx（它平均要 1~2 秒）。
-const GOOD_ENOUGH: f64 = 70.0;
+/// 前端传来的词源项。数组顺序 = 用户的优先级（上面优先）。
+#[derive(Clone, Debug, Deserialize)]
+pub struct SourceSpec {
+    /// 内置源是 netease/lrclib/lrccx；本地源是 `local:<路径哈希>`
+    pub id: String,
+    /// `builtin` 或 `local`
+    #[serde(default)]
+    pub kind: String,
+    /// 仅本地源：文件夹绝对路径
+    #[serde(default)]
+    pub path: String,
+}
+
+/// 词源组合的稳定签名，进缓存 key：换了词源、改了顺序、换了本地文件夹都要重搜。
+fn source_sig(sources: &[SourceSpec]) -> String {
+    sources
+        .iter()
+        .map(|s| format!("{}#{}", s.id, s.path))
+        .collect::<Vec<_>>()
+        .join(";")
+}
 
 fn source_label(id: &str) -> &'static str {
     match id {
         SRC_NETEASE => "网易云",
         SRC_LRCLIB => "LRCLIB",
         SRC_LRCCX => "lrc.cx",
+        SRC_LOCAL => "本地",
         _ => "未知",
     }
 }
@@ -162,13 +183,14 @@ pub async fn fetch_lyric(
     title: String,
     artist: String,
     duration: f64,
-    prefer: Option<String>,
+    // 已启用、按优先级排好序的词源。空数组 = 没有可用词源。
+    sources: Option<Vec<SourceSpec>>,
     pick: Option<String>,
 ) -> Result<Option<LyricResult>, String> {
-    let prefer = prefer.unwrap_or_default();
+    let sources = sources.unwrap_or_default();
     let pick = pick.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        fetch_sync(&title, &artist, duration, &prefer, &pick)
+        fetch_sync(&title, &artist, duration, &sources, &pick)
     })
     .await
     .map_err(|e| e.to_string())
@@ -184,12 +206,13 @@ fn fetch_sync(
     title: &str,
     artist: &str,
     duration: f64,
-    prefer: &str,
+    sources: &[SourceSpec],
     pick: &str,
 ) -> Option<LyricResult> {
     // 发起时刻。回来得晚不代表更新的选择，竞态判定用它而不是完成时刻。
     let started = now_ms();
-    let key = cache_key(title, artist, prefer, pick);
+    let sig = source_sig(sources);
+    let key = cache_key(title, artist, &sig, pick);
     if let Some(hit) = read_cache(&key) {
         crate::logbuf::info(&format!(
             "歌词命中缓存：{title} - {artist}（{} → {} / {}）",
@@ -210,7 +233,7 @@ fn fetch_sync(
 
         match keep {
             Some(mut b) => {
-                b.prefer = prefer.to_string();
+                b.prefer = sig.clone();
                 for c in b.items.iter_mut() {
                     c.chosen = c.source_id == hit.source_id
                         && c.title == hit.matched_title
@@ -223,7 +246,7 @@ fn fetch_sync(
             None => publish_candidates(
                 title,
                 artist,
-                prefer,
+                &sig,
                 &[LyricCandidate {
                     source: hit.source.clone(),
                     source_id: hit.source_id.clone(),
@@ -244,12 +267,12 @@ fn fetch_sync(
     }
 
     let t0 = Instant::now();
-    let (cands, handles) = collect(title, artist, duration, prefer);
+    let (cands, handles) = collect(title, artist, duration, sources);
 
     // 用户手动点过某一条：只用它。这一条取不到就当没有 ——
     // 悄悄退回打分最优会让人以为"点了没生效"。
     if !pick.is_empty() {
-        publish_candidates(title, artist, prefer, &cands, None, started);
+        publish_candidates(title, artist, &sig, &cands, None, started);
         let idx = cands.iter().position(|c| candidate_id(c) == pick)?;
         match take_lyric(&handles[idx]) {
             Some(r) => {
@@ -261,7 +284,7 @@ fn fetch_sync(
                     t0.elapsed().as_millis()
                 ));
                 write_cache(&key, &r);
-                publish_candidates(title, artist, prefer, &cands, Some(idx), started);
+                publish_candidates(title, artist, &sig, &cands, Some(idx), started);
                 Some(r)
             }
             None => {
@@ -270,30 +293,37 @@ fn fetch_sync(
             }
         }
     } else {
-        publish_candidates(title, artist, prefer, &cands, None, started);
-        pick_best(title, artist, duration, prefer, &key, t0, started, cands, handles)
+        publish_candidates(title, artist, &sig, &cands, None, started);
+        pick_best(title, artist, sources, &key, t0, started, cands, handles)
     }
 }
 
-/// 自动模式：按分数从高到低逐个试，第一份真能取出歌词的胜出。
+/// 自动模式：按「分数从高到低、同分看词源优先级」逐个试，第一份真能取出歌词的胜出。
 fn pick_best(
     title: &str,
     artist: &str,
-    _duration: f64,
-    prefer: &str,
+    sources: &[SourceSpec],
     key: &str,
     t0: Instant,
     started: u64,
     cands: Vec<LyricCandidate>,
     handles: Vec<Handle>,
 ) -> Option<LyricResult> {
-    // 分数从高到低逐个试：最高分那条也可能挂着「暂无歌词」
+    // 同分时词源优先级说了算：用户在列表里把它拖到上面，就代表更信这个源
+    let prio = |id: &str| {
+        sources
+            .iter()
+            .position(|s| s.id == id)
+            .unwrap_or(usize::MAX)
+    };
+
     let mut order: Vec<usize> = (0..cands.len()).collect();
     order.sort_by(|a, b| {
-        cands[*b]
-            .score
-            .partial_cmp(&cands[*a].score)
+        let (ca, cb) = (&cands[*a], &cands[*b]);
+        cb.score
+            .partial_cmp(&ca.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| prio(&ca.source_id).cmp(&prio(&cb.source_id)))
     });
 
     for idx in order {
@@ -310,7 +340,8 @@ fn pick_best(
                 t0.elapsed().as_millis()
             ));
             write_cache(key, &r);
-            publish_candidates(title, artist, prefer, &cands, Some(idx), started);
+            let sig = source_sig(sources);
+            publish_candidates(title, artist, &sig, &cands, Some(idx), started);
             return Some(r);
         }
         crate::logbuf::warn(&format!(
@@ -341,66 +372,192 @@ enum Handle {
         title: String,
         artist: String,
     },
+    /// 本地文件：路径 + 文件名推出的曲名/歌手，取歌词时直接读盘
+    Local {
+        path: PathBuf,
+        title: String,
+        artist: String,
+        source: String,
+    },
 }
 
+/// 按用户排好的优先级搜一遍全部词源。
+///
+/// 远端源各开一个线程并行：串行的话"网易云 0.3s + LRCLIB 1s + lrc.cx 1.5s"会累加，
+/// 每次切歌都要等两秒多。并行之后总耗时约等于最慢的那个。
+/// 本地源是扫盘，直接同步做。
 fn collect(
     title: &str,
     artist: &str,
     duration: f64,
-    prefer: &str,
+    sources: &[SourceSpec],
 ) -> (Vec<LyricCandidate>, Vec<Handle>) {
+    let mut parts: Vec<(usize, Vec<(LyricCandidate, Handle)>)> = Vec::new();
+
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+
+        for (i, spec) in sources.iter().enumerate() {
+            if spec.kind == "local" {
+                let got = local_candidates(&spec.path, title, artist, duration);
+                parts.push((i, got));
+                continue;
+            }
+            let id = spec.id.clone();
+            let t = title.to_string();
+            let a = artist.to_string();
+            jobs.push((
+                i,
+                scope.spawn(move || {
+                    let t0 = Instant::now();
+                    let got: Vec<(LyricCandidate, Handle)> = match id.as_str() {
+                        SRC_NETEASE => netease_candidates(&t, &a, duration),
+                        SRC_LRCLIB => lrclib_candidates(&t, &a, duration),
+                        SRC_LRCCX => lrccx_lookup(&t, &a, duration).into_iter().collect(),
+                        _ => Vec::new(),
+                    };
+                    log_source(&id, &got, t0);
+                    got
+                }),
+            ));
+        }
+
+        for (i, handle) in jobs {
+            if let Ok(got) = handle.join() {
+                parts.push((i, got));
+            }
+        }
+    });
+
+    // 按优先级顺序摊平：前端看的是"这一份清单"，顺序稳定看着才不跳
+    parts.sort_by_key(|(i, _)| *i);
     let mut cands = Vec::new();
     let mut handles = Vec::new();
-
-    let want = |id: &str| prefer.is_empty() || prefer == id;
-
-    if want(SRC_NETEASE) {
-        let t0 = Instant::now();
-        let got = netease_candidates(title, artist, duration);
-        log_source(SRC_NETEASE, &got, t0);
+    for (_, got) in parts {
         for (c, h) in got {
             cands.push(c);
             handles.push(h);
         }
     }
-
-    if want(SRC_LRCLIB) {
-        let t0 = Instant::now();
-        let got = lrclib_candidates(title, artist, duration);
-        log_source(SRC_LRCLIB, &got, t0);
-        for (c, h) in got {
-            cands.push(c);
-            handles.push(h);
-        }
-    }
-
-    // 自动模式下 lrc.cx 只做兜底：前两个源已经有靠谱结果就不查，
-    // 它平均 1~2 秒，每次切歌都等它不划算。
-    let usable = cands
-        .iter()
-        .any(|c| c.score >= GOOD_ENOUGH && c.synced);
-    let want_cx = prefer == SRC_LRCCX || (prefer.is_empty() && !usable);
-
-    if want_cx {
-        let t0 = Instant::now();
-        if let Some((c, h)) = lrccx_lookup(title, artist, duration) {
-            crate::logbuf::info(&format!(
-                "歌词源 lrc.cx：命中（{}ms）",
-                t0.elapsed().as_millis()
-            ));
-            cands.push(c);
-            handles.push(h);
-        } else {
-            crate::logbuf::info(&format!(
-                "歌词源 lrc.cx：未命中（{}ms）",
-                t0.elapsed().as_millis()
-            ));
-        }
-    } else if prefer.is_empty() {
-        crate::logbuf::info("歌词源 lrc.cx：前序已命中较好结果，跳过");
-    }
-
     (cands, handles)
+}
+
+// ---------------------------------------------------------------- 本地词源
+
+/// 递归收集 `.lrc`，深度和总数都设上限：用户可能直接选中 Music 根目录。
+fn walk_lrc(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    const MAX_DEPTH: usize = 4;
+    const MAX_FILES: usize = 8000;
+    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        if out.len() >= MAX_FILES {
+            return;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            walk_lrc(&path, depth + 1, out);
+        } else if ft.is_file()
+            && path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("lrc"))
+                .unwrap_or(false)
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// 从文件名推曲名和歌手。常见两种命名：「歌名 - 歌手」「歌手 - 歌名」。
+/// 分不清就整串当歌名，交给打分去处理（歌手不匹配会压到 45 分）。
+fn split_name(stem: &str) -> (String, String) {
+    for sep in [" - ", " – ", " — ", "-"] {
+        if let Some((a, b)) = stem.split_once(sep) {
+            let a = a.trim();
+            let b = b.trim();
+            if !a.is_empty() && !b.is_empty() {
+                return (a.to_string(), b.to_string());
+            }
+        }
+    }
+    (stem.trim().to_string(), String::new())
+}
+
+/// 扫一个文件夹里的 .lrc，按文件名打分。
+fn local_candidates(
+    dir: &str,
+    title: &str,
+    artist: &str,
+    duration: f64,
+) -> Vec<(LyricCandidate, Handle)> {
+    if dir.trim().is_empty() {
+        return Vec::new();
+    }
+    let root = Path::new(dir);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let label = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "本地".into());
+
+    let mut files = Vec::new();
+    walk_lrc(root, 0, &mut files);
+
+    let mut out: Vec<(LyricCandidate, Handle)> = Vec::new();
+    for path in files {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let (n1, n2) = split_name(&stem);
+        // 本地文件一定有内容、也算"有时间轴"：具体有没有时间码由 sanitize 判。
+        // 命名两种都常见（「歌名 - 歌手」/「歌手 - 歌名」），两种解释都打一次分取高的。
+        let s1 = unified_score(title, artist, duration, &n1, &n2, 0.0, true);
+        let s2 = if n2.is_empty() {
+            f64::NEG_INFINITY
+        } else {
+            unified_score(title, artist, duration, &n2, &n1, 0.0, true)
+        };
+        let (ct, ca, score) = if s2 > s1 {
+            (n2, n1, s2)
+        } else {
+            (n1, n2, s1)
+        };
+        if score < MIN_SCORE {
+            continue;
+        }
+        out.push((
+            LyricCandidate {
+                source: label.clone(),
+                source_id: SRC_LOCAL.into(),
+                title: ct.clone(),
+                artist: ca.clone(),
+                duration: 0.0,
+                synced: true,
+                score,
+                chosen: false,
+            },
+            Handle::Local {
+                path: path.clone(),
+                title: ct,
+                artist: ca,
+                source: label.clone(),
+            },
+        ));
+    }
+
+    out.sort_by(|a, b| {
+        b.0.score
+            .partial_cmp(&a.0.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.truncate(20);
+    out
 }
 
 fn log_source(id: &str, got: &[(LyricCandidate, Handle)], t0: Instant) {
@@ -714,7 +871,78 @@ fn take_lyric(handle: &Handle) -> Option<LyricResult> {
             matched_title: title.clone(),
             matched_artist: artist.clone(),
         }),
+        Handle::Local {
+            path,
+            title,
+            artist,
+            source,
+        } => {
+            // 本地文件多半是 UTF-8，但早年从 QQ / 千千静听下来的 lrc 常是 GBK，
+            // 直接按 UTF-8 读会整篇乱码，所以解不出来就按 GBK 再试一次。
+            let lrc = sanitize(&read_text(path)?)?;
+            Some(LyricResult {
+                lrc,
+                trans: String::new(),
+                yrc: String::new(),
+                source: source.clone(),
+                source_id: SRC_LOCAL.into(),
+                matched_title: title.clone(),
+                matched_artist: artist.clone(),
+            })
+        }
     }
+}
+
+/// 读文本：先按 UTF-8，失败再按 GBK 转。
+fn read_text(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if let Ok(s) = String::from_utf8(bytes.clone()) {
+        return Some(s);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(s) = gbk_to_string(&bytes) {
+            return Some(s);
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// GBK(936) -> UTF-8。用来读老歌词文件，别的地方用不上。
+#[cfg(windows)]
+fn gbk_to_string(bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    const CP_GBK: u32 = 936;
+    const CP_UTF8: u32 = 65001;
+
+    let wide_len = unsafe { MultiByteToWideChar(CP_GBK, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if wide_len <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    let got = unsafe {
+        MultiByteToWideChar(
+            CP_GBK,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        )
+    };
+    if got <= 0 {
+        return None;
+    }
+    wide.truncate(got as usize);
+    let utf8_len = unsafe { WideCharToMultiByte(CP_UTF8, 0, &wide, None, None, None) };
+    if utf8_len <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; utf8_len as usize];
+    let n = unsafe { WideCharToMultiByte(CP_UTF8, 0, &wide, Some(&mut buf), None, None) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).ok()
 }
 
 // ---------------------------------------------------------------- 打分
@@ -1177,7 +1405,15 @@ mod tests {
     /// 修完之后同一个输入不能再落到那条上。
     #[test]
     fn short_duration_avoids_keyword_bait() {
-        let (cands, _handles) = collect("搁浅", "周杰伦", 60.0, "");
+        let specs: Vec<SourceSpec> = [SRC_NETEASE, SRC_LRCLIB]
+            .iter()
+            .map(|id| SourceSpec {
+                id: (*id).into(),
+                kind: "builtin".into(),
+                path: String::new(),
+            })
+            .collect();
+        let (cands, _handles) = collect("搁浅", "周杰伦", 60.0, &specs);
         assert!(!cands.is_empty(), "一条候选都没有");
 
         let mut order: Vec<usize> = (0..cands.len()).collect();

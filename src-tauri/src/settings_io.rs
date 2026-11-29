@@ -308,6 +308,49 @@ fn pick_save_path(default_name: &str) -> Option<PathBuf> {
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
+/// 选一个文件夹（本地歌词源用）。
+#[cfg(target_os = "windows")]
+fn pick_folder(title: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let t: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    bi.hwndOwner = unsafe { GetForegroundWindow() };
+    bi.lpszTitle = PCWSTR(t.as_ptr());
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    if pidl.is_null() {
+        return None; // 用户取消
+    }
+    let mut buf = [0u16; 260];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, &mut buf) }.as_bool();
+    unsafe { CoTaskMemFree(Some(pidl as *const core::ffi::c_void)) };
+    if !ok {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_folder(_title: &str) -> Option<String> {
+    None
+}
+
+/// 选一个本地歌词文件夹。前端拿到路径后自己加进词源列表。
+#[tauri::command]
+pub fn pick_lyric_folder() -> Option<String> {
+    pick_folder("选择本地歌词文件夹")
+}
+
 #[cfg(target_os = "windows")]
 fn pick_open_path() -> Option<String> {
     use windows::core::{PCWSTR, PWSTR};

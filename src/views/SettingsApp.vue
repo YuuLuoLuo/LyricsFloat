@@ -19,6 +19,7 @@ import {
   closeSettingsWindow,
   dataDir,
   exportLog,
+  pickLyricFolder,
   getAutostart,
   isTauri,
   lastCandidates,
@@ -241,12 +242,8 @@ const lyricSource = computed(() => {
 
 /* ------------------------------------------------------------- 歌词源 */
 
-/** 三个曲库。id 与 Rust 侧一致；空串（自动）在模板里单独一个按钮 */
-const SOURCES = [
-  { id: 'netease', name: '网易云' },
-  { id: 'lrclib', name: 'LRCLIB' },
-  { id: 'lrccx', name: 'lrc.cx' },
-]
+/** 正在被拖动的词源下标；-1 = 没在拖 */
+const dragIdx = ref(-1)
 
 const board = ref<CandidateBoard | null>(null)
 
@@ -268,16 +265,75 @@ const candList = computed(() => {
 })
 
 /**
- * 切换歌词曲库。设置存下就够了 —— 词板和设置页的播放循环
- * 每拍都会比对 `settings.lyric.source`，发现变了就自己重取这首。
+ * 词源列表的每次改动都走这里收尾：
+ * 清掉"手动选的候选"（原来的源可能已经不在列表里）、锁住搜索按钮、立刻落盘。
+ * 词板和设置页的播放循环每拍比对词源签名，发现变了就自己重取这首。
  */
-function pickSource(id: string): void {
-  if (settings.lyric.source === id) return
-  settings.lyric.source = id
-  // 换了库，之前从那一个库里挑的那条已经不适用了
+function commitSources(): void {
   settings.lyric.pick = ''
   lockSearch()
   saveSettings()
+}
+
+function toggleSource(id: string, on: boolean): void {
+  const src = settings.lyric.sources.find((s) => s.id === id)
+  if (!src) return
+  src.enabled = on
+  commitSources()
+}
+
+/** 只有本地词源能删；内置的三个一直留着，只允许停用 */
+function removeSource(id: string): void {
+  const i = settings.lyric.sources.findIndex((s) => s.id === id && s.kind === 'local')
+  if (i < 0) return
+  settings.lyric.sources.splice(i, 1)
+  commitSources()
+}
+
+/** 选一个文件夹加进词源。同一个路径不重复加 */
+async function addLocalSource(): Promise<void> {
+  if (!isTauri) {
+    say('浏览器预览里没有文件夹选择器')
+    return
+  }
+  const path = await pickLyricFolder()
+  if (!path) return
+  if (settings.lyric.sources.some((s) => s.kind === 'local' && s.path === path)) {
+    say('这个文件夹已经加过了')
+    return
+  }
+  const name = path.split(/[\\/]/).filter(Boolean).pop() || '本地'
+  settings.lyric.sources.push({
+    id: `local:${Date.now()}`,
+    kind: 'local',
+    name,
+    path,
+    enabled: true,
+  })
+  commitSources()
+  say(`已加入本地词源：${name}`)
+}
+
+/* 拖动排序：上面优先。拖的过程中直接改数组，松手才落盘 */
+
+function onSrcDragStart(i: number): void {
+  dragIdx.value = i
+  settings.lyric.pick = ''
+}
+
+function onSrcDragOver(e: DragEvent, i: number): void {
+  if (dragIdx.value < 0 || dragIdx.value === i) return
+  e.preventDefault()
+  const list = settings.lyric.sources
+  const [item] = list.splice(dragIdx.value, 1)
+  list.splice(i, 0, item)
+  dragIdx.value = i
+}
+
+function onSrcDragEnd(): void {
+  if (dragIdx.value < 0) return
+  dragIdx.value = -1
+  commitSources()
 }
 
 /**
@@ -1117,40 +1173,56 @@ onBeforeUnmount(() => {
                 <span v-else class="muted">{{ runtime.notice || '无可用歌词' }}</span>
               </div>
             </div>
-            <div class="chips srcpick" :class="{ off: runtime.searching }">
-              <button
-                class="chip"
-                :class="{ on: !settings.lyric.source }"
-                :disabled="runtime.searching"
-                @click="pickSource('')"
-              >
-                自动
-              </button>
-              <button
-                v-for="s in SOURCES"
+            <div class="srclist" :class="{ off: runtime.searching }">
+              <div
+                v-for="(s, i) in settings.lyric.sources"
                 :key="s.id"
-                class="chip"
-                :class="{ on: settings.lyric.source === s.id }"
-                :disabled="runtime.searching"
-                @click="pickSource(s.id)"
+                class="srcrow"
+                :class="{ dim: !s.enabled, dragging: dragIdx === i }"
+                draggable="true"
+                @dragstart="onSrcDragStart(i)"
+                @dragover="onSrcDragOver($event, i)"
+                @dragend="onSrcDragEnd"
               >
-                {{ s.name }}
+                <span class="grab" title="拖动调整优先级">⋮⋮</span>
+                <span class="sname" :title="s.path || s.name">{{ s.name }}</span>
+                <span class="skind">{{ s.kind === 'local' ? '本地' : '内置' }}</span>
+                <label class="tinyswitch">
+                  <input
+                    type="checkbox"
+                    :checked="s.enabled"
+                    :disabled="runtime.searching"
+                    @change="toggleSource(s.id, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <i></i>
+                </label>
+                <button
+                  v-if="s.kind === 'local'"
+                  class="rowdel"
+                  :disabled="runtime.searching"
+                  title="删除这个本地词源"
+                  @click="removeSource(s.id)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+            <div class="row srcadd">
+              <button class="mini" :disabled="runtime.searching" @click="addLocalSource">
+                导入本地词源
               </button>
             </div>
-            <p v-if="runtime.searching" class="hint">正在搜索，稍等一下…</p>
-            <p
-              v-if="settings.lyric.source && runtime.trackTitle && !runtime.loading && (!runtime.doc || runtime.notice)"
-              class="hint"
-            >
-              {{ runtime.notice || '当前词源无可用歌词' }}
+            <p class="hint">
+              上面的词源优先。搜索时按顺序查询所有启用的词源，打分最高的胜出；分数相同时取靠前的那个。
             </p>
+            <p v-if="runtime.searching" class="hint">正在搜索，稍等一下…</p>
 
             <div v-if="candList.length" class="candbox">
               <div
                 v-for="(c, i) in candList"
                 :key="i"
                 class="cand"
-                :class="{ cur: c.chosen, picked: candidateId(c) === settings.lyric.pick }"
+                :class="{ sel: c.chosen || candidateId(c) === settings.lyric.pick, cur: c.chosen }"
                 :title="c.title ? `${c.title} — ${c.artist}` : ''"
                 @click="pickCandidate(c)"
               >
@@ -1164,7 +1236,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <p v-else class="hint">还没有搜索结果。</p>
-            <p v-if="candList.length" class="hint">若歌词匹配错误，可手动选择搜索到的歌词。</p>
+            <p v-if="candList.length" class="hint">点一条即可改用那份歌词。</p>
             <p v-if="lyricSource" class="hint">
               歌词来自第三方曲库，可能存在错字、缺句或时间轴偏差；整体快了慢了可用下方「时间偏移」微调。
             </p>
@@ -2079,9 +2151,130 @@ section > h3:first-child {
   color: rgba(255, 255, 255, 0.6);
 }
 
-/* 歌词源：曲库切换 + 候选清单 */
-.srcpick {
-  margin-top: 7px;
+/* 歌词源列表：一行一个，拖动排序；上面优先 */
+.srclist {
+  margin: 8px 0 0;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.srclist.off {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.srcrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+  cursor: grab;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.srcrow:first-child {
+  box-shadow: none;
+}
+
+.srcrow:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.srcrow.dim {
+  color: rgba(255, 255, 255, 0.38);
+}
+
+.srcrow.dragging {
+  background: rgba(127, 212, 255, 0.1);
+}
+
+.srcrow .grab {
+  width: 14px;
+  flex: none;
+  color: rgba(255, 255, 255, 0.26);
+  letter-spacing: -2px;
+  user-select: none;
+}
+
+.srcrow .sname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.srcrow .skind {
+  flex: none;
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.srcadd {
+  margin-top: 8px;
+}
+
+/* 列表里的迷你开关 */
+.tinyswitch {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 17px;
+  cursor: pointer;
+}
+
+.tinyswitch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.tinyswitch i {
+  position: absolute;
+  inset: 0;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.12);
+  transition: background 140ms ease;
+}
+
+.tinyswitch i::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.72);
+  transition: transform 140ms ease;
+}
+
+.tinyswitch input:checked + i {
+  background: rgba(127, 212, 255, 0.42);
+}
+
+.tinyswitch input:checked + i::after {
+  transform: translateX(13px);
+  background: #dff4ff;
+}
+
+.rowdel {
+  flex: none;
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  font-size: 11px;
+  color: rgba(255, 128, 128, 0.7);
+  cursor: pointer;
+}
+
+.rowdel:hover {
+  color: #ff9d9d;
 }
 
 .candbox {
@@ -2100,9 +2293,10 @@ section > h3:first-child {
   font-size: 11.5px;
   line-height: 1.5;
   color: rgba(255, 255, 255, 0.54);
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   cursor: pointer;
   transition: background 120ms ease;
+  position: relative;
 }
 
 .cand:hover {
@@ -2110,19 +2304,24 @@ section > h3:first-child {
   color: rgba(255, 255, 255, 0.78);
 }
 
-/* 用户手动点中的那条：左侧加一条竖线，和"自动选中的"区分开 */
-.cand.picked {
-  box-shadow: inset 2px 0 0 #7fd4ff;
+/* 选中（自动选中的、手动点中的都算）：一层底色 + 一条左侧竖线，只画一次 */
+.cand.sel {
+  background: rgba(127, 212, 255, 0.1);
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.cand.sel::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #7fd4ff;
 }
 
 .cand:first-child {
-  border-top: 0;
-}
-
-/* 真正用上的那条 */
-.cand.cur {
-  background: rgba(127, 212, 255, 0.1);
-  color: rgba(255, 255, 255, 0.9);
+  box-shadow: none;
 }
 
 .csrc {

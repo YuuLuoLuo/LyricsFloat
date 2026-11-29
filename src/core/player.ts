@@ -11,6 +11,7 @@
 import { clock } from './clock'
 import { runtime, settings, isTauriEnv } from './store'
 import { fetchLyric, getNowPlaying, listenNative, getCover, logLine } from './bridge'
+import type { LyricSourceSpec } from './bridge'
 import { parseLyric, mergeTranslation } from './parser'
 import { buildDemoLyric, DEMO_TRACK } from './demo'
 import type { LyricDoc } from './types'
@@ -34,6 +35,24 @@ let currentKey = ''
 let loadedPrefer = ''
 /** 上一次取词用的「用户手动挑的候选」，切源/换曲/重点候选都靠它触发重取 */
 let loadedPick = ''
+
+/**
+ * 当前启用的词源（按优先级）。
+ *
+ * 只把 `enabled` 的传下去：排序留在这里，Rust 那边只管"按这个顺序搜、按这个顺序打平"。
+ */
+function enabledSources(): LyricSourceSpec[] {
+  return settings.lyric.sources
+    .filter((s) => s.enabled)
+    .map((s) => ({ id: s.id, kind: s.kind, path: s.path ?? '' }))
+}
+
+/** 词源组合的签名：顺序、启停、本地路径变了都要重取同一首歌 */
+function sourceSig(): string {
+  return enabledSources()
+    .map((s) => `${s.id}#${s.path}`)
+    .join(';')
+}
 
 /**
  * 搜索锁。
@@ -105,9 +124,9 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   const sameTrack = key === currentKey
   // 换歌：上一首手动挑的那条不该带过来
   if (!sameTrack && settings.lyric.pick) settings.lyric.pick = ''
-  const prefer = settings.lyric.source
+  const prefer = sourceSig()
   const pick = settings.lyric.pick
-  // 手动切换词源 / 改选候选时，同一首歌也要重新取一次
+  // 词源顺序/启停变了、或改选了候选，同一首歌也要重新取一次
   if (sameTrack && prefer === loadedPrefer && pick === loadedPick) return
   /**
    * 只是换了词源：不重置封面、不置 loading。
@@ -143,7 +162,7 @@ async function loadLyric(np: NowPlaying): Promise<void> {
 
   try {
     beginSearch()
-    const payload = await fetchLyric(np.title, np.artist, np.duration, prefer, pick)
+    const payload = await fetchLyric(np.title, np.artist, np.duration, enabledSources(), pick)
     if (token !== loadToken) return
 
     if (!payload) {
@@ -155,11 +174,15 @@ async function loadLyric(np: NowPlaying): Promise<void> {
         runtime.source = ''
         runtime.sourceId = ''
       }
-      // 手动指定了词源时把话说清楚：不是"没有歌词"，是这个源没有
-      runtime.notice = prefer
-        ? '当前词源无可用歌词'
-        : `没有找到《${np.title}》的歌词`
-      void logLine('WARN', `歌词为空：${np.title} - ${np.artist}（词源：${prefer || '自动'}）`)
+      // 一个源都没开时说清楚是"没开"，别让人以为歌没歌词
+      const specs = enabledSources()
+      runtime.notice = specs.length
+        ? `没有找到《${np.title}》的歌词`
+        : '所有歌词源都已停用'
+      void logLine(
+        'WARN',
+        `歌词为空：${np.title} - ${np.artist}（词源：${specs.map((s) => s.id).join(' → ') || '无'}）`,
+      )
       return
     }
 
@@ -417,7 +440,7 @@ export async function initPlayer(): Promise<() => void> {
       const np = p as NowPlaying
       if (
         `${np.title}\u0001${np.artist}` !== currentKey ||
-        settings.lyric.source !== loadedPrefer ||
+        sourceSig() !== loadedPrefer ||
         settings.lyric.pick !== loadedPick
       ) {
         void loadLyric(np)

@@ -1,6 +1,25 @@
 import { reactive } from 'vue'
 import type { LyricDoc } from './types'
 
+/** 一个词源。内置三源 + 用户导入的本地文件夹 */
+export interface LyricSource {
+  /** 内置源：netease / lrclib / lrccx；本地源：local:<时间戳> */
+  id: string
+  kind: 'builtin' | 'local'
+  /** 界面显示名。本地源用文件夹名 */
+  name: string
+  /** 仅本地源：文件夹绝对路径 */
+  path?: string
+  enabled: boolean
+}
+
+/** 内置词源，顺序即默认优先级。内置源不可删除 */
+export const BUILTIN_SOURCES: LyricSource[] = [
+  { id: 'netease', kind: 'builtin', name: '网易云', enabled: true },
+  { id: 'lrclib', kind: 'builtin', name: 'LRCLIB', enabled: true },
+  { id: 'lrccx', kind: 'builtin', name: 'lrc.cx', enabled: true },
+]
+
 export interface AppSettings {
   window: {
     width: number
@@ -116,11 +135,11 @@ export interface AppSettings {
     /** 锁定已选择的播放器：它退出后不退回自动，读不到就当没有播放 */
     pinPlayer: boolean
     /**
-     * 歌词曲库。空串 = 自动（三源打分取最优），
-     * 其余为词源 id：netease / lrclib / lrccx。
-     * 手动指定后只用那一个源，它没歌词就是没歌词，不再跨源兜底。
+     * 词源列表。数组顺序 = 优先级（上面优先），`enabled` 决定这次搜不搜。
+     * 不再有"只认某一个源"的模式：启用的源全搜，打分高的胜出，
+     * 同分时按这里的顺序取靠前的。
      */
-    source: string
+    sources: LyricSource[]
     /**
      * 用户从搜索结果里点中的那一条，格式 `词源id|歌名|歌手`。
      * 空串 = 不指定，用自动打分。换歌或换词源时清空。
@@ -172,7 +191,13 @@ export const DEFAULTS: AppSettings = {
     barTint: false,
     parts: { prev: true, toggle: true, next: true, bar: true },
   },
-  lyric: { offsetMs: 0, player: '', pinPlayer: false, source: '', pick: '' },
+  lyric: {
+    offsetMs: 0,
+    player: '',
+    pinPlayer: false,
+    sources: BUILTIN_SOURCES.map((s) => ({ ...s })),
+    pick: '',
+  },
 }
 
 const KEY = 'lyricsfloat.settings.v3'
@@ -261,10 +286,28 @@ function prune(base: unknown, val: unknown): unknown {
 }
 
 /** 外部来的设置（存盘 / 导入）统一走：迁移 -> 按形状重建 -> 收敛旧数值 */
+/**
+ * 旧版 `lyric.source`（空串 = 自动 / 某个词源 id）→ 词源列表。
+ * 存过某个源的，把它挪到最前面，其余保持默认顺序。
+ */
+function migrateSources(raw: Record<string, unknown>): void {
+  const ly = raw.lyric as Record<string, unknown> | undefined
+  if (!ly || Array.isArray(ly.sources)) return
+  const old = typeof ly.source === 'string' ? ly.source : ''
+  const list = BUILTIN_SOURCES.map((s) => ({ ...s }))
+  if (old) {
+    const i = list.findIndex((s) => s.id === old)
+    if (i > 0) list.unshift(...list.splice(i, 1))
+  }
+  ly.sources = list
+  delete ly.source
+}
+
 function adopt(raw: unknown): AppSettings {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   const migrated = migrate(obj)
   fixInfo(migrated)
+  migrateSources(migrated)
   return tame(prune(DEFAULTS, migrated) as AppSettings)
 }
 
@@ -280,6 +323,27 @@ function tame(s: AppSettings): AppSettings {
   // 旋转样式没有"居中"这种画法：圆心必须落在某一侧，
   // 存量的 center（老版本允许）统一收到左边。
   if (s.view.rotate && a.align === 'center') a.align = 'left'
+
+  // 词源：丢掉形状不对的条目，内置源缺了就补回末尾 —— 内置源不可删，
+  // 导入的 json 里少一个也不该让歌词搜索直接失效
+  const raw = Array.isArray(s.lyric.sources) ? s.lyric.sources : []
+  const list: LyricSource[] = []
+  for (const it of raw) {
+    if (!it || typeof it.id !== 'string') continue
+    if (it.kind !== 'local' && it.kind !== 'builtin') continue
+    if (list.some((x) => x.id === it.id)) continue
+    list.push({
+      id: it.id,
+      kind: it.kind,
+      name: String(it.name || (it.kind === 'local' ? '本地' : it.id)),
+      path: it.kind === 'local' ? String(it.path || '') : undefined,
+      enabled: it.enabled !== false,
+    })
+  }
+  for (const b of BUILTIN_SOURCES) {
+    if (!list.some((x) => x.id === b.id)) list.push({ ...b })
+  }
+  s.lyric.sources = list
   return s
 }
 

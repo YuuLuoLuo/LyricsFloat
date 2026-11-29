@@ -71,6 +71,7 @@ pub fn run() {
             settings_io::data_dir_cmd,
             settings_io::open_data_dir,
             settings_io::settings_import_file,
+            settings_io::pick_lyric_folder,
         ])
         .setup(|app| {
             // 先判断上次有没有正常退出，再开始写这一轮的日志

@@ -38,15 +38,27 @@ export interface LyricPayload {
   matched_artist: string
 }
 
-/** 词源偏好：空串 = 自动（三源打分取最优），其余只查指定源 */
+/** 传给 Rust 的词源项。数组顺序 = 优先级 */
+export interface LyricSourceSpec {
+  id: string
+  kind: string
+  path: string
+}
+
+/** `sources` 是已启用、按优先级排好的词源；空数组 = 一个都没开 */
 export function fetchLyric(
   title: string,
   artist: string,
   duration: number,
-  prefer = '',
+  sources: LyricSourceSpec[] = [],
   pick = '',
 ) {
-  return call<LyricPayload | null>('fetch_lyric', { title, artist, duration, prefer, pick })
+  return call<LyricPayload | null>('fetch_lyric', { title, artist, duration, sources, pick })
+}
+
+/** 选一个本地歌词文件夹（系统文件夹选择器） */
+export async function pickLyricFolder(): Promise<string> {
+  return (await call<string | null>('pick_lyric_folder')) ?? ''
 }
 
 /** 一条歌词候选，设置页「歌词源」板块用 */
