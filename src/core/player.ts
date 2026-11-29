@@ -23,6 +23,8 @@ interface NowPlaying {
   duration: number
   position: number
   playing: boolean
+  /** 这一拍检测到进度被拖动（Rust 侧判定，见 read_snapshot 的 seek 检测） */
+  seeked?: boolean
 }
 
 let raw: { lrc: string; trans: string; yrc: string } | null = null
@@ -269,6 +271,36 @@ let negStreak = 0
 let moveStreak = 0
 /** 暂停期间上一次报上来的位置，用来分辨"重复采样"和"用户拖了进度条" */
 let pausedBase = Number.NaN
+/**
+ * 用户刚拖过进度条的保护窗口（时间戳）。
+ *
+ * seek 之后播放器不一定马上刷新 timeline，Rust 那边报上来的可能还是旧位置。
+ * 这段时间内一律不拿采样去校准时钟 —— 否则刚拖到 2:30，下一拍就被"-500ms 以上
+ * 算超前"的逻辑拽回 1:10，看起来就是"拖了没用、歌词原地不动"。
+ */
+let seekHoldUntil = 0
+/** 保护窗口时长：够等播放器把 timeline 刷一次（实测 1~5 秒，这里取 2.5 秒） */
+const SEEK_HOLD_MS = 2500
+
+/**
+ * 拖完进度条：先把时钟直接对齐到目标位置，并开保护窗口。
+ *
+ * 调用方只负责传目标毫秒数，位置读数（`runtime.position`）保持真实 —— 设置页
+ * 靠它和「时钟」两个读数对不上时定位问题，不要在这里伪造。
+ */
+export function markUserSeek(posMs: number): void {
+  clock.seek(posMs)
+  seekHoldUntil = performance.now() + SEEK_HOLD_MS
+  // 辅助状态一起清：否则"上一拍 raw"会把 seek 后的采样判成 timeline 滞后
+  lastRawMs = Number.NaN
+  negStreak = 0
+  pausedBase = Number.NaN
+}
+
+/** seek 被播放器拒绝时立刻结束保护窗口，让真实位置把时钟拉回去 */
+export function clearSeekHold(): void {
+  seekHoldUntil = 0
+}
 
 /**
  * 用采样校准时钟。
@@ -281,6 +313,10 @@ let pausedBase = Number.NaN
  * 单次滞后（timeline 落后于实际）仍然被忽略，不会重现"两句抽搐"。
  */
 function calibrate(posMs: number, playing: boolean): void {
+  // 用户刚拖过进度条：播放器可能还没接受、或者还没刷新 timeline，报的是旧位置。
+  // 保护窗口内不校准，让时钟按用户拖到的位置自己走。
+  if (performance.now() < seekHoldUntil) return
+
   const diff = posMs - clock.read()
   if (diff < -500) {
     if (diff < -8000 || ++negStreak >= 3) {
@@ -326,7 +362,14 @@ function applyTick(np: NowPlaying): void {
   // 时钟走"暂停"分支，每 250ms 硬跳一次，歌词就来回抽搐。
   clock.setPlaying(playing)
 
-  if (playing) {
+  // 播放器侧检测到进度被拖（我们发的 seek、或用户在播放器里拖的都算）：
+  // 直接回锚。否则要等"连 3 拍都说超前"（≈0.75 秒）才对齐，这段时间歌词还停在旧句上。
+  if (np.seeked) {
+    clock.seek(posMs)
+    seekHoldUntil = Math.max(seekHoldUntil, performance.now() + 600)
+    negStreak = 0
+    pausedBase = Number.NaN
+  } else if (playing) {
     pausedBase = Number.NaN
     calibrate(posMs, true)
   } else {
@@ -335,7 +378,8 @@ function applyTick(np: NowPlaying): void {
     const repeated = !Number.isNaN(pausedBase) && Math.abs(posMs - pausedBase) <= 50
     const moved = !Number.isNaN(pausedBase) && !repeated
     pausedBase = posMs
-    clock.syncPaused(posMs, moved)
+    // 暂停态同理：保护窗口内先按用户拖到的位置停着，别被旧采样拽回去
+    if (performance.now() >= seekHoldUntil) clock.syncPaused(posMs, moved)
     negStreak = 0
   }
 

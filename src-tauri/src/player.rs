@@ -132,6 +132,9 @@ pub struct NowPlaying {
     /// 这条 timeline 是否是"刚更新过的"。false 表示播放器几秒没刷新过，
     /// 前端据此判断"读到的进度比实际更旧"，不能拿它把歌词往回拽。
     pub fresh: bool,
+    /// 这一拍检测到进度被拖动（前端或播放器里拖的都算）。
+    /// true 时前端直接回锚，不再走"连 3 拍超前才回锚"的平滑逻辑。
+    pub seeked: bool,
 }
 
 /// 暂停位置的状态机。
@@ -145,6 +148,8 @@ pub struct NowPlaying {
 struct PauseState {
     /// 上一拍读到的原始 timeline 位置
     last_raw: f64,
+    /// 上一拍读数的时刻（判断 raw 的跳变是不是 seek 用）
+    last_at: Option<std::time::Instant>,
     /// 暂停期间对外报的位置（冻结值）
     frozen: Option<f64>,
     /// 上一拍是否在播
@@ -406,7 +411,9 @@ where
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let Some(mgr) = manager() else { return false };
-    let Ok(session) = mgr.GetCurrentSession() else {
+    // 命令必须发到"词板正在读的那个会话"上，选会话逻辑与 read_snapshot 共用。
+    // 用 GetCurrentSession 会在指定了播放来源、或有别的会话抢走 current 时打错对象。
+    let Some(session) = pick_session(&mgr) else {
         return false;
     };
     f(&session)
@@ -546,11 +553,16 @@ fn is_playing(
         .unwrap_or(false)
 }
 
+/// 选一个"当前该听谁"的会话。
+///
+/// **读进度和发命令必须共用这一份逻辑。** 以前读取走"指定的播放来源 → 当前会话 →
+/// 第一个在播的"，而 seek / 上一曲 / 暂停这些命令一律拿 `GetCurrentSession()`，
+/// 于是设了播放来源、或者有网页/语音抢走 current session 时，拖的是 A、唱的是 B ——
+/// 用户看到的就是"拖了进度条，歌词不动"。
 #[cfg(windows)]
-fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
-    // 复用缓存的管理器。**绝对不要在这里 RequestAsync**，那会每秒 4 次泄漏线程池线程。
-    let mgr = manager()?;
-
+fn pick_session(
+    mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
     let pref = PREF.lock().ok().and_then(|g| g.clone());
 
     // 用户在设置里指定了播放器：优先用那一个（哪怕它现在暂停着，也不该被别的会话抢走）。
@@ -602,7 +614,14 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
             }
         }
     }
-    let session = session?;
+    session
+}
+
+#[cfg(windows)]
+fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
+    // 复用缓存的管理器。**绝对不要在这里 RequestAsync**，那会每秒 4 次泄漏线程池线程。
+    let mgr = manager()?;
+    let session = pick_session(&mgr)?;
     let aumid = aumid_of(&session);
     let app = app_name(&aumid);
     let playing = is_playing(&session);
@@ -652,7 +671,7 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
         }
     }
 
-    let (position, duration, fresh) = match tl {
+    let (position, duration, fresh, seeked) = match tl {
         Some(t) => {
             // SMTC 给的 Position 是「上次更新时间那一刻」的位置，不是现在。
             // 播放器往往几秒才更新一次 timeline，直接用就会整体滞后 ——
@@ -670,10 +689,34 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
             // 那 elapsed 会是个天文数字，直接加进去就把歌词推到片尾。
             const MAX_AGE: f64 = 15.0;
             const FRESH_SECS: f64 = 2.5;
+            // ---- seek 检测 ----
+            // 进度条被拖（不管是我们发的还是用户在播放器里拖的）时，Position 会跳一下，
+            // 跳变量远超"这段时间正常播放该走的量"。这时**不能**再用 age 外推：
+            // 播放器往往没同步刷新 LastUpdatedTime，按旧 age 加回去就把刚跳到的位置
+            // 又推歪了；反过来 raw 没变、age 继续涨，则会沿着旧轨迹一直走，
+            // 表现就是"拖完进度条歌词不跟着动"。
+            let now_instant = std::time::Instant::now();
+            let seeked = match st.last_at {
+                Some(prev) => {
+                    let dt = now_instant.duration_since(prev).as_secs_f64();
+                    let jump = (raw - st.last_raw).abs();
+                    jump > 1.5 && jump > dt * 1.5 + 1.0
+                }
+                None => false,
+            };
+            st.last_at = Some(now_instant);
+
             let age = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 };
             let valid = age <= MAX_AGE;
-            let extrapolate = if valid { age } else { 0.0 };
-            let fresh = age <= FRESH_SECS;
+            let extrapolate = if seeked {
+                // 刚 seek：Position 就是"现在"的位置，别再补年龄
+                0.0
+            } else if valid {
+                age
+            } else {
+                0.0
+            };
+            let fresh = seeked || age <= FRESH_SECS;
             let now_pos = (raw + extrapolate).max(0.0);
 
             // 暂停时 timeline 不再刷新，外推值会一直往上走，所以只能取一次。
@@ -694,9 +737,9 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
                 st.frozen.unwrap_or(now_pos)
             };
             let pos = if end > 0.0 { pos.min(end) } else { pos };
-            (pos, end, fresh)
+            (pos, end, fresh, seeked)
         }
-        None => (0.0, 0.0, false),
+        None => (0.0, 0.0, false, false),
     };
 
     Some(NowPlaying {
@@ -707,6 +750,7 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
         duration,
         position,
         fresh,
+        seeked,
         playing,
     })
 }
