@@ -124,8 +124,12 @@ fn download_blocking(app: &AppHandle) -> Result<String, String> {
     let part = dir.join("LyricsFloat.exe.part");
     let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
 
-    // 走系统代理，且读超时不能太长：取消/断线要能及时退出
-    let agent = crate::net::agent(Duration::from_secs(10), Duration::from_secs(20));
+    // 直连，不接系统/环境代理（代理软件常把 GitHub 下载域名带歪，直连反而通）。
+    // 读超时压到 20 秒：卡住的连接要能尽快报错，取消也不必等太久。
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(20))
+        .build();
 
     let resp = agent
         .get(&url)

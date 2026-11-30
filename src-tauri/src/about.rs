@@ -23,7 +23,7 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.11_34";
+pub const APP_VERSION: &str = "26.11_35";
 
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -123,8 +123,12 @@ pub async fn check_update(repo: String) -> Result<UpdateInfo, String> {
 }
 
 fn fetch_latest(repo: &str) -> Result<UpdateInfo, String> {
-    // 走系统代理：GitHub 的 api / 下载域名在部分网络下直连不通
-    let agent = crate::net::agent(Duration::from_secs(5), Duration::from_secs(10));
+    // 直连：不读系统/环境代理。实测部分网络下代理软件会把 GitHub 的下载域名带歪，
+    // 关掉代理反而能下（issue：软件内下载卡在 0%）。
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build();
 
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let text = match agent
