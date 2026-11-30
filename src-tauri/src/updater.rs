@@ -354,11 +354,16 @@ fn download_once(
         let _ = fs::remove_file(&part);
         return Err(format!("下载到的版本是 {ver}，不比当前新"));
     }
-    // 和界面上看到的版本对不上 = 下到的是旧包，删掉，让用户重下
+    // 和界面上看到的版本对不上 = 下到的是旧包，删掉，让用户重下。
+    // 注意两边写法不同：GitHub 的 tag 带 v 前缀（v26.11_38），
+    // exe 自报的是 26.11_38，必须按版本号比而不是按字符串比。
     if let Some(want) = expected {
-        if !want.trim().is_empty() && want.trim() != ver.trim() {
+        let want = want.trim();
+        if !want.is_empty() && ver_cmp(want, &ver) != std::cmp::Ordering::Equal {
             let _ = fs::remove_file(&part);
-            return Err(format!("下载到的版本是 {want} 之前的老包，已删除，请重新下载"));
+            return Err(format!(
+                "下载到的版本是 {ver}，与最新版 {want} 不一致，已删除，请重新下载"
+            ));
         }
     }
 

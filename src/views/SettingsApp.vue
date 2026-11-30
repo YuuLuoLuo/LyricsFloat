@@ -880,6 +880,15 @@ let offUpdateProgress: (() => void) | null = null
 
 const version = ref('')
 const repoUrl = computed(() => (ABOUT.repo ? `https://github.com/${ABOUT.repo}` : ''))
+/**
+ * 两个版本号是不是同一版。GitHub 的 tag 带 v 前缀（v26.11_38），
+ * exe 自报的是 26.11_38，直接比字符串会误判成"旧版"。
+ */
+function sameVersion(a: string, b: string): boolean {
+  const norm = (s: string) => s.trim().replace(/^v/i, '').toLowerCase()
+  return norm(a) !== '' && norm(a) === norm(b)
+}
+
 /** 网盘备用下载：GitHub 打不开时的去处（提取码在链接里） */
 const PAN_URL = 'https://pan.quark.cn/s/a963666ed988?pwd=Gd1R'
 
@@ -982,7 +991,12 @@ async function doCheckUpdate(): Promise<void> {
     version: info.latest,
   }
   // 手上那份如果不是这次要装的版本（之前下了旧包），删掉，退回"下载更新"
-  if (info.newer && dlState.value === 'ready' && dlVersion.value && dlVersion.value !== info.latest) {
+  if (
+    info.newer &&
+    dlState.value === 'ready' &&
+    dlVersion.value &&
+    !sameVersion(dlVersion.value, info.latest)
+  ) {
     await discardUpdate()
     dlState.value = 'idle'
     dlVersion.value = ''
