@@ -1063,6 +1063,17 @@ function samePath(a: string, b: string): boolean {
   return a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase()
 }
 
+/**
+ * 游戏模式里的「禁用媒体控件」有没有意义。
+ * 控件挂在歌词信息栏上，信息栏关掉时控件本来就不显示，这项也就无从生效。
+ */
+const mediaLocked = computed(() => !settings.media.show || !settings.info.show)
+const mediaLockTip = computed(() => {
+  if (!settings.info.show) return '「显示歌词信息」未开启，此设置不生效'
+  if (!settings.media.show) return '「媒体控件」未开启，此设置不生效'
+  return ''
+})
+
 /** 下拉列表里的候选：当前有可见窗口的程序 */
 const procs = ref<ForegroundInfo[]>([])
 
@@ -1780,21 +1791,6 @@ onBeforeUnmount(() => {
             <div class="swrow">
               <label
                 class="switch"
-                :class="{ off: !settings.media.show }"
-                :data-tip="!settings.media.show ? '「媒体控件」未开启，此设置不生效' : ''"
-                @mouseenter="showTip"
-                @mouseleave="hideTip"
-              >
-                <span>禁用媒体控件</span>
-                <input
-                  v-model="settings.game.disableMedia"
-                  type="checkbox"
-                  :disabled="!settings.media.show"
-                />
-                <i></i>
-              </label>
-              <label
-                class="switch"
                 :class="{ off: !settings.info.show }"
                 :data-tip="!settings.info.show ? '「显示歌词信息」未开启，此设置不生效' : ''"
                 @mouseenter="showTip"
@@ -1806,6 +1802,17 @@ onBeforeUnmount(() => {
                   type="checkbox"
                   :disabled="!settings.info.show"
                 />
+                <i></i>
+              </label>
+              <label
+                class="switch"
+                :class="{ off: mediaLocked }"
+                :data-tip="mediaLockTip"
+                @mouseenter="showTip"
+                @mouseleave="hideTip"
+              >
+                <span>禁用媒体控件</span>
+                <input v-model="settings.game.disableMedia" type="checkbox" :disabled="mediaLocked" />
                 <i></i>
               </label>
             </div>
