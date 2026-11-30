@@ -700,12 +700,21 @@ export function gameIsOn(): Promise<boolean> {
 
 /* --------------------------------------------------------------- 更新 */
 
-/** 下载最新版 exe；失败时返回 error（网络问题居多） */
-export async function downloadUpdate(): Promise<{ path?: string; error?: string }> {
+/** 已下载待装的安装包 */
+export interface UpdateReady {
+  path: string
+  version: string
+}
+
+/**
+ * 下载最新版 exe；失败时返回 error（网络问题居多）。
+ * `expected` 是界面上显示的最新版本号，下完由 Rust 核对，对不上就删掉重来。
+ */
+export async function downloadUpdate(expected?: string): Promise<{ path?: string; error?: string }> {
   try {
     if (!isTauri) return { error: '浏览器预览里不能更新' }
     const mod = await import('@tauri-apps/api/core')
-    const path = await mod.invoke<string>('update_download')
+    const path = await mod.invoke<string>('update_download', { expected: expected || null })
     return { path }
   } catch (err) {
     void logLine('WARN', `更新下载失败：${String(err)}`)
@@ -717,9 +726,14 @@ export function cancelUpdate(): void {
   void call('update_cancel')
 }
 
-/** 已经下好、等着重启安装的版本文件路径 */
-export async function updateReady(): Promise<string> {
-  return (await call<string | null>('update_ready')) ?? ''
+/** 已经下好、等着重启安装的那份（路径 + 版本号），没有返回 null */
+export async function updateReady(): Promise<UpdateReady | null> {
+  return await call<UpdateReady | null>('update_ready')
+}
+
+/** 丢掉已下载的安装包（版本对不上、文件被删时用） */
+export function discardUpdate(): void {
+  void call('update_discard')
 }
 
 /** 启动更新程序并退出当前进程；失败返回错误文案 */

@@ -34,6 +34,7 @@ import {
   pickExePath,
   listenUpdateProgress,
   updateReady,
+  discardUpdate,
   lyricOutDir,
   openLyricOutDir,
   searchLyrics,
@@ -879,6 +880,8 @@ let offUpdateProgress: (() => void) | null = null
 
 const version = ref('')
 const repoUrl = computed(() => (ABOUT.repo ? `https://github.com/${ABOUT.repo}` : ''))
+/** 网盘备用下载：GitHub 打不开时的去处（提取码在链接里） */
+const PAN_URL = 'https://pan.quark.cn/s/a963666ed988?pwd=Gd1R'
 
 interface UpdateState {
   kind: 'idle' | 'latest' | 'new' | 'error'
@@ -978,6 +981,13 @@ async function doCheckUpdate(): Promise<void> {
     notes: info.notes,
     version: info.latest,
   }
+  // 手上那份如果不是这次要装的版本（之前下了旧包），删掉，退回"下载更新"
+  if (info.newer && dlState.value === 'ready' && dlVersion.value && dlVersion.value !== info.latest) {
+    await discardUpdate()
+    dlState.value = 'idle'
+    dlVersion.value = ''
+    dlError.value = ''
+  }
 }
 
 async function openLink(url: string): Promise<void> {
@@ -994,6 +1004,8 @@ async function openLink(url: string): Promise<void> {
  * 会把状态恢复成 ready，已下好的文件继续有效。
  */
 const dlState = ref<'idle' | 'downloading' | 'canceling' | 'ready'>('idle')
+/** 已下载那份的版本号，用来和"最新版"比对 */
+const dlVersion = ref('')
 const dlProgress = ref({ received: 0, total: 0, percent: 0 })
 const dlError = ref('')
 
@@ -1010,9 +1022,11 @@ async function doDownloadUpdate(): Promise<void> {
   dlState.value = 'downloading'
   dlError.value = ''
   dlProgress.value = { received: 0, total: 0, percent: 0 }
-  const r = await downloadUpdate()
+  const expected = updateState.value.version ?? ''
+  const r = await downloadUpdate(expected)
   if (r.path) {
     dlState.value = 'ready'
+    dlVersion.value = expected
   } else {
     dlState.value = 'idle'
     // 用户自己取消的不算失败；Rust 那边可能还没退出，别立刻放行第二次点击
@@ -1035,7 +1049,13 @@ function doCancelDownload(): void {
 async function doApplyUpdate(): Promise<void> {
   const r = await applyUpdate()
   // 成功的话进程马上就没了，这里只会拿到失败
-  if (r.error) dlError.value = r.error
+  if (!r.error) return
+  dlError.value = r.error
+  // 文件被手动删了：Rust 已经把 READY 清空，界面也要退回"下载更新"
+  if (r.error.includes('不见了')) {
+    dlState.value = 'idle'
+    dlVersion.value = ''
+  }
 }
 
 /* --------------------------------------------------------------- 游戏模式 */
@@ -1231,7 +1251,12 @@ onMounted(async () => {
   offUpdateProgress = await listenUpdateProgress((p) => {
     dlProgress.value = p
   })
-  if (isTauri && (await updateReady())) dlState.value = 'ready'
+  // 上次已经下好、但没重启：恢复成"立即重启"（Rust 侧也会把版本号一起给回来）
+  const ready = isTauri ? await updateReady() : null
+  if (ready) {
+    dlState.value = 'ready'
+    dlVersion.value = ready.version
+  }
   pushGameMarked()
 
   // 设置窗口自己接一路播放器（SMTC + 本地歌词缓存）：
@@ -2471,17 +2496,17 @@ onBeforeUnmount(() => {
             <template v-if="dlState === 'ready'">
               <div class="update-actions">
                 <button class="primary" @click="doApplyUpdate">立即重启</button>
-                <span class="muted dlpct">已下载完成，重启后自动替换</span>
               </div>
-              <p class="hint">不想现在重启就关掉设置页，下次打开还能继续装。</p>
+              <p class="hint">已下载完成，重启后自动替换。不想现在重启就关掉设置页，下次打开还能继续装。</p>
             </template>
             <!-- 发现新版本：先下载，下载完再让用户决定什么时候重启 -->
             <template v-else-if="updateState.kind === 'new'">
               <div v-if="dlState === 'idle'" class="update-actions">
                 <button class="primary" @click="doDownloadUpdate">下载更新</button>
-                <button v-if="updateState.url" class="mini" @click="openLink(updateState.url)">
-                  浏览器下载
+                <button class="mini" @click="openLink(updateState.url || repoUrl)">
+                  浏览器下载（GitHub）
                 </button>
+                <button class="mini" @click="openLink(PAN_URL)">浏览器下载（网盘）</button>
               </div>
               <div v-else class="update-actions">
                 <div class="dlbar"><i :style="{ width: `${dlProgress.percent}%` }"></i></div>
@@ -2561,7 +2586,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: rgba(18, 19, 23, 0.97);
+  /* 不透底：窗口本身是透明窗口，留一点透明度会让背后的窗口文字透上来 */
+  background: #121317;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
   color: rgba(255, 255, 255, 0.88);
 }

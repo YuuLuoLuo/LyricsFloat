@@ -33,6 +33,23 @@ static READY: Mutex<Option<String>> = Mutex::new(None);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+/// 下载下来的安装包固定用这个名字，右上角的文件名不用跟着版本变
+const STAGED: &str = "LyricsFloat.exe";
+/// 安装包的版本号：放进文件名会被用户改坏，单独存一份
+const STAGED_META: &str = "LyricsFloat.json";
+
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub struct StagedMeta {
+    pub version: String,
+}
+
+/// 下好待装的版本信息（路径 + 版本号）
+#[derive(Clone, Serialize)]
+pub struct ReadyInfo {
+    pub path: String,
+    pub version: String,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Progress {
     pub received: u64,
@@ -48,14 +65,24 @@ fn update_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+fn read_staged_meta(dir: &Path) -> Option<StagedMeta> {
+    let text = fs::read_to_string(dir.join(STAGED_META)).ok()?;
+    let m: StagedMeta = serde_json::from_str(&text).ok()?;
+    (!m.version.trim().is_empty()).then_some(m)
+}
+
 /// 下载新版 exe，返回暂存文件路径。
+///
+/// `expected` 是"界面看到的那个最新版本号"：下载完核对一遍，
+/// 对不上说明下到的是旧版（Release 换了、缓存/CDN 落后），直接删掉重来，
+/// 免得用户点重启装了个旧包。
 #[tauri::command]
-pub async fn update_download(app: AppHandle) -> Result<String, String> {
+pub async fn update_download(app: AppHandle, expected: Option<String>) -> Result<String, String> {
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err("正在下载中".into());
     }
     CANCEL.store(false, Ordering::SeqCst);
-    let res = tauri::async_runtime::spawn_blocking(move || download_blocking(&app))
+    let res = tauri::async_runtime::spawn_blocking(move || download_blocking(&app, expected))
         .await
         .map_err(|e| e.to_string())?;
     BUSY.store(false, Ordering::SeqCst);
@@ -76,19 +103,45 @@ pub fn update_cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
-/// 已经下好的新版路径（设置页重开时用来恢复"立即重启"按钮）。
+/// 已经下好的新版（设置页重开时用来恢复"立即重启"按钮）。
 #[tauri::command]
-pub fn update_ready() -> Option<String> {
+pub fn update_ready() -> Option<ReadyInfo> {
     let ready = READY.lock().ok().and_then(|g| g.clone())?;
+    let path = Path::new(&ready);
     // 上次下好但没装、文件又被删了：别把按钮留在那里骗人
-    if Path::new(&ready).is_file() {
-        Some(ready)
-    } else {
-        None
+    if !path.is_file() {
+        if let Ok(mut g) = READY.lock() {
+            *g = None;
+        }
+        return None;
+    }
+    // 版本从旁挂的 json 里读；读不到就当这份文件不可信
+    let version = path
+        .parent()
+        .and_then(read_staged_meta)
+        .map(|m| m.version)
+        .unwrap_or_default();
+    if version.is_empty() {
+        return None;
+    }
+    Some(ReadyInfo {
+        path: ready,
+        version,
+    })
+}
+
+/// 丢掉已经下载的那份（版本对不上、文件坏了时用）
+#[tauri::command]
+pub fn update_discard() {
+    if let Ok(mut g) = READY.lock() {
+        *g = None;
+    }
+    if let Some(dir) = update_dir() {
+        let _ = fs::remove_file(dir.join(STAGED));
+        let _ = fs::remove_file(dir.join(STAGED_META));
     }
 }
 
-/// 启动 updater 进程并退出本程序。
 /// 装配更新：**由当前进程自己换文件**，不再委托给下载下来的那个 exe。
 ///
 /// 委托的写法有两个坑，都实测踩过：
@@ -107,6 +160,10 @@ pub fn update_apply(app: AppHandle) -> Result<(), String> {
         .ok_or_else(|| "还没有下载好更新".to_string())?;
     let staged_path = Path::new(&staged);
     if !staged_path.is_file() {
+        // 用户手动把安装包删了：连同 READY 一起清掉，界面才能退回"下载更新"
+        if let Ok(mut g) = READY.lock() {
+            *g = None;
+        }
         return Err("更新文件不见了，请重新下载".into());
     }
     let old = std::env::current_exe().map_err(|e| format!("定位自身失败：{e}"))?;
@@ -146,7 +203,7 @@ pub fn update_apply(app: AppHandle) -> Result<(), String> {
 
 // ---------------------------------------------------------------- 下载
 
-fn download_blocking(app: &AppHandle) -> Result<String, String> {
+fn download_blocking(app: &AppHandle, expected: Option<String>) -> Result<String, String> {
     // 先按系统代理，再直连（或反过来 —— 反正两条都试一遍）。
     // 浏览器能下、客户端下不动，十有八九是代理没接上；接上了却又遇上
     // "代理反而更慢"的网络，直连这条兜底就能救回来。
@@ -168,7 +225,7 @@ fn download_blocking(app: &AppHandle) -> Result<String, String> {
         if CANCEL.load(Ordering::SeqCst) {
             return Err("已取消".into());
         }
-        match download_once(app, proxy.as_deref()) {
+        match download_once(app, proxy.as_deref(), expected.as_deref()) {
             Ok(p) => return Ok(p),
             Err(e) => {
                 if e == "已取消" {
@@ -196,7 +253,11 @@ fn download_blocking(app: &AppHandle) -> Result<String, String> {
     Err(last)
 }
 
-fn download_once(app: &AppHandle, proxy: Option<&str>) -> Result<String, String> {
+fn download_once(
+    app: &AppHandle,
+    proxy: Option<&str>,
+    expected: Option<&str>,
+) -> Result<String, String> {
     let dir = update_dir().ok_or_else(|| "没有可写的更新目录".to_string())?;
     let part = dir.join("LyricsFloat.exe.part");
     let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
@@ -293,15 +354,31 @@ fn download_once(app: &AppHandle, proxy: Option<&str>) -> Result<String, String>
         let _ = fs::remove_file(&part);
         return Err(format!("下载到的版本是 {ver}，不比当前新"));
     }
+    // 和界面上看到的版本对不上 = 下到的是旧包，删掉，让用户重下
+    if let Some(want) = expected {
+        if !want.trim().is_empty() && want.trim() != ver.trim() {
+            let _ = fs::remove_file(&part);
+            return Err(format!("下载到的版本是 {want} 之前的老包，已删除，请重新下载"));
+        }
+    }
 
-    let final_path = dir.join(format!("LyricsFloat-{ver}.exe"));
+    // 固定叫 LyricsFloat.exe：用户点开更新目录时看到的就是这个程序名
+    let final_path = dir.join(STAGED);
+    let _ = fs::remove_file(&final_path);
     fs::rename(&part, &final_path).map_err(|e| format!("保存失败：{e}"))?;
-    // 顺手清掉上一次下的旧版本
+    // 版本号写进旁挂文件，重启后还能认出这份是哪一版
+    let meta = StagedMeta { version: ver.clone() };
+    if let Ok(text) = serde_json::to_string(&meta) {
+        let _ = fs::write(dir.join(STAGED_META), text);
+    }
+    // 顺手清掉历史遗留的旧安装包
     if let Ok(entries) = fs::read_dir(&dir) {
         for e in entries.flatten() {
             let p = e.path();
             if p != final_path
-                && p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false)
+                && p.extension()
+                    .map(|x| x.eq_ignore_ascii_case("exe") || x == "part")
+                    .unwrap_or(false)
             {
                 let _ = fs::remove_file(p);
             }
@@ -500,48 +577,42 @@ pub fn cleanup() {
         }
     }
     if let Some(dir) = update_dir() {
-        // 更新目录里留着的 exe 不一定是垃圾：用户下好了没来得及装、或者装到一半
-        // 关过软件，那份就是"已下载"。按文件名里的版本号判断，比当前新的留着并
+        // 更新目录里留着的安装包不一定是垃圾：用户下好了没来得及装、或者装到一半
+        // 关过软件，那份就是"已下载"。版本号在旁挂 json 里，比当前新的就留着并
         // 重新登记成 READY —— 否则每次重启都得重下一遍。
-        let mut keep: Option<(String, PathBuf)> = None;
+        let staged = dir.join(STAGED);
+        let mut revived = false;
+        if staged.is_file() {
+            if let Some(meta) = read_staged_meta(&dir) {
+                if ver_cmp(&meta.version, APP_VERSION) == std::cmp::Ordering::Greater
+                    && looks_like_exe(&staged)
+                {
+                    if let Ok(mut g) = READY.lock() {
+                        *g = Some(staged.to_string_lossy().to_string());
+                    }
+                    revived = true;
+                }
+            }
+        }
+        if !revived {
+            let _ = fs::remove_file(&staged);
+            let _ = fs::remove_file(dir.join(STAGED_META));
+        }
+        // 顺带清掉 .part 和历史遗留的带版本号安装包
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if p.extension().map(|x| x == "part").unwrap_or(false) {
+                if name == STAGED || name == STAGED_META {
+                    continue;
+                }
+                let stale = p
+                    .extension()
+                    .map(|x| x == "part" || x.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false);
+                if stale {
                     let _ = fs::remove_file(p);
-                    continue;
                 }
-                let Some(ver) = name
-                    .strip_prefix("LyricsFloat-")
-                    .and_then(|s| s.strip_suffix(".exe"))
-                else {
-                    continue;
-                };
-                let usable = ver_cmp(ver, APP_VERSION) == std::cmp::Ordering::Greater
-                    && looks_like_exe(&p);
-                if !usable {
-                    let _ = fs::remove_file(&p);
-                    continue;
-                }
-                // 留版本号最大的那一份，其余是历史安装包
-                let better = match &keep {
-                    Some((v, _)) => ver_cmp(ver, v) == std::cmp::Ordering::Greater,
-                    None => true,
-                };
-                if better {
-                    if let Some((_, old)) = keep.take() {
-                        let _ = fs::remove_file(old);
-                    }
-                    keep = Some((ver.to_string(), p));
-                } else {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-        }
-        if let Some((_, path)) = keep {
-            if let Ok(mut g) = READY.lock() {
-                *g = Some(path.to_string_lossy().to_string());
             }
         }
     }

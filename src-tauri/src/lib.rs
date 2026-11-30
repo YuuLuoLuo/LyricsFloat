@@ -30,7 +30,7 @@ pub fn run() {
     // 顺序不能反 —— 单实例要先抢，否则第二个进程会跟第一个抢 session.log 和 running.mark。
     // 更新后的首次启动要给旧进程留点退出时间，否则会撞上它还没放的互斥体。
     let wait = if just_updated {
-        std::time::Duration::from_secs(8)
+        std::time::Duration::from_secs(30)
     } else {
         std::time::Duration::ZERO
     };
@@ -62,6 +62,7 @@ pub fn run() {
             window::set_board_alpha,
             window::set_media_clickable,
             window::set_media_rects,
+            updater::update_discard,
             about::app_version,
             about::open_url,
             about::check_update,
