@@ -297,9 +297,19 @@ const pausedLyricsHidden = computed(() => pausedHidden.value)
  * 文本在剩余空间里左/中/右。文本隐藏时只剩封面，封面也隐藏时退化成纯歌词。
  */
 const infoOn = computed(() => settings.info.show)
+
+/**
+ * 游戏模式命中且开了「隐藏歌曲信息」时，按设置把封面/文本当成"隐藏"处理。
+ * 两项都藏起来就退化成纯歌词（进度条挂在信息栏上，也会跟着不显示）。
+ */
+const gameHideInfo = computed(() => runtime.gameOn && settings.game.hideInfo)
 const cardPos = computed(() => settings.info.pos)
-const cardCover = computed(() => settings.info.cover)
-const cardText = computed(() => settings.info.text)
+const cardCover = computed(() =>
+  gameHideInfo.value && settings.game.hideCover ? 'hidden' : settings.info.cover,
+)
+const cardText = computed(() =>
+  gameHideInfo.value && settings.game.hideText ? 'hidden' : settings.info.text,
+)
 
 /* ------------------------------------------------------------ 媒体控件 */
 

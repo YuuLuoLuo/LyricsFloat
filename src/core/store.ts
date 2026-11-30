@@ -163,6 +163,12 @@ export interface AppSettings {
     hideBg: boolean
     /** 命中时禁用媒体控件，免得全屏游戏里误触 */
     disableMedia: boolean
+    /** 命中时把歌曲信息条收起来 */
+    hideInfo: boolean
+    /** hideInfo 打开时生效：只藏封面 */
+    hideCover: boolean
+    /** hideInfo 打开时生效：只藏文本 */
+    hideText: boolean
     /** 命中时把整个词板调成半透明 */
     opacityOn: boolean
     /** 1~255，直接对窗口 alpha 用（整窗，含亚克力底） */
@@ -236,6 +242,9 @@ export const DEFAULTS: AppSettings = {
     autoLock: false,
     hideBg: false,
     disableMedia: false,
+    hideInfo: false,
+    hideCover: true,
+    hideText: true,
     opacityOn: false,
     opacity: 200,
   },

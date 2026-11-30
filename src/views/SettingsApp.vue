@@ -29,7 +29,6 @@ import {
   downloadLyric,
   downloadUpdate,
   exportLog,
-  gameForeground,
   gameListProcesses,
   gameSetMarked,
   pickExePath,
@@ -1033,16 +1032,35 @@ async function doApplyUpdate(): Promise<void> {
 
 /* --------------------------------------------------------------- 游戏模式 */
 
-const fg = ref<ForegroundInfo | null>(null)
-let fgTimer: number | null = null
+let procTimer: number | null = null
+
+/** 置灰开关的气泡提示（fixed 定位，避免被滚动容器裁掉） */
+const tip = ref<{ text: string; x: number; y: number; side: 'left' | 'below' } | null>(null)
+
+function showTip(e: MouseEvent): void {
+  const el = e.currentTarget as HTMLElement
+  const text = el.dataset.tip
+  if (!text) return
+  const r = (el.querySelector('i') ?? el).getBoundingClientRect()
+  // 开关都贴在右半边，气泡往左摆不会盖住别的行；太靠左才退化成放下方
+  if (r.left > 280) {
+    tip.value = {
+      text,
+      x: window.innerWidth - r.left + 10,
+      y: r.top + r.height / 2,
+      side: 'left',
+    }
+  } else {
+    tip.value = { text, x: r.left, y: r.bottom + 8, side: 'below' }
+  }
+}
+
+function hideTip(): void {
+  tip.value = null
+}
 
 function samePath(a: string, b: string): boolean {
   return a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase()
-}
-
-async function refreshForeground(): Promise<void> {
-  if (!isTauri) return
-  fg.value = await gameForeground()
 }
 
 /** 下拉列表里的候选：当前有可见窗口的程序 */
@@ -1091,37 +1109,12 @@ async function browseExe(): Promise<void> {
   say(addMarked([{ path, name: shortName(path) }]) ? `已添加：${shortName(path)}` : '这个程序已经在列表里了')
 }
 
-/** 当前前台程序在标记列表里的那一项（没有就 null） */
-const markedCurrent = computed(() => {
-  const cur = fg.value
-  if (!cur) return null
-  return settings.game.marked.find((g) => samePath(g.path, cur.path)) ?? null
-})
-
 function pushGameMarked(): void {
   if (!isTauri) return
   void gameSetMarked(
     settings.game.marked.map((g) => g.path),
     settings.game.marked.filter((g) => g.hide).map((g) => g.path),
   )
-}
-
-function toggleMarkCurrent(): void {
-  const cur = fg.value
-  if (!cur) {
-    say('没有读到前台程序')
-    return
-  }
-  const hit = markedCurrent.value
-  if (hit) {
-    settings.game.marked = settings.game.marked.filter((g) => g !== hit)
-    say(`已取消标记：${hit.name}`)
-  } else {
-    settings.game.marked.push({ path: cur.path, name: cur.name, hide: false })
-    say(`已标记：${cur.name}`)
-  }
-  saveSettings()
-  pushGameMarked()
 }
 
 function removeMarked(path: string): void {
@@ -1165,21 +1158,18 @@ watch(
 watch(
   tab,
   (v) => {
+    hideTip()
     if (playerTimer) {
       clearInterval(playerTimer)
       playerTimer = null
     }
-    if (fgTimer) {
-      clearInterval(fgTimer)
-      fgTimer = null
+    if (procTimer) {
+      clearInterval(procTimer)
+      procTimer = null
     }
     if (v === 'game') {
-      void refreshForeground()
       void refreshProcs()
-      fgTimer = window.setInterval(() => {
-        void refreshForeground()
-        void refreshProcs()
-      }, 2000)
+      procTimer = window.setInterval(() => void refreshProcs(), 3000)
     }
     if (v !== 'lyrics') return
     void refreshPlayers()
@@ -1266,7 +1256,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   offUpdateProgress?.()
-  if (fgTimer) clearInterval(fgTimer)
+  if (procTimer) clearInterval(procTimer)
   cancelAnimationFrame(raf)
   if (saveTimer) clearTimeout(saveTimer)
   if (syncTimer) clearInterval(syncTimer)
@@ -1577,7 +1567,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <p class="hint">
-              上面的词源优先：按顺序找第一个能对上这首歌的词源，取它分数最高的那条；对不上才往下顺延。
+              长按可拖动歌词源进行排序，优先使用上面的词源
             </p>
             <p v-if="runtime.searching" class="hint">正在搜索，稍等一下…</p>
 
@@ -1666,7 +1656,7 @@ onBeforeUnmount(() => {
                   v-model="dlArtist"
                   class="txt"
                   type="text"
-                  placeholder="可不填，填了匹配更准"
+                  placeholder="选填"
                   @keyup.enter="searchDownload"
                 />
               </div>
@@ -1725,22 +1715,9 @@ onBeforeUnmount(() => {
             <p class="hint">测试功能，可能出现问题。</p>
 
             <div class="row">
-              <span class="lbl">当前前台</span>
-              <div class="grow muted" :title="fg?.path || ''">
-                {{ fg ? fg.name : '没有读到（切到别的程序再看）' }}
-              </div>
-              <button class="mini" :disabled="!fg" @click="toggleMarkCurrent">
-                {{ markedCurrent ? '取消标记' : '标记为游戏' }}
-              </button>
-            </div>
-            <p class="hint">
-              显示的是"切到本设置页之前"的那个程序 —— 本软件自己的窗口会被忽略。
-            </p>
-
-            <div class="row">
               <span class="lbl">添加程序</span>
               <AppPicker
-                label="从列表里选一个程序…"
+                label="从列表里选一个程序或从文件指定 exe"
                 :items="procItems"
                 footer="从文件选择…"
                 placeholder="搜索程序名…"
@@ -1749,9 +1726,6 @@ onBeforeUnmount(() => {
                 @footer="browseExe"
               />
             </div>
-            <p class="hint">
-              列表只收当前有窗口的程序；选「从文件选择…」可以手动指定 exe。
-            </p>
 
             <h3>已标记的程序</h3>
             <div v-if="settings.game.marked.length" class="gamelist">
@@ -1770,9 +1744,15 @@ onBeforeUnmount(() => {
             </div>
             <p v-else class="hint">还没有标记任何程序。</p>
 
-            <h3>行为</h3>
+            <h3>设置</h3>
             <div class="swrow">
-              <label class="switch" :class="{ off: settings.behavior.locked }">
+              <label
+                class="switch"
+                :class="{ off: settings.behavior.locked }"
+                :data-tip="settings.behavior.locked ? '「锁定词板」已开启，此设置不生效' : ''"
+                @mouseenter="showTip"
+                @mouseleave="hideTip"
+              >
                 <span>自动锁定</span>
                 <input
                   v-model="settings.game.autoLock"
@@ -1781,7 +1761,13 @@ onBeforeUnmount(() => {
                 />
                 <i></i>
               </label>
-              <label class="switch" :class="{ off: !settings.glass.always }">
+              <label
+                class="switch"
+                :class="{ off: !settings.glass.always }"
+                :data-tip="!settings.glass.always ? '「背景常显」未开启，此设置不生效' : ''"
+                @mouseenter="showTip"
+                @mouseleave="hideTip"
+              >
                 <span>隐藏背景</span>
                 <input
                   v-model="settings.game.hideBg"
@@ -1792,7 +1778,13 @@ onBeforeUnmount(() => {
               </label>
             </div>
             <div class="swrow">
-              <label class="switch" :class="{ off: !settings.media.show }">
+              <label
+                class="switch"
+                :class="{ off: !settings.media.show }"
+                :data-tip="!settings.media.show ? '「媒体控件」未开启，此设置不生效' : ''"
+                @mouseenter="showTip"
+                @mouseleave="hideTip"
+              >
                 <span>禁用媒体控件</span>
                 <input
                   v-model="settings.game.disableMedia"
@@ -1801,28 +1793,53 @@ onBeforeUnmount(() => {
                 />
                 <i></i>
               </label>
+              <label
+                class="switch"
+                :class="{ off: !settings.info.show }"
+                :data-tip="!settings.info.show ? '「显示歌词信息」未开启，此设置不生效' : ''"
+                @mouseenter="showTip"
+                @mouseleave="hideTip"
+              >
+                <span>隐藏歌曲信息</span>
+                <input
+                  v-model="settings.game.hideInfo"
+                  type="checkbox"
+                  :disabled="!settings.info.show"
+                />
+                <i></i>
+              </label>
+            </div>
+            <div v-if="settings.game.hideInfo && settings.info.show" class="swrow">
               <label class="switch">
+                <span>隐藏封面</span>
+                <input v-model="settings.game.hideCover" type="checkbox" />
+                <i></i>
+              </label>
+              <label class="switch">
+                <span>隐藏文本</span>
+                <input v-model="settings.game.hideText" type="checkbox" />
+                <i></i>
+              </label>
+            </div>
+
+            <div class="oprow">
+              <label class="switch opmain">
                 <span>词板不透明度</span>
                 <input v-model="settings.game.opacityOn" type="checkbox" />
                 <i></i>
               </label>
+              <div v-if="settings.game.opacityOn" class="opctl">
+                <input
+                  v-model.number="settings.game.opacity"
+                  class="range"
+                  type="range"
+                  min="1"
+                  max="255"
+                  step="1"
+                />
+                <span class="val">{{ settings.game.opacity }}</span>
+              </div>
             </div>
-            <div v-if="settings.game.opacityOn" class="row">
-              <span class="lbl"></span>
-              <input
-                v-model.number="settings.game.opacity"
-                class="range"
-                type="range"
-                min="1"
-                max="255"
-                step="1"
-              />
-              <span class="val">{{ settings.game.opacity }}</span>
-            </div>
-            <p class="hint">
-              「自动锁定」只在没开「锁定词板」时有效，「隐藏背景」只在开了「背景常显」时有效；
-              勾了「关闭词板」的程序在前台时，词板整个收起。
-            </p>
           </section>
 
           <!-- ---------------------------------------------------- 外观 -->
@@ -1965,7 +1982,7 @@ onBeforeUnmount(() => {
                 </div>
                 <span class="val"></span>
               </div>
-              <p v-if="settings.media.show" class="hint">开启媒体控件后文本不能居中：控件要放在文本的另一侧。</p>
+              <p v-if="settings.media.show" class="hint">媒体控件将会显示在文本的另一侧。</p>
 
               <h3>媒体控件</h3>
               <div class="swrow single">
@@ -2098,7 +2115,7 @@ onBeforeUnmount(() => {
             </template>
 
             <h3>词板尺寸</h3>
-            <p v-if="parkMode" class="hint">请先关闭「无播放时关闭词板」再调整相关设置</p>
+            <p v-if="parkMode" class="hint">请先关闭「无播放时关闭词板」或开始播放后再调整相关设置</p>
             <div class="dimmed" :class="{ on: parkMode }">
             <div class="row">
               <span class="lbl">宽度</span>
@@ -2357,7 +2374,7 @@ onBeforeUnmount(() => {
             </template>
 
             <h3>背景样式</h3>
-            <p v-if="parkMode" class="hint">请先关闭「无播放时关闭词板」再调整相关设置</p>
+            <p v-if="parkMode" class="hint">请先关闭「无播放时关闭词板」或开始播放后再调整相关设置</p>
             <div class="dimmed" :class="{ on: parkMode }">
             <div class="row">
               <span class="lbl">不透明度</span>
@@ -2492,6 +2509,20 @@ onBeforeUnmount(() => {
     <transition name="toast">
       <div v-if="toast" class="toast">{{ toast }}</div>
     </transition>
+
+    <!-- 置灰开关的气泡：跟着元素定位，不受容器裁切影响 -->
+    <div
+      v-if="tip"
+      class="tipbox"
+      :class="tip.side"
+      :style="
+        tip.side === 'left'
+          ? { right: tip.x + 'px', top: tip.y + 'px' }
+          : { left: tip.x + 'px', top: tip.y + 'px' }
+      "
+    >
+      {{ tip.text }}
+    </div>
 
     <!-- 启动时查到的更新：只提示，不跳转；点确定关掉 -->
     <div v-if="updateNotice" class="upmodal-mask" @click.self="updateNotice = ''">
@@ -3542,6 +3573,48 @@ section > h3:first-child {
 .switch.off {
   opacity: 0.45;
   cursor: default;
+}
+
+/* 置灰的开关：悬停时用气泡说明"为什么点不动"，省掉页脚一大段解释 */
+.tipbox {
+  position: fixed;
+  z-index: 60;
+  max-width: 240px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: rgba(26, 27, 32, 0.98);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 11.5px;
+  line-height: 1.55;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+/* 摆在开关左侧时按中线对齐 */
+.tipbox.left {
+  transform: translateY(-50%);
+}
+
+/* 不透明度：开关独占一行，打开后滑块接在它右侧 */
+.oprow {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 12px;
+}
+
+.oprow .opmain {
+  flex: none;
+  gap: 10px;
+}
+
+.opctl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
 }
 
 .switch {
