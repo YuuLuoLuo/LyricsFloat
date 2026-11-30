@@ -993,11 +993,12 @@ async function openLink(url: string): Promise<void> {
  * 「稍后重启」不做成按钮：关掉设置页不动就行，下次打开时 `update_ready`
  * 会把状态恢复成 ready，已下好的文件继续有效。
  */
-const dlState = ref<'idle' | 'downloading' | 'ready'>('idle')
+const dlState = ref<'idle' | 'downloading' | 'canceling' | 'ready'>('idle')
 const dlProgress = ref({ received: 0, total: 0, percent: 0 })
 const dlError = ref('')
 
 const dlText = computed(() => {
+  if (dlState.value === 'canceling') return '正在取消…'
   const { received, total, percent } = dlProgress.value
   const mb = (n: number) => (n / 1048576).toFixed(1)
   if (!total) return `已下载 ${mb(received)} MB`
@@ -1005,7 +1006,7 @@ const dlText = computed(() => {
 })
 
 async function doDownloadUpdate(): Promise<void> {
-  if (dlState.value === 'downloading') return
+  if (dlState.value === 'downloading' || dlState.value === 'canceling') return
   dlState.value = 'downloading'
   dlError.value = ''
   dlProgress.value = { received: 0, total: 0, percent: 0 }
@@ -1014,13 +1015,20 @@ async function doDownloadUpdate(): Promise<void> {
     dlState.value = 'ready'
   } else {
     dlState.value = 'idle'
-    dlError.value = r.error || '下载失败'
+    // 用户自己取消的不算失败；Rust 那边可能还没退出，别立刻放行第二次点击
+    if (r.error && r.error !== '已取消') dlError.value = r.error
   }
 }
 
+/**
+ * 取消只是给后台线程打个标记，真正停下要等它下一次读数据。
+ * 所以这里先进「取消中」，等上面那个 await 回来再回到 idle ——
+ * 否则用户点完取消马上再点下载，会撞上"正在下载中"。
+ */
 function doCancelDownload(): void {
+  if (dlState.value !== 'downloading') return
   cancelUpdate()
-  dlState.value = 'idle'
+  dlState.value = 'canceling'
   dlError.value = ''
 }
 
@@ -2478,7 +2486,9 @@ onBeforeUnmount(() => {
               <div v-else class="update-actions">
                 <div class="dlbar"><i :style="{ width: `${dlProgress.percent}%` }"></i></div>
                 <span class="muted dlpct">{{ dlText }}</span>
-                <button class="mini" @click="doCancelDownload">取消</button>
+                <button class="mini" :disabled="dlState === 'canceling'" @click="doCancelDownload">
+                  {{ dlState === 'canceling' ? '取消中…' : '取消' }}
+                </button>
               </div>
             </template>
             <div v-else-if="updateState.url" class="update-actions">
@@ -3312,6 +3322,14 @@ section > h3:first-child {
   align-items: center;
   gap: 8px;
   margin-top: 4px;
+}
+
+/* 次要按钮跟主按钮同高：一行里两个不同高度的按钮看着像没对齐 */
+.update-actions .mini {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 7px;
+  font-size: 12px;
 }
 
 /* 下载进度：细长条 + 右边百分比文字，不抢按钮的位置 */

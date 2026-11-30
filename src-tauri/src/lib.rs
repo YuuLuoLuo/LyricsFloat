@@ -4,6 +4,7 @@ mod fonts;
 mod game;
 mod logbuf;
 mod lyrics;
+mod net;
 mod player;
 mod settings_io;
 mod startup;
