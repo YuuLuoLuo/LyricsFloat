@@ -28,7 +28,13 @@ pub fn run() {
 
     // 两道闸都在 tauri 起来之前：没过闸就直接返回，不写日志、不碰配置文件。
     // 顺序不能反 —— 单实例要先抢，否则第二个进程会跟第一个抢 session.log 和 running.mark。
-    if !startup::acquire_single_instance() {
+    // 更新后的首次启动要给旧进程留点退出时间，否则会撞上它还没放的互斥体。
+    let wait = if just_updated {
+        std::time::Duration::from_secs(8)
+    } else {
+        std::time::Duration::ZERO
+    };
+    if !startup::acquire_single_instance(wait) {
         startup::show_already_running();
         return;
     }

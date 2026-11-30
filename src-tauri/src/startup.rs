@@ -16,13 +16,25 @@ const MUTEX_NAME: &str = "LyricsFloat.SingleInstance";
 /// 记录"这台机器上运行过的最高版本"，用来发现版本回退（先开新版又开旧版）。
 const VERSION_FILE: &str = "last-version.txt";
 
-/// 抢单实例锁。返回 false = 已经有一个在跑。
+/// 抢单实例锁。返回 false = 已有一个在跑。
 ///
 /// 句柄故意不关：进程活着锁就在，进程一退（含崩溃）系统自动释放，
 /// 所以不会像"标记文件"那样留下脏状态、下次启动误判。
+///
+/// `retry` 是"抢不到时再等多久"：更新完由旧进程拉起新进程时，
+/// 旧进程还没来得及退出，直接抢必然失败，等它一两秒就好。
 #[cfg(windows)]
-pub fn acquire_single_instance() -> bool {
-    acquire_named(MUTEX_NAME)
+pub fn acquire_single_instance(retry: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + retry;
+    loop {
+        if acquire_named(MUTEX_NAME) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// 按名字抢互斥体。抽出来是为了让单测能用独立的名字，不跟真正在跑的实例打架。
@@ -51,7 +63,7 @@ fn acquire_named(name: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn acquire_single_instance() -> bool {
+pub fn acquire_single_instance(_retry: std::time::Duration) -> bool {
     true
 }
 

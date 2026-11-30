@@ -89,6 +89,15 @@ pub fn update_ready() -> Option<String> {
 }
 
 /// 启动 updater 进程并退出本程序。
+/// 装配更新：**由当前进程自己换文件**，不再委托给下载下来的那个 exe。
+///
+/// 委托的写法有两个坑，都实测踩过：
+/// 1. 旧进程 `exit` 和子进程开始干活之间有竞争，子进程可能还没等到就退出；
+/// 2. 换文件失败只发生在子进程里，主进程已经关了，用户看到的就是"点了重启什么都没发生"。
+///
+/// 现在自己动手：先把自己改名让位（运行中的 exe 不能覆盖，但可以改名），
+/// 把新 exe 写到原路径，校验大小，再启动它。任何一步失败都改回来并报错，
+/// 旧版本保证还能跑。
 #[tauri::command]
 pub fn update_apply(app: AppHandle) -> Result<(), String> {
     let staged = READY
@@ -96,24 +105,42 @@ pub fn update_apply(app: AppHandle) -> Result<(), String> {
         .ok()
         .and_then(|g| g.clone())
         .ok_or_else(|| "还没有下载好更新".to_string())?;
-    if !Path::new(&staged).is_file() {
+    let staged_path = Path::new(&staged);
+    if !staged_path.is_file() {
         return Err("更新文件不见了，请重新下载".into());
     }
     let old = std::env::current_exe().map_err(|e| format!("定位自身失败：{e}"))?;
-    spawn_updater(&staged, &old)?;
-    crate::logbuf::info(&format!("准备更新：{staged} → {}", old.display()));
-    app.exit(0);
-    Ok(())
-}
+    let bak = old.with_extension("exe.old");
+    let _ = fs::remove_file(&bak);
 
-fn spawn_updater(staged: &str, old: &Path) -> Result<(), String> {
-    let pid = std::process::id().to_string();
-    Command::new(staged)
-        .arg("--apply-update")
-        .arg(old)
-        .arg(&pid)
-        .spawn()
-        .map_err(|e| format!("启动更新程序失败：{e}"))?;
+    // 1) 让位：改不了名就别往下走，旧文件原样还在
+    if let Err(e) = fs::rename(&old, &bak) {
+        return Err(format!("无法替换（旧文件正被占用）：{e}"));
+    }
+
+    // 2) 写新 exe + 校验大小，失败立刻还原
+    let want = fs::metadata(staged_path).map(|m| m.len()).unwrap_or(0);
+    let ok = fs::copy(staged_path, &old).is_ok()
+        && fs::metadata(&old).map(|m| m.len()).unwrap_or(0) == want
+        && want > 0;
+    if !ok {
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(&bak, &old);
+        return Err("写入新版本失败，已还原旧版本".into());
+    }
+
+    // 3) 拉起新版本；起不来就把旧的放回去并自己重启
+    if let Err(e) = Command::new(&old).arg("--updated").spawn() {
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(&bak, &old);
+        let _ = Command::new(&old).spawn();
+        return Err(format!("启动新版本失败：{e}"));
+    }
+
+    crate::logbuf::info(&format!("准备更新：{staged} → {}", old.display()));
+    // 安装包已经用掉了；备份留给下次启动的 cleanup 去删
+    let _ = fs::remove_file(staged_path);
+    app.exit(0);
     Ok(())
 }
 
@@ -473,18 +500,48 @@ pub fn cleanup() {
         }
     }
     if let Some(dir) = update_dir() {
+        // 更新目录里留着的 exe 不一定是垃圾：用户下好了没来得及装、或者装到一半
+        // 关过软件，那份就是"已下载"。按文件名里的版本号判断，比当前新的留着并
+        // 重新登记成 READY —— 否则每次重启都得重下一遍。
+        let mut keep: Option<(String, PathBuf)> = None;
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                // 装完之后更新目录里的 exe 就没用了（装的时候那个进程删不掉自己，
-                // 只能等下一次启动来清）
-                let stale = p
-                    .extension()
-                    .map(|x| x == "part" || x.eq_ignore_ascii_case("exe"))
-                    .unwrap_or(false);
-                if stale {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if p.extension().map(|x| x == "part").unwrap_or(false) {
                     let _ = fs::remove_file(p);
+                    continue;
                 }
+                let Some(ver) = name
+                    .strip_prefix("LyricsFloat-")
+                    .and_then(|s| s.strip_suffix(".exe"))
+                else {
+                    continue;
+                };
+                let usable = ver_cmp(ver, APP_VERSION) == std::cmp::Ordering::Greater
+                    && looks_like_exe(&p);
+                if !usable {
+                    let _ = fs::remove_file(&p);
+                    continue;
+                }
+                // 留版本号最大的那一份，其余是历史安装包
+                let better = match &keep {
+                    Some((v, _)) => ver_cmp(ver, v) == std::cmp::Ordering::Greater,
+                    None => true,
+                };
+                if better {
+                    if let Some((_, old)) = keep.take() {
+                        let _ = fs::remove_file(old);
+                    }
+                    keep = Some((ver.to_string(), p));
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        if let Some((_, path)) = keep {
+            if let Ok(mut g) = READY.lock() {
+                *g = Some(path.to_string_lossy().to_string());
             }
         }
     }
