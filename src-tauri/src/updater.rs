@@ -120,16 +120,62 @@ fn spawn_updater(staged: &str, old: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------- 下载
 
 fn download_blocking(app: &AppHandle) -> Result<String, String> {
+    // 先按系统代理，再直连（或反过来 —— 反正两条都试一遍）。
+    // 浏览器能下、客户端下不动，十有八九是代理没接上；接上了却又遇上
+    // "代理反而更慢"的网络，直连这条兜底就能救回来。
+    let mut order: Vec<Option<String>> = crate::net::proxy_candidates()
+        .into_iter()
+        .map(Some)
+        .collect();
+    order.push(None);
+    crate::logbuf::info(&format!(
+        "更新下载：候选线路 {:?}",
+        order
+            .iter()
+            .map(|o| o.as_deref().unwrap_or("直连"))
+            .collect::<Vec<_>>()
+    ));
+
+    let mut last = String::from("下载失败");
+    for (i, proxy) in order.iter().enumerate() {
+        if CANCEL.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        match download_once(app, proxy.as_deref()) {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                if e == "已取消" {
+                    return Err(e);
+                }
+                crate::logbuf::warn(&format!(
+                    "更新下载失败（{}）：{e}",
+                    proxy.as_deref().unwrap_or("直连")
+                ));
+                last = e;
+                // 还有别的路子就悄悄换，别让用户看到第一条的报错
+                if i + 1 < order.len() {
+                    let _ = app.emit(
+                        "update-progress",
+                        Progress {
+                            received: 0,
+                            total: 0,
+                            percent: 0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn download_once(app: &AppHandle, proxy: Option<&str>) -> Result<String, String> {
     let dir = update_dir().ok_or_else(|| "没有可写的更新目录".to_string())?;
     let part = dir.join("LyricsFloat.exe.part");
     let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
 
-    // 直连，不接系统/环境代理（代理软件常把 GitHub 下载域名带歪，直连反而通）。
-    // 读超时压到 20 秒：卡住的连接要能尽快报错，取消也不必等太久。
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .build();
+    // 读超时压到 20 秒：卡住的连接要能尽快报错，取消也不必等太久
+    let agent = crate::net::agent(Duration::from_secs(10), Duration::from_secs(20), proxy);
 
     let resp = agent
         .get(&url)
@@ -151,7 +197,7 @@ fn download_blocking(app: &AppHandle) -> Result<String, String> {
 
     let mut reader = resp.into_reader();
     let mut file = fs::File::create(&part).map_err(|e| format!("写入失败：{e}"))?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 128 * 1024];
     let mut got: u64 = 0;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let started = Instant::now();
@@ -235,8 +281,9 @@ fn download_blocking(app: &AppHandle) -> Result<String, String> {
         }
     }
     crate::logbuf::info(&format!(
-        "更新下载完成：{ver}（{} 字节）",
-        got
+        "更新下载完成：{ver}（{} 字节，{:.1} 秒）",
+        got,
+        started.elapsed().as_secs_f64()
     ));
     Ok(final_path.to_string_lossy().to_string())
 }
@@ -287,8 +334,29 @@ pub fn handle_probe_args(args: &[String]) -> bool {
     true
 }
 
+/// 替换过程的流水账，写在更新目录里；出问题让用户把 apply.log 发过来就能定位。
+fn trace(msg: &str) {
+    let Some(dir) = update_dir() else {
+        return;
+    };
+    let path = dir.join("apply.log");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{stamp}] {msg}\n");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 /// 入口拦截：`--apply-update <旧exe> <旧pid>` 负责等旧进程退出并替换。
 /// 返回 true 表示"这个进程到此为止，不要初始化 Tauri"。
+///
+/// 顺序特意是「先换文件、再等退出、最后启动」：
+/// 旧进程还活着时 exe 是锁住的，但**改名是允许的** —— 先把它挪成 .old，
+/// 目标路径就空出来了，新 exe 立刻能写进去；写完再等旧进程真的退出，
+/// 否则新实例会撞上单实例互斥。
 pub fn handle_apply_args(args: &[String]) -> bool {
     let Some(pos) = args.iter().position(|a| a == "--apply-update") else {
         return false;
@@ -300,38 +368,61 @@ pub fn handle_apply_args(args: &[String]) -> bool {
         return true;
     };
     let old_path = Path::new(old);
-
-    // 等旧进程真的退出：它还活着的时候文件是锁住的，复制一定失败
-    if !wait_exit(pid, Duration::from_secs(30)) {
-        return true;
-    }
-
-    // 备份，替换失败还能捡回来
-    let bak = old_path.with_extension("exe.old");
-    let _ = fs::copy(old_path, &bak);
+    trace(&format!("开始：old={old} pid={pid}"));
 
     let Ok(me) = std::env::current_exe() else {
+        trace("拿不到自身路径，放弃");
         return true;
     };
-    // 杀软偶尔会短暂占住目标文件，重试几次
-    let mut done = false;
+    let bak = old_path.with_extension("exe.old");
+
+    // 1) 旧 exe 改名让位（运行中也允许改名）
+    let _ = fs::remove_file(&bak);
+    let renamed = fs::rename(old_path, &bak).is_ok();
+    trace(&format!("旧 exe 改名：{renamed}"));
+
+    // 2) 把新 exe 写到原路径，杀软偶尔占文件，多试几次
+    let mut written = false;
     for _ in 0..20 {
         if fs::copy(&me, old_path).is_ok() {
-            done = true;
+            written = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-
-    if done {
-        let _ = Command::new(old_path).spawn();
-        // 把自己也清掉：留着会在 update 目录里堆一堆旧安装包
-        let _ = fs::remove_file(&me);
-    } else {
-        // 替换失败：把备份还回去，至少保证用户还有个能跑的程序
-        let _ = fs::copy(&bak, old_path);
-        let _ = Command::new(old_path).spawn();
+    // 大小不一致等于没写成功（半截文件），按失败处理
+    if written {
+        let a = fs::metadata(old_path).map(|m| m.len()).unwrap_or(0);
+        let b = fs::metadata(&me).map(|m| m.len()).unwrap_or(1);
+        written = a > 0 && a == b;
     }
+    trace(&format!("写入新 exe：{written}"));
+
+    // 3) 等旧进程退出：它还占着单实例互斥，早启动只会被挡回来
+    let exited = wait_exit(pid, Duration::from_secs(20));
+    trace(&format!("旧进程退出：{exited}"));
+
+    if !written || !exited {
+        // 没换成：把旧的放回去（旧进程还在跑的话，下次启动也不会看到半个文件）
+        if renamed {
+            let _ = fs::remove_file(old_path);
+            let _ = fs::rename(&bak, old_path);
+        }
+        trace("回滚旧版本");
+        if exited {
+            let _ = Command::new(old_path).spawn();
+        }
+        return true;
+    }
+
+    // 4) 启动新版本（带 --updated：让新实例把设置页摆出来，用户能直接看到版本号），
+    //    然后把自己（暂存安装包）删掉
+    match Command::new(old_path).arg("--updated").spawn() {
+        Ok(_) => trace("已启动新版本"),
+        Err(e) => trace(&format!("启动失败：{e}")),
+    }
+    let _ = fs::remove_file(&me);
+    let _ = fs::remove_file(&bak);
     true
 }
 

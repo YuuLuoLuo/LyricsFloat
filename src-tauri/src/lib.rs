@@ -4,6 +4,7 @@ mod fonts;
 mod game;
 mod logbuf;
 mod lyrics;
+mod net;
 mod player;
 mod settings_io;
 mod startup;
@@ -19,6 +20,8 @@ pub fn run() {
     // - `--apply-update`：等旧进程退出 → 覆盖旧 exe → 启动它
     // 它们都可能是"同一时间存在两个实例"的状态，抢单实例互斥会直接失败。
     let argv: Vec<String> = std::env::args().collect();
+    // 更新程序拉起来的这一次：启动后把设置页摆出来，用户能直接确认版本
+    let just_updated = argv.iter().any(|a| a == "--updated");
     if updater::handle_probe_args(&argv) || updater::handle_apply_args(&argv) {
         return;
     }
@@ -98,7 +101,7 @@ pub fn run() {
             game::game_list_processes,
             settings_io::pick_exe_path,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             // 先判断上次有没有正常退出，再开始写这一轮的日志
             logbuf::begin_session();
             install_panic_hook();
@@ -118,6 +121,11 @@ pub fn run() {
             // 上次崩过就问一句要不要导出；线程里弹窗，别卡启动
             logbuf::prompt_crash_if_any();
             window::setup(app.handle())?;
+            // 刚被更新程序拉起来的：直接把设置页摆出来，让用户看见版本号变了
+            if just_updated {
+                logbuf::info("更新后首次启动，打开设置页");
+                window::open_settings(app.handle().clone());
+            }
             tray::setup(app.handle())?;
             player::spawn(app.handle().clone());
             // 上次更新留下的备份/半截文件，启动时清掉

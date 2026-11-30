@@ -23,7 +23,7 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.11_35";
+pub const APP_VERSION: &str = "26.11_36";
 
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -123,25 +123,42 @@ pub async fn check_update(repo: String) -> Result<UpdateInfo, String> {
 }
 
 fn fetch_latest(repo: &str) -> Result<UpdateInfo, String> {
-    // 直连：不读系统/环境代理。实测部分网络下代理软件会把 GitHub 的下载域名带歪，
-    // 关掉代理反而能下（issue：软件内下载卡在 0%）。
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build();
-
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let text = match agent
-        .get(&url)
-        .set("User-Agent", UA)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-    {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string())?,
-        Err(ureq::Error::Status(404, _)) => return Err("仓库还没有发布过版本".into()),
-        Err(ureq::Error::Status(code, _)) => return Err(format!("GitHub 返回 {code}")),
-        Err(err) => return Err(format!("连不上 GitHub：{err}")),
-    };
+
+    // 系统代理优先，直连兜底 —— 和下载走同一套判断
+    let mut order: Vec<Option<String>> = crate::net::proxy_candidates()
+        .into_iter()
+        .map(Some)
+        .collect();
+    order.push(None);
+
+    let mut text: Option<String> = None;
+    let mut last = String::from("连不上 GitHub");
+    for proxy in &order {
+        let agent = crate::net::agent(
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            proxy.as_deref(),
+        );
+        match agent
+            .get(&url)
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .call()
+        {
+            Ok(resp) => match resp.into_string() {
+                Ok(t) => {
+                    text = Some(t);
+                    break;
+                }
+                Err(e) => last = e.to_string(),
+            },
+            Err(ureq::Error::Status(404, _)) => return Err("仓库还没有发布过版本".into()),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("GitHub 返回 {code}")),
+            Err(err) => last = format!("连不上 GitHub：{err}"),
+        }
+    }
+    let text = text.ok_or(last)?;
 
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|_| "返回内容不是预期格式".to_string())?;
