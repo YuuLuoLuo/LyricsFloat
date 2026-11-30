@@ -420,24 +420,29 @@ function reportRects(): void {
   void setMediaRects(rects)
 }
 
+/**
+ * 只有「一直显示 + 锁定可点」组合才有意义：
+ * hover 模式下锁定时控件本来就不显形，让点击生效等于留一块隐形热区。
+ * 游戏模式禁用控件、信息栏关掉时控件压根没渲染，同样不能算可点 ——
+ * 否则 Rust 会拿着一份过期的矩形继续放行点击，词板上就多出一块点不穿的洞。
+ */
+const mediaClickable = computed(
+  () => mediaOn.value && settings.media.mode === 'always' && settings.media.lockedClickable,
+)
+
 watch(
-  () => [settings.media.show, settings.media.mode, settings.media.lockedClickable] as const,
-  () => {
-    // 只有「一直显示 + 锁定可点」组合才有意义：
-    // hover 模式下锁定时控件本来就不显形，让点击生效等于留一块隐形热区。
-    const on =
-      settings.media.show &&
-      settings.media.mode === 'always' &&
-      settings.media.lockedClickable
+  mediaClickable,
+  (on) => {
     if (isTauri) void setMediaClickable(on)
     void nextTick(reportRects)
   },
   { immediate: true },
 )
 
-// 位置相关的设置一变就要重新上报（文本/封面位置改了，控件会挪地方）
+// 位置相关的设置一变就要重新上报（文本/封面位置改了，控件会挪地方）；
+// 控件整体显隐（游戏模式禁用、信息栏关掉）也要重报，把旧矩形清空
 watch(
-  () => [cardPos.value, cardText.value, cardCover.value, settings.media.bar] as const,
+  () => [cardPos.value, cardText.value, cardCover.value, settings.media.bar, mediaOn.value] as const,
   () => void nextTick(reportRects),
 )
 

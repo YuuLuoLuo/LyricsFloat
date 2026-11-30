@@ -32,7 +32,13 @@ mkdir -p release
 # 版本号照样写在 exe 的文件属性里（ProductVersion / FileVersion，来自 Cargo.toml），
 # 右键属性就能看到，也能被自动更新逻辑读到。
 OUT="release/LyricsFloat.exe"
-cp src-tauri/target/release/lyricsfloat.exe "$OUT"
+# 用户常常正开着上一版（release 里的这个 exe），Windows 会锁住它导致 cp 失败。
+# 改名是允许的：先把它挪进 target，再写新产物，运行中的实例不受影响。
+if ! cp src-tauri/target/release/lyricsfloat.exe "$OUT" 2>/dev/null; then
+  echo "  旧产物正在运行，改名挪开后再写入"
+  mv "$OUT" "src-tauri/target/LyricsFloat_prev.exe" 2>/dev/null || true
+  cp src-tauri/target/release/lyricsfloat.exe "$OUT"
+fi
 # 注意：Windows 文件名大小写不敏感，这里**不要**再 rm 小写的 lyricsfloat.exe ——
 # 那就是刚复制出来的这个文件，会把产物删掉。只清历史遗留的旧名字。
 rm -f release/lyric-board.exe
