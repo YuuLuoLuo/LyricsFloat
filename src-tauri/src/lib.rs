@@ -1,5 +1,6 @@
 mod about;
 mod autostart;
+mod clean;
 mod fonts;
 mod game;
 mod logbuf;

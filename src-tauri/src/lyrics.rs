@@ -233,8 +233,16 @@ fn fetch_sync(
     // 发起时刻。回来得晚不代表更新的选择，竞态判定用它而不是完成时刻。
     let started = now_ms();
     let sig = source_sig(sources);
+    // 身份仍用播放器报的原始标题（前端也按它比对），但**搜索**换用清洗后的关键词：
+    // B 站/浏览器这类播放器塞过来的常是整条视频标题，直接搜必然落空。
+    let (q_title, q_artist) = crate::clean::search_terms(title, artist);
+    if q_title != title || q_artist != artist {
+        crate::logbuf::info(&format!(
+            "标题清洗：{title} - {artist} → {q_title} - {q_artist}"
+        ));
+    }
     let track = track_key(title, artist);
-    let key = cache_key(title, artist, &sig, pick);
+    let key = cache_key(&q_title, &q_artist, &sig, pick);
 
     // 点候选时优先复用同一套词源上次的搜索结果，省掉一整轮网络请求
     let reused = if pick.is_empty() {
@@ -313,7 +321,7 @@ fn fetch_sync(
             (c, h)
         }
         None => {
-            let got = collect(title, artist, duration, sources);
+            let got = collect(&q_title, &q_artist, duration, sources);
             // 留一份给"点候选"用。句柄里只有元数据和 lrc.cx 那一份文本，不大。
             if let Ok(mut g) = LAST_SEARCH.lock() {
                 *g = Some((track.clone(), sig.clone(), got.0.clone(), got.1.clone()));
@@ -347,7 +355,7 @@ fn fetch_sync(
         }
     } else {
         publish_candidates(title, artist, &sig, &cands, None, started);
-        pick_best(title, artist, sources, &key, t0, started, cands, handles)
+        pick_best(&q_title, &q_artist, sources, &key, t0, started, cands, handles)
     }
 }
 
