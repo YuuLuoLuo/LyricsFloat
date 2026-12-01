@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetSystemMetrics,
     PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_POPUP,
 };
 
@@ -140,7 +140,9 @@ pub fn show() {
                 hInstance: windows::Win32::Foundation::HINSTANCE(inst.0),
                 hIcon: Default::default(),
                 hCursor: Default::default(),
-                hbrBackground: Default::default(),
+                // 类背景刷给深色：圆角边上那圈没人画到的像素，
+                // 不设的话会露出系统默认的白色，看起来就是"四周有白点"
+                hbrBackground: CreateSolidBrush(COLORREF(0x00171312)),
                 lpszMenuName: PCWSTR::null(),
                 lpszClassName: CLASS_NAME,
             };
@@ -156,7 +158,7 @@ pub fn show() {
         let y = (sh - h) / 2 - sh / 10;
 
         let created = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS_NAME,
             TITLE,
             WS_POPUP,
@@ -174,8 +176,37 @@ pub fn show() {
         };
         // 圆角：椭圆区域做圆角矩形，半径随 DPI 走
         let r = 14 * scale / 100;
-        let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
+        let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, w, h, r, r);
         SetWindowRgn(hwnd, rgn, true);
+
+        // Win11 会给窗口描一圈 1px 边框（浅色）+ 系统圆角，DWM 画的这部分不受
+        // SetWindowRgn 约束，于是圆角外沿会透出一圈白点。三件事一起关掉。
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        };
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const core::ffi::c_void,
+            4,
+        );
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const core::ffi::c_void,
+            4,
+        );
+        // 圆角由我们自己裁，别让系统再套一层
+        let no_round: i32 = 1; // DWMWCP_DONOTROUND
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &no_round as *const i32 as *const core::ffi::c_void,
+            4,
+        );
 
         HWND_RAW.store(hwnd.0 as isize, Ordering::SeqCst);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
