@@ -4,6 +4,15 @@ mod fonts;
 mod game;
 mod logbuf;
 mod lyrics;
+#[cfg(windows)]
+mod splash;
+#[cfg(not(windows))]
+mod splash {
+    pub fn show() {}
+    pub fn pump() {}
+    pub fn close_now() {}
+    pub fn close_soon(_after: std::time::Duration) {}
+}
 mod net;
 mod player;
 mod settings_io;
@@ -14,7 +23,17 @@ mod window;
 
 use tauri::{Manager, WindowEvent};
 
+/// 设置页挂载完成 —— 关掉更新时的等待小窗。
+///
+/// 由前端在 `onMounted` 末尾调用：那一刻窗口已经画出来了，再留 250ms
+/// 让首帧上屏，小窗撤掉时不会露出一片白色。
+#[tauri::command]
+fn splash_done() {
+    splash::close_soon(std::time::Duration::from_millis(250));
+}
+
 pub fn run() {
+
     // 更新相关的两个特殊模式必须在所有闸门之前处理：
     // - `--probe-version`：刚下好的 exe 被叫起来报一次自己的版本号
     // - `--apply-update`：等旧进程退出 → 覆盖旧 exe → 启动它
@@ -31,11 +50,25 @@ pub fn run() {
         return;
     }
 
+    // 更新后第一次启动：先把等待小窗亮出来，再等旧进程退出。
+    // 顺序很重要 —— 用户点完「立即重启」后 0.1 秒内就应该有反馈，
+    // 而不是对着空桌面猜是不是失败。窗口建在 Tauri 之前，所以必须自己 pump 消息。
+    if just_updated {
+        splash::show();
+    }
+
     // 旧进程还在退出路上时互斥体还归它，先等它真的没了再抢，
     // 比盲等重试可靠得多（否则用户会看到莫名其妙的"已经在运行"）。
     if let Some(pid) = old_pid {
-        // 等不到也没关系：下面抢锁时还会再重试 10 秒
-        let _ = updater::wait_exit(pid, std::time::Duration::from_secs(20));
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if !updater::process_alive(pid) {
+                break;
+            }
+            splash::pump();
+            std::thread::sleep(Duration::from_millis(60));
+        }
     }
 
     // 两道闸都在 tauri 起来之前：没过闸就直接返回，不写日志、不碰配置文件。
@@ -46,10 +79,13 @@ pub fn run() {
         std::time::Duration::ZERO
     };
     if !startup::acquire_single_instance(wait) {
+        // 真有一个在跑：小窗留着只会多个白块，收掉再弹提示
+        splash::close_now();
         startup::show_already_running();
         return;
     }
     if !startup::check_version_rollback() {
+        splash::close_now();
         return;
     }
 
@@ -74,6 +110,7 @@ pub fn run() {
             window::set_media_clickable,
             window::set_media_rects,
             updater::update_discard,
+            splash_done,
             about::app_version,
             about::open_url,
             about::check_update,
@@ -143,6 +180,9 @@ pub fn run() {
             if just_updated {
                 logbuf::info("更新后首次启动，打开设置页");
                 window::open_settings(app.handle().clone());
+                // 设置页挂载完会调 splash_done 立刻收掉；
+                // 这一条只是兜底，免得前端出问题时小窗永远挂着
+                splash::close_soon(std::time::Duration::from_secs(15));
             }
             tray::setup(app.handle())?;
             player::spawn(app.handle().clone());

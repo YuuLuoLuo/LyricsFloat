@@ -36,6 +36,7 @@ import {
   listenUpdateAvailable,
   updateReady,
   discardUpdate,
+  splashDone,
   lyricOutDir,
   openLyricOutDir,
   searchLyrics,
@@ -1307,6 +1308,9 @@ onMounted(async () => {
     merged.add(settings.appearance.fontFamily)
     fonts.value = [...merged].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))
   }
+
+  // 挂载完成、首帧马上上屏：让 Rust 收起更新时的等待小窗
+  splashDone()
 
   // 拖一个 json 进来就能导入
   offDrop = await onFileDrop((paths) => {

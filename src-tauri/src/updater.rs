@@ -554,22 +554,33 @@ pub fn handle_apply_args(args: &[String]) -> bool {
     true
 }
 
+/// 这个进程还在不在。拿不到句柄就当它已经没了（更新后被拉起的实例要靠它
+/// 判断"旧版本是不是退干净了"）。
 #[cfg(windows)]
-pub(crate) fn wait_exit(pid: u32, limit: Duration) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn process_alive(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn wait_exit(pid: u32, limit: Duration) -> bool {
     let start = Instant::now();
     loop {
-        let alive = unsafe {
-            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                Ok(h) => {
-                    let _ = CloseHandle(h);
-                    true
-                }
-                Err(_) => false,
-            }
-        };
-        if !alive {
+        if !process_alive(pid) {
             return true;
         }
         if start.elapsed() > limit {

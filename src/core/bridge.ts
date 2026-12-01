@@ -754,6 +754,11 @@ export function discardUpdate(): void {
   void call('update_discard')
 }
 
+/** 设置页已经画出来了 —— 让 Rust 收起更新时的等待小窗 */
+export function splashDone(): void {
+  void call('splash_done')
+}
+
 /** 启动更新程序并退出当前进程；失败返回错误文案 */
 export async function applyUpdate(): Promise<{ error?: string }> {
   try {
