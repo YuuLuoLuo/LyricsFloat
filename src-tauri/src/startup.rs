@@ -41,7 +41,7 @@ pub fn acquire_single_instance(retry: std::time::Duration) -> bool {
 #[cfg(windows)]
 fn acquire_named(name: &str) -> bool {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
 
     let mut buf: Vec<u16> = name.encode_utf16().collect();
@@ -50,11 +50,18 @@ fn acquire_named(name: &str) -> bool {
     unsafe {
         match CreateMutexW(None, false, PCWSTR(buf.as_ptr())) {
             Ok(h) => {
-                // 句柄不 CloseHandle：进程活着锁就在，进程一退系统自动释放。
-                // HANDLE 没有 Drop 实现，这里放着不管就是"持有到进程结束"。
-                let _ = h;
-                // 已存在时 CreateMutexW 仍返回有效句柄，只是 last error 是 183
-                GetLastError() != ERROR_ALREADY_EXISTS
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    // 关键：这次拿到的只是"已有对象的引用"，必须立刻关掉。
+                    // 不关的话我们自己就成了持有者 —— 原来那个进程退出后互斥体
+                    // 依然存在，后面无论重试多少次都是"已在运行"，永远抢不回来。
+                    let _ = CloseHandle(h);
+                    false
+                } else {
+                    // 句柄不 CloseHandle：进程活着锁就在，进程一退系统自动释放。
+                    // HANDLE 没有 Drop 实现，这里放着不管就是"持有到进程结束"。
+                    let _ = h;
+                    true
+                }
             }
             // 真创建不出来（权限之类）就别拦着用户启动，宁可放行
             Err(_) => true,

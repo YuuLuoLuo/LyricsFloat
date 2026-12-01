@@ -20,17 +20,28 @@ pub fn run() {
     // - `--apply-update`：等旧进程退出 → 覆盖旧 exe → 启动它
     // 它们都可能是"同一时间存在两个实例"的状态，抢单实例互斥会直接失败。
     let argv: Vec<String> = std::env::args().collect();
-    // 更新程序拉起来的这一次：启动后把设置页摆出来，用户能直接确认版本
-    let just_updated = argv.iter().any(|a| a == "--updated");
+    // 更新程序拉起来的这一次：`--updated <旧进程 pid>`，启动后把设置页摆出来，
+    // 用户能直接确认版本。
+    let upd_pos = argv.iter().position(|a| a == "--updated");
+    let just_updated = upd_pos.is_some();
+    let old_pid = upd_pos
+        .and_then(|i| argv.get(i + 1))
+        .and_then(|s| s.parse::<u32>().ok());
     if updater::handle_probe_args(&argv) || updater::handle_apply_args(&argv) {
         return;
     }
 
+    // 旧进程还在退出路上时互斥体还归它，先等它真的没了再抢，
+    // 比盲等重试可靠得多（否则用户会看到莫名其妙的"已经在运行"）。
+    if let Some(pid) = old_pid {
+        // 等不到也没关系：下面抢锁时还会再重试 10 秒
+        let _ = updater::wait_exit(pid, std::time::Duration::from_secs(20));
+    }
+
     // 两道闸都在 tauri 起来之前：没过闸就直接返回，不写日志、不碰配置文件。
     // 顺序不能反 —— 单实例要先抢，否则第二个进程会跟第一个抢 session.log 和 running.mark。
-    // 更新后的首次启动要给旧进程留点退出时间，否则会撞上它还没放的互斥体。
     let wait = if just_updated {
-        std::time::Duration::from_secs(30)
+        std::time::Duration::from_secs(10)
     } else {
         std::time::Duration::ZERO
     };
@@ -142,7 +153,7 @@ pub fn run() {
             // 便携版被挪过位置时，自启登记项里的路径会失效 —— 后台校正一次
             std::thread::spawn(autostart::sync_path);
             // 每次启动后台查一次更新；结果等设置页打开时再提示
-            about::check_update_on_startup();
+            about::check_update_on_startup(app.handle().clone());
             Ok(())
         })
         .on_window_event(|win, event| {

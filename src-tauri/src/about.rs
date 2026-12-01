@@ -23,7 +23,7 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.11_39";
+pub const APP_VERSION: &str = "26.12_1";
 
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -37,18 +37,23 @@ pub struct UpdateInfo {
 
 /// 启动时后台查一次更新。
 ///
-/// 只记下来、不弹窗：用户没打开设置窗口之前不该被打断（尤其他在玩游戏）。
-/// 查到之后由设置页挂载时调 `take_update_notice` 取走提示。
-pub fn check_update_on_startup() {
-    std::thread::spawn(|| match fetch_latest(REPO) {
+/// 只记下来、不弹系统窗：用户没打开设置窗口之前不该被打断（尤其他在玩游戏）。
+/// 查到之后两件事：
+/// 1. 存进 `PENDING_UPDATE`，设置页后开时用 `take_update_notice` 取走；
+/// 2. 直接发 `update-available` 事件 —— 设置窗口在启动时就已创建并挂载，
+///    它挂载时那次 `take` 早于本线程出结果，只靠 `take` 永远拿不到。
+pub fn check_update_on_startup(app: tauri::AppHandle) {
+    std::thread::spawn(move || match fetch_latest(REPO) {
         Ok(info) if info.newer => {
             crate::logbuf::info(&format!(
                 "发现新版本：{}（当前 {}）",
                 info.latest, info.current
             ));
             if let Ok(mut g) = PENDING_UPDATE.lock() {
-                *g = Some(info.latest);
+                *g = Some(info.latest.clone());
             }
+            use tauri::Emitter;
+            let _ = app.emit("update-available", info.latest);
         }
         Ok(_) => crate::logbuf::info("更新检查：已是最新版本"),
         Err(e) => crate::logbuf::info(&format!("更新检查失败：{e}")),

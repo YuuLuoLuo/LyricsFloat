@@ -666,6 +666,24 @@ export async function listenUpdateProgress(
   }
 }
 
+/**
+ * 订阅"启动时查到新版本"。
+ *
+ * 设置窗口在软件启动时就已经创建并挂载，它挂载那会儿后台检查还没返回，
+ * 只靠 takeUpdateNotice() 取不到东西 —— 所以查到之后由 Rust 主动推事件。
+ */
+export async function listenUpdateAvailable(
+  cb: (version: string) => void,
+): Promise<() => void> {
+  if (!isTauri) return () => {}
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    return await listen<string>('update-available', (e) => cb(e.payload))
+  } catch {
+    return () => {}
+  }
+}
+
 /* ------------------------------------------------------------- 游戏模式 */
 
 export interface ForegroundInfo {

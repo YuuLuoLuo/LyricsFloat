@@ -33,6 +33,7 @@ import {
   gameSetMarked,
   pickExePath,
   listenUpdateProgress,
+  listenUpdateAvailable,
   updateReady,
   discardUpdate,
   lyricOutDir,
@@ -875,6 +876,7 @@ async function doImport(file: string): Promise<void> {
 
 let offDrop: (() => void) | null = null
 let offUpdateProgress: (() => void) | null = null
+let offUpdateAvailable: (() => void) | null = null
 
 /* --------------------------------------------------------------- 关于 */
 
@@ -1262,6 +1264,11 @@ onMounted(async () => {
   void loadOutDir()
 
   // 上次已经下好更新、但没重启就关了设置：恢复成"立即重启"
+  // 启动时的检查在设置窗口挂载之后才出结果，所以除了挂载时 take 一次，
+  // 还要订阅 Rust 推过来的事件，否则永远弹不出来
+  offUpdateAvailable = await listenUpdateAvailable((ver) => {
+    if (ver) updateNotice.value = ver
+  })
   offUpdateProgress = await listenUpdateProgress((p) => {
     dlProgress.value = p
   })
@@ -1314,6 +1321,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   offUpdateProgress?.()
+  offUpdateAvailable?.()
   if (procTimer) clearInterval(procTimer)
   cancelAnimationFrame(raf)
   if (saveTimer) clearTimeout(saveTimer)
@@ -3360,8 +3368,17 @@ section > h3:first-child {
 .update-actions {
   display: flex;
   align-items: center;
+  /* 三个按钮在窄窗口里要能换行，挤在一起就会压到下面的文字 */
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
+}
+
+/* 按钮行后面的说明/报错：不能沿用 .hint 的上提负边距，否则贴着按钮显得重叠 */
+.update-actions + .hint,
+.update-actions + p.hint {
+  margin-top: 9px;
+  margin-bottom: 12px;
 }
 
 /* 次要按钮跟主按钮同高：一行里两个不同高度的按钮看着像没对齐 */

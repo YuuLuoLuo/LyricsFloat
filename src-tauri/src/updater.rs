@@ -35,6 +35,8 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// 下载下来的安装包固定用这个名字，右上角的文件名不用跟着版本变
 const STAGED: &str = "LyricsFloat.exe";
+/// 换完之后程序统一叫这个名字（用户可能从测试名/旧名升上来）
+const EXE_NAME: &str = "LyricsFloat.exe";
 /// 安装包的版本号：放进文件名会被用户改坏，单独存一份
 const STAGED_META: &str = "LyricsFloat.json";
 
@@ -167,8 +169,19 @@ pub fn update_apply(app: AppHandle) -> Result<(), String> {
         return Err("更新文件不见了，请重新下载".into());
     }
     let old = std::env::current_exe().map_err(|e| format!("定位自身失败：{e}"))?;
+    let dir = old
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "定位自身目录失败".to_string())?;
+    // 换完以后统一叫 LyricsFloat.exe：用户拿到的应该是这个常规名字，
+    // 而不是当初随手改过的测试文件名。
+    let target = dir.join(EXE_NAME);
     let bak = old.with_extension("exe.old");
     let _ = fs::remove_file(&bak);
+    // 目标位置若是一个先前的副本（名字已经对了但不是当前在跑的那个），直接让位
+    if target != old && target.exists() {
+        let _ = fs::rename(&target, dir.join("LyricsFloat.exe.old"));
+    }
 
     // 1) 让位：改不了名就别往下走，旧文件原样还在
     if let Err(e) = fs::rename(&old, &bak) {
@@ -177,24 +190,30 @@ pub fn update_apply(app: AppHandle) -> Result<(), String> {
 
     // 2) 写新 exe + 校验大小，失败立刻还原
     let want = fs::metadata(staged_path).map(|m| m.len()).unwrap_or(0);
-    let ok = fs::copy(staged_path, &old).is_ok()
-        && fs::metadata(&old).map(|m| m.len()).unwrap_or(0) == want
+    let ok = fs::copy(staged_path, &target).is_ok()
+        && fs::metadata(&target).map(|m| m.len()).unwrap_or(0) == want
         && want > 0;
     if !ok {
-        let _ = fs::remove_file(&old);
+        let _ = fs::remove_file(&target);
         let _ = fs::rename(&bak, &old);
         return Err("写入新版本失败，已还原旧版本".into());
     }
 
-    // 3) 拉起新版本；起不来就把旧的放回去并自己重启
-    if let Err(e) = Command::new(&old).arg("--updated").spawn() {
-        let _ = fs::remove_file(&old);
+    // 3) 拉起新版本；起不来就把旧的放回去并自己重启。
+    // 把本进程的 pid 交给它：它会等我们真的退出后再抢单实例锁。
+    let pid = std::process::id().to_string();
+    if let Err(e) = Command::new(&target).arg("--updated").arg(&pid).spawn() {
+        let _ = fs::remove_file(&target);
         let _ = fs::rename(&bak, &old);
         let _ = Command::new(&old).spawn();
         return Err(format!("启动新版本失败：{e}"));
     }
 
-    crate::logbuf::info(&format!("准备更新：{staged} → {}", old.display()));
+    crate::logbuf::info(&format!(
+        "准备更新：{staged} → {}（旧文件备份为 {}）",
+        target.display(),
+        bak.display()
+    ));
     // 安装包已经用掉了；备份留给下次启动的 cleanup 去删
     let _ = fs::remove_file(staged_path);
     app.exit(0);
@@ -536,7 +555,7 @@ pub fn handle_apply_args(args: &[String]) -> bool {
 }
 
 #[cfg(windows)]
-fn wait_exit(pid: u32, limit: Duration) -> bool {
+pub(crate) fn wait_exit(pid: u32, limit: Duration) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let start = Instant::now();
@@ -561,7 +580,7 @@ fn wait_exit(pid: u32, limit: Duration) -> bool {
 }
 
 #[cfg(not(windows))]
-fn wait_exit(_pid: u32, _limit: Duration) -> bool {
+pub(crate) fn wait_exit(_pid: u32, _limit: Duration) -> bool {
     true
 }
 
@@ -617,6 +636,19 @@ pub fn cleanup() {
                     .unwrap_or(false);
                 if stale {
                     let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+    // 换文件时留下的 `*.exe.old` 备份：新版本已经跑起来了，备份没用了
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_lowercase();
+                    if name.ends_with(".exe.old") {
+                        let _ = fs::remove_file(e.path());
+                    }
                 }
             }
         }
