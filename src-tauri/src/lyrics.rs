@@ -33,6 +33,16 @@ const MIN_SCORE: f64 = 30.0;
 /// 高于它说明这一条至少"就是这首歌"，才值得为它压过下面的词源。
 const GOOD_MATCH: f64 = 60.0;
 
+/// 前端手动填的搜索关键词。
+///
+/// 给了就直接拿它去搜，不再走标题清洗 —— 这是"歌名/歌手本身就错了"时的唯一出路
+/// （播客、游戏 BGM、只有集数的视频标题，清洗救不回来）。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SearchQuery {
+    pub title: String,
+    pub artist: String,
+}
+
 /// 前端传来的词源项。数组顺序 = 用户的优先级（上面优先）。
 #[derive(Clone, Debug, Deserialize)]
 pub struct SourceSpec {
@@ -110,12 +120,15 @@ pub struct CandidateBoard {
 
 static LAST: Mutex<Option<CandidateBoard>> = Mutex::new(None);
 
-/// 上一次真实搜索的结果：(曲目, 词源签名, 候选, 取词句柄)。
+/// 上一次真实搜索的结果：(曲目, 词源签名, 搜索关键词, 候选, 取词句柄)。
 ///
 /// 用户点候选时 `pick` 变了、缓存 key 也就变了，按理要重新搜一遍网络才能拿到
 /// 那条的歌词。把句柄留在这里，点候选就只是"从上次那批里取一条"，
 /// 不再等一轮 1~2 秒的搜索。
-static LAST_SEARCH: Mutex<Option<(String, String, Vec<LyricCandidate>, Vec<Handle>)>> =
+///
+/// 关键词也要一起存：自动搜出来的那批句柄回答不了"手动匹配搜的这一组"，
+/// 拿错了就是"点了没反应、直接掉回自动"。
+static LAST_SEARCH: Mutex<Option<(String, String, String, Vec<LyricCandidate>, Vec<Handle>)>> =
     Mutex::new(None);
 
 #[tauri::command]
@@ -207,14 +220,23 @@ pub async fn fetch_lyric(
     // 已启用、按优先级排好序的词源。空数组 = 没有可用词源。
     sources: Option<Vec<SourceSpec>>,
     pick: Option<String>,
+    // 手动匹配的关键词。None = 按标题清洗后的结果自动搜
+    query: Option<SearchQuery>,
 ) -> Result<Option<LyricResult>, String> {
     let sources = sources.unwrap_or_default();
     let pick = pick.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        fetch_sync(&title, &artist, duration, &sources, &pick)
+        fetch_sync(&title, &artist, duration, &sources, &pick, query.as_ref())
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// 自动匹配会用的搜索关键词（清洗后的结果）。设置页切到「手动」时拿它预填输入框。
+#[tauri::command]
+pub fn lyric_terms(title: String, artist: String) -> SearchQuery {
+    let (t, a) = crate::clean::search_terms(&title, &artist);
+    SearchQuery { title: t, artist: a }
 }
 
 /// 候选的稳定标识：用户点了某一条就把它记下来，下次按这个直接取那一份。
@@ -229,22 +251,34 @@ fn fetch_sync(
     duration: f64,
     sources: &[SourceSpec],
     pick: &str,
+    query: Option<&SearchQuery>,
 ) -> Option<LyricResult> {
     // 发起时刻。回来得晚不代表更新的选择，竞态判定用它而不是完成时刻。
     let started = now_ms();
     let sig = source_sig(sources);
-    // 身份仍用播放器报的原始标题（前端也按它比对），但**搜索**换用清洗后的关键词：
+    // 身份仍用播放器报的原始标题（前端也按它比对）。
+    // 搜索关键词：手动匹配给了就用它，否则用清洗后的结果 ——
     // B 站/浏览器这类播放器塞过来的常是整条视频标题，直接搜必然落空。
-    let (q_title, q_artist) = crate::clean::search_terms(title, artist);
+    let (q_title, q_artist) = match query {
+        Some(q) if !q.title.trim().is_empty() => {
+            let t = q.title.trim().to_string();
+            let a = q.artist.trim().to_string();
+            crate::logbuf::info(&format!("按手动匹配搜索：{t} - {a}"));
+            (t, a)
+        }
+        _ => crate::clean::search_terms(title, artist),
+    };
     if q_title != title || q_artist != artist {
         crate::logbuf::info(&format!(
             "标题清洗：{title} - {artist} → {q_title} - {q_artist}"
         ));
     }
     let track = track_key(title, artist);
+    let qkey = track_key(&q_title, &q_artist);
     let key = cache_key(&q_title, &q_artist, &sig, pick);
 
-    // 点候选时优先复用同一套词源上次的搜索结果，省掉一整轮网络请求
+    // 点候选时优先复用同一套词源、同一组关键词上次的搜索结果，
+    // 省掉一整轮网络请求
     let reused = if pick.is_empty() {
         None
     } else {
@@ -252,7 +286,7 @@ fn fetch_sync(
             .lock()
             .ok()
             .and_then(|g| g.as_ref().cloned())
-            .filter(|(t, s, _, _)| *t == track && *s == sig)
+            .filter(|(t, s, q, _, _)| *t == track && *s == sig && *q == qkey)
     };
 
     if let Some(hit) = read_cache(&key) {
@@ -313,7 +347,7 @@ fn fetch_sync(
 
     let t0 = Instant::now();
     let (cands, handles) = match reused {
-        Some((_, _, c, h)) => {
+        Some((_, _, _, c, h)) => {
             crate::logbuf::info(&format!(
                 "复用上次搜索结果装载用户选择：{title} - {artist}（{} 条候选）",
                 c.len()
@@ -324,7 +358,13 @@ fn fetch_sync(
             let got = collect(&q_title, &q_artist, duration, sources);
             // 留一份给"点候选"用。句柄里只有元数据和 lrc.cx 那一份文本，不大。
             if let Ok(mut g) = LAST_SEARCH.lock() {
-                *g = Some((track.clone(), sig.clone(), got.0.clone(), got.1.clone()));
+                *g = Some((
+                    track.clone(),
+                    sig.clone(),
+                    qkey.clone(),
+                    got.0.clone(),
+                    got.1.clone(),
+                ));
             }
             got
         }
@@ -1709,6 +1749,8 @@ pub async fn download_lyric(
     id: String,
     // 参数名不用 name_fmt：单成 fmt，免得前端 camelCase 映射出岔子
     fmt: String,
+    // 手动匹配的关键词。给了就按它搜/查缓存，下的才是词板上正在放的那份
+    query: Option<SearchQuery>,
 ) -> Result<String, String> {
     let sources = sources.unwrap_or_default();
     let t = title.trim().to_string();
@@ -1716,18 +1758,25 @@ pub async fn download_lyric(
     if t.is_empty() {
         return Err("没有可下载的曲目".into());
     }
+    // 搜索/缓存都用"实际用来搜的那组词"：手动匹配时是用户填的，否则就是原始标题
+    let (qt, qa) = match &query {
+        Some(q) if !q.title.trim().is_empty() => {
+            (q.title.trim().to_string(), q.artist.trim().to_string())
+        }
+        _ => (t.clone(), a.clone()),
+    };
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let sig = source_sig(&sources);
 
         // 播放中的歌词多半已经在本地缓存里（词板刚取过），直接落盘，不用再联网。
         // 手动搜索不会走这里：搜索结果的 id 带具体候选，缓存 key 也对得上时同样能命中。
-        if let Some(hit) = read_cache(&cache_key(&t, &a, &sig, &id)) {
-            crate::logbuf::info(&format!("下载命中本地缓存：{t} - {a}"));
+        if let Some(hit) = read_cache(&cache_key(&qt, &qa, &sig, &id)) {
+            crate::logbuf::info(&format!("下载命中本地缓存：{qt} - {qa}"));
             return save_lyric_file(&hit, &fmt, &t, &a);
         }
 
-        let tk = track_key(&t, &a);
-        // 刚才搜过同一首就直接用那批句柄，省掉一次重复搜索
+        let tk = track_key(&qt, &qa);
+        // 刚才搜过同一组关键词就直接用那批句柄，省掉一次重复搜索
         let reuse = DL_SEARCH
             .lock()
             .ok()
@@ -1735,7 +1784,7 @@ pub async fn download_lyric(
             .filter(|(rt, rs, _, _)| *rt == tk && *rs == sig);
         let (cands, handles) = match reuse {
             Some((_, _, c, h)) => (c, h),
-            None => collect(&t, &a, duration, &sources),
+            None => collect(&qt, &qa, duration, &sources),
         };
 
         let mut got: Option<LyricResult> = None;
@@ -2166,6 +2215,28 @@ mod tests {
             cands[chosen].artist, "沈幼楚",
             "又选中了蹭名条目：{}",
             cands[chosen].title
+        );
+    }
+
+    /// 手动匹配：标题本身搜不出来（视频标题/播客名），给了关键词就该按关键词搜
+    #[test]
+    fn manual_query_overrides_bad_title() {
+        let specs = vec![SourceSpec {
+            id: SRC_LRCLIB.into(),
+            kind: "builtin".into(),
+            path: String::new(),
+        }];
+        let q = SearchQuery {
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+        };
+        let hit = fetch_sync("【4K修复】某个根本搜不到的视频标题 P1", "", 0.0, &specs, "", Some(&q))
+            .expect("按手动关键词应该能搜到");
+        assert!(
+            hit.matched_title.contains("晴"),
+            "搜到的不是晴天：{} / {}",
+            hit.matched_title,
+            hit.matched_artist
         );
     }
 

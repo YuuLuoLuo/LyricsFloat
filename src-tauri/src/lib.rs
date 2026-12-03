@@ -121,6 +121,7 @@ pub fn run() {
             autostart::get_autostart,
             autostart::set_autostart,
             lyrics::fetch_lyric,
+            lyrics::lyric_terms,
             lyrics::last_candidates,
             lyrics::clear_lyric_cache,
             lyrics::lyric_cache_info,

@@ -159,6 +159,14 @@ export interface AppSettings {
      */
     picks: Record<string, string>
     /**
+     * 手动匹配：这首歌自动匹配不出来（歌名/歌手本身就错）时，用户自己搜一次
+     * 并把结果钉在这一首上。按曲目记，key 同 `picks`。
+     *
+     * 和 `picks` 的分工：`matches` 决定"搜什么"，`picks` 决定"自动搜出来的选哪条"。
+     * 有 matches 时忽略 picks。
+     */
+    matches: Record<string, { title: string; artist: string; pick: string }>
+    /**
      * 歌词缓存上限（首）。0 = 不限制。超了按"最久没用过"淘汰。
      * 设这个值只是给缓存和 picks 表定个顶，不参与播放逻辑。
      */
@@ -255,6 +263,7 @@ export const DEFAULTS: AppSettings = {
     pinPlayer: false,
     sources: BUILTIN_SOURCES.map((s) => ({ ...s })),
     picks: {},
+    matches: {},
     cacheLimit: 200,
   },
   download: { nameFmt: 'artist-title' },
@@ -446,15 +455,30 @@ function tame(s: AppSettings): AppSettings {
   for (const [k, v] of Object.entries(rawPicks)) {
     if (typeof v === 'string' && v.trim()) picks[k] = v
   }
+  // 手动匹配表：三个字段都得有，缺一个就整条丢掉
+  const rawMatches = (s.lyric.matches ?? {}) as Record<string, unknown>
+  const matches: Record<string, { title: string; artist: string; pick: string }> = {}
+  for (const [k, v] of Object.entries(rawMatches)) {
+    const m = v as { title?: unknown; artist?: unknown; pick?: unknown } | null
+    if (!m || typeof m !== 'object') continue
+    const title = typeof m.title === 'string' ? m.title.trim() : ''
+    const artist = typeof m.artist === 'string' ? m.artist.trim() : ''
+    const pick = typeof m.pick === 'string' ? m.pick : ''
+    if (!title || !pick) continue
+    matches[k] = { title, artist, pick }
+  }
   s.lyric.cacheLimit = Math.max(0, Math.min(9999, Math.round(Number(s.lyric.cacheLimit) || 0)))
-  // 表比上限长（老版本没上限、或用户调小了上限）就丢最早写进来的那几条。
+  // 两张表都比上限长（老版本没上限、或用户调小了上限）就丢最早写进来的那几条。
   // 放在 tame 里做：设置页每 900ms 会把磁盘上的那份 pull 回来，只在内存里裁一次会被它盖回去。
   const cap = s.lyric.cacheLimit
   if (cap > 0) {
-    const keys = Object.keys(picks)
-    for (let i = 0; i < keys.length - cap; i++) delete picks[keys[i]]
+    for (const map of [picks, matches] as Record<string, unknown>[]) {
+      const keys = Object.keys(map)
+      for (let i = 0; i < keys.length - cap; i++) delete map[keys[i]]
+    }
   }
   s.lyric.picks = picks
+  s.lyric.matches = matches
   return s
 }
 
@@ -483,18 +507,32 @@ export function pickOf(title: string, artist: string): string {
   return settings.lyric.picks[trackKey(title, artist)] || ''
 }
 
+/** 手动匹配记录：这首歌该用哪组关键词、点中的是哪一条 */
+export interface ManualMatch {
+  title: string
+  artist: string
+  pick: string
+}
+
+/** 这首歌有没有手动匹配记录；没有就是自动匹配 */
+export function matchOf(title: string, artist: string): ManualMatch | null {
+  return settings.lyric.matches[trackKey(title, artist)] || null
+}
+
 /**
- * 手选表超出缓存上限时，丢掉最早写进来的那几条。
+ * 两张表超出缓存上限时，丢掉最早写进来的那几条。
  *
  * JS 对象的字符串键按插入顺序遍历，`delete` 再赋值就等于"挪到队尾"，
  * 所以表尾就是最近动过的。曲目身份里带 \u0001，不可能是整数键，
  * 不用担心被引擎重排成"数字键优先"。
  */
-export function trimPicks(): void {
+export function trimTables(): void {
   const cap = settings.lyric.cacheLimit
   if (cap <= 0) return
-  const keys = Object.keys(settings.lyric.picks)
-  for (let i = 0; i < keys.length - cap; i++) delete settings.lyric.picks[keys[i]]
+  for (const map of [settings.lyric.picks, settings.lyric.matches] as Record<string, unknown>[]) {
+    const keys = Object.keys(map)
+    for (let i = 0; i < keys.length - cap; i++) delete map[keys[i]]
+  }
 }
 
 /** 记住某首歌手选的候选。id 传空串 = 撤销手选，回到自动打分。 */
@@ -502,7 +540,26 @@ export function setPick(title: string, artist: string, id: string): void {
   const k = trackKey(title, artist)
   delete settings.lyric.picks[k]
   if (id) settings.lyric.picks[k] = id
-  trimPicks()
+  trimTables()
+}
+
+/**
+ * 记住/清除这首歌的手动匹配。
+ *
+ * 钉住之后：搜索用这里的关键词，歌词用这里的候选，自动的 `picks` 暂时让位；
+ * 清掉（传 null）就回到完全的自动匹配。
+ */
+export function setMatch(
+  title: string,
+  artist: string,
+  m: { title: string; artist: string; pick: string } | null,
+): void {
+  const k = trackKey(title, artist)
+  delete settings.lyric.matches[k]
+  if (m && m.pick) {
+    settings.lyric.matches[k] = { title: m.title, artist: m.artist, pick: m.pick }
+  }
+  trimTables()
 }
 
 let saving = false

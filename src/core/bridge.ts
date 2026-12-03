@@ -45,6 +45,12 @@ export interface LyricSourceSpec {
   path: string
 }
 
+/** 手动匹配用的搜索关键词。给了就替代自动清洗的结果去搜 */
+export interface Query {
+  title: string
+  artist: string
+}
+
 /** `sources` 是已启用、按优先级排好的词源；空数组 = 一个都没开 */
 export function fetchLyric(
   title: string,
@@ -52,8 +58,15 @@ export function fetchLyric(
   duration: number,
   sources: LyricSourceSpec[] = [],
   pick = '',
+  query: Query | null = null,
 ) {
-  return call<LyricPayload | null>('fetch_lyric', { title, artist, duration, sources, pick })
+  return call<LyricPayload | null>('fetch_lyric', { title, artist, duration, sources, pick, query })
+}
+
+/** 自动匹配会用的关键词（Rust 清洗之后的）。切到「手动」时拿它预填输入框 */
+export async function lyricTerms(title: string, artist: string): Promise<Query> {
+  const r = await call<Query | null>('lyric_terms', { title, artist })
+  return r ?? { title, artist }
 }
 
 /** 选一个本地歌词文件夹（系统文件夹选择器） */
@@ -144,8 +157,17 @@ export async function downloadLyric(args: {
   sources?: LyricSourceSpec[]
   id?: string
   nameFmt?: string
+  query?: Query | null
 }): Promise<{ path?: string; error?: string }> {
-  const { title, artist, duration = 0, sources = [], id = '', nameFmt = 'artist-title' } = args
+  const {
+    title,
+    artist,
+    duration = 0,
+    sources = [],
+    id = '',
+    nameFmt = 'artist-title',
+    query = null,
+  } = args
   try {
     if (!isTauri) return { error: '浏览器预览里不能下载' }
     const mod = await import('@tauri-apps/api/core')
@@ -156,6 +178,7 @@ export async function downloadLyric(args: {
       sources,
       id,
       fmt: nameFmt,
+      query,
     })
     return { path }
   } catch (err) {

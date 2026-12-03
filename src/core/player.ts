@@ -9,9 +9,9 @@
  */
 
 import { clock } from './clock'
-import { runtime, settings, isTauriEnv, pickOf, trackKey } from './store'
+import { runtime, settings, isTauriEnv, pickOf, matchOf, trackKey } from './store'
 import { fetchLyric, getNowPlaying, listenNative, getCover, logLine } from './bridge'
-import type { LyricSourceSpec } from './bridge'
+import type { LyricSourceSpec, Query } from './bridge'
 import { parseLyric, mergeTranslation, synthesizeWords } from './parser'
 import { buildDemoLyric, DEMO_TRACK } from './demo'
 import type { LyricDoc } from './types'
@@ -35,6 +35,8 @@ let currentKey = ''
 let loadedPrefer = ''
 /** 上一次取词用的「用户手动挑的候选」，切源/换曲/重点候选都靠它触发重取 */
 let loadedPick = ''
+/** 上一次取词用的「手动匹配关键词」（空串 = 自动匹配），改了它也要重取 */
+let loadedQuery = ''
 
 /**
  * 当前启用的词源（按优先级）。
@@ -121,14 +123,30 @@ export function reapplyOffset(): void {
   runtime.doc = buildDoc()
 }
 
+/**
+ * 当前这首该用哪组关键词、哪条候选。
+ *
+ * 手动匹配优先：记录里的关键词 + 记录里那条候选；没有记录才轮到自动匹配
+ * （自动关键词 + `picks` 里手动挑的那条）。取词和每拍比对共用这一处，
+ * 免得两边逻辑走岔 —— 走岔的症状就是"点了没反应"或"每拍都在重取"。
+ */
+function activeChoice(np: NowPlaying): { pick: string; query: Query | null; qsig: string } {
+  const m = matchOf(np.title, np.artist)
+  if (m) {
+    const query = { title: m.title, artist: m.artist }
+    return { pick: m.pick, query, qsig: `${m.title}\u0001${m.artist}` }
+  }
+  return { pick: pickOf(np.title, np.artist), query: null, qsig: '' }
+}
+
 async function loadLyric(np: NowPlaying): Promise<void> {
   const key = trackKey(np.title, np.artist)
   const sameTrack = key === currentKey
-  // 手选是"按曲目记"的：换歌不用清，这首歌自己的记录会跟着回来
+  // 手选/手动匹配都是"按曲目记"的：换歌不用清，这首歌自己的记录会跟着回来
   const prefer = sourceSig()
-  const pick = pickOf(np.title, np.artist)
-  // 词源顺序/启停变了、或改选了候选，同一首歌也要重新取一次
-  if (sameTrack && prefer === loadedPrefer && pick === loadedPick) return
+  const { pick, query, qsig } = activeChoice(np)
+  // 词源顺序/启停变了、改了候选、或换了匹配关键词，同一首歌也要重新取一次
+  if (sameTrack && prefer === loadedPrefer && pick === loadedPick && qsig === loadedQuery) return
   /**
    * 只是换了词源：不重置封面、不置 loading。
    *
@@ -140,6 +158,7 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   currentKey = key
   loadedPrefer = prefer
   loadedPick = pick
+  loadedQuery = qsig
   // 换歌后必须丢掉上一首的进度基准，否则新歌起始进度恰好和旧值一样时
   // 会被当成"没变化"，时钟就留在上一首的位置
   lastRawMs = Number.NaN
@@ -163,7 +182,14 @@ async function loadLyric(np: NowPlaying): Promise<void> {
 
   try {
     beginSearch()
-    const payload = await fetchLyric(np.title, np.artist, np.duration, enabledSources(), pick)
+    const payload = await fetchLyric(
+      np.title,
+      np.artist,
+      np.duration,
+      enabledSources(),
+      pick,
+      query,
+    )
     if (token !== loadToken) return
 
     if (!payload) {
@@ -439,10 +465,12 @@ export async function initPlayer(): Promise<() => void> {
       // 兜底：如果因为事件丢失没换歌，这里补一次。
       // 词源被手动切换时，同一首歌也要重新取一次。
       const np = p as NowPlaying
+      const c = activeChoice(np)
       if (
         `${np.title}\u0001${np.artist}` !== currentKey ||
         sourceSig() !== loadedPrefer ||
-        pickOf(np.title, np.artist) !== loadedPick
+        c.pick !== loadedPick ||
+        c.qsig !== loadedQuery
       ) {
         void loadLyric(np)
       }
@@ -451,6 +479,7 @@ export async function initPlayer(): Promise<() => void> {
       currentKey = ''
       loadedPrefer = ''
       loadedPick = ''
+      loadedQuery = ''
       raw = null
       lastRawMs = Number.NaN
       rawChangedAt = 0

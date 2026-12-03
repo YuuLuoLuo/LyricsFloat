@@ -14,7 +14,9 @@ import {
   trackKey,
   pickOf,
   setPick,
-  trimPicks,
+  matchOf,
+  setMatch,
+  trimTables,
 } from '../core/store'
 import { clock } from '../core/clock'
 import { findLineIndex } from '../core/parser'
@@ -54,6 +56,7 @@ import {
   openLyricOutDir,
   lyricCacheInfo,
   lyricCachePrune,
+  lyricTerms,
   searchLyrics,
   pickLyricFolder,
   getAutostart,
@@ -112,6 +115,18 @@ const tab = ref<(typeof TABS)[number]['id']>('general')
 
 /** 换页时整块内容被替换，滚动位置要跟着归零，否则新页直接从半中间开始 */
 const scrollEl = ref<HTMLElement | null>(null)
+
+/**
+ * 滚动归零放在新页入场前，不能放在 watch(tab) 里。
+ *
+ * `mode="out-in"` 是"旧页先淡出 120ms，新页再进来"。在 watch 里立刻把
+ * scrollTop 清 0，旧页还看得见，于是正在淡出的那一屏会先"啪"地跳回顶部，
+ * 看起来就像卡了一下。等旧页撤掉、新页要入场时再清，用户看到的就是
+ * 新页从顶部开始淡入。
+ */
+function onPaneEnter(): void {
+  if (scrollEl.value) scrollEl.value.scrollTop = 0
+}
 
 /**
  * 外观页的二级页签。
@@ -550,8 +565,11 @@ async function downloadNow(): Promise<void> {
         artist: runtime.trackArtist,
         duration: runtime.duration,
         sources: dlSources(),
-        // 用户在前面手动点过候选就下那一条，否则由后端按分数挑
-        id: currentPick.value,
+        // 手动匹配中：下的是手动指定的那份；否则看自动候选里手选的是哪条
+        id: currentMatch.value ? currentMatch.value.pick : currentPick.value,
+        query: currentMatch.value
+          ? { title: currentMatch.value.title, artist: currentMatch.value.artist }
+          : null,
         nameFmt: settings.download.nameFmt,
       }),
     )
@@ -603,6 +621,123 @@ function pickCandidate(c: LyricCandidate): void {
   setPick(runtime.trackTitle, runtime.trackArtist, currentPick.value === id ? '' : id)
   lockSearch()
   saveSettings()
+}
+
+/* ------------------------------------------------------- 手动匹配 */
+
+/**
+ * 手动匹配：自动匹配压根搜不出来的曲目（歌名/歌手本身就错），
+ * 用户自己填一组关键词搜一次，点一条钉在这首歌上。
+ *
+ * 记录按曲目存（`settings.lyric.matches`），回到这首歌还用它；
+ * 没有记录的曲目一律走自动匹配 —— 也就是"换到下一首自动恢复"。
+ * `manualUi` 只是设置页这一刻的界面状态，不落盘，切歌就重算。
+ */
+const manualUi = ref(false)
+const mTitle = ref('')
+const mArtist = ref('')
+const mResults = ref<LyricCandidate[]>([])
+const mBusy = ref(false)
+const mSearched = ref(false)
+/** 这一批结果是按哪组关键词搜出来的 —— 应用时用它，避免"改了输入框但没重搜" */
+const mUsed = ref({ title: '', artist: '' })
+
+const currentMatch = computed(() => matchOf(runtime.trackTitle, runtime.trackArtist))
+
+/** 切歌 / 有记录时的界面同步：有记录就是"手动"，没记录回到"自动" */
+watch(
+  () => trackKey(runtime.trackTitle, runtime.trackArtist),
+  () => {
+    mResults.value = []
+    mSearched.value = false
+    manualUi.value = !!currentMatch.value
+    if (currentMatch.value) {
+      mTitle.value = currentMatch.value.title
+      mArtist.value = currentMatch.value.artist
+    } else {
+      void prefillTerms()
+    }
+  },
+  { immediate: true },
+)
+
+/** 预填自动匹配实际会用的关键词（Rust 清洗后的），用户只改错的那部分 */
+async function prefillTerms(): Promise<void> {
+  if (!runtime.trackTitle) {
+    mTitle.value = ''
+    mArtist.value = ''
+    return
+  }
+  if (!isTauri) {
+    mTitle.value = runtime.trackTitle
+    mArtist.value = runtime.trackArtist
+    return
+  }
+  const q = await lyricTerms(runtime.trackTitle, runtime.trackArtist)
+  mTitle.value = q.title
+  mArtist.value = q.artist
+}
+
+/** 自动 / 手动：点回自动 = 删掉这首歌的手动记录，回到完全自动 */
+function setMatchMode(m: 'auto' | 'manual'): void {
+  if (m === 'auto') {
+    manualUi.value = false
+    if (currentMatch.value && runtime.trackTitle) {
+      setMatch(runtime.trackTitle, runtime.trackArtist, null)
+      saveSettings()
+    }
+    return
+  }
+  manualUi.value = true
+  mResults.value = []
+  mSearched.value = false
+  if (currentMatch.value) {
+    mTitle.value = currentMatch.value.title
+    mArtist.value = currentMatch.value.artist
+  } else {
+    void prefillTerms()
+  }
+}
+
+async function searchManual(): Promise<void> {
+  const t = mTitle.value.trim()
+  if (!t) {
+    say('先填歌名')
+    return
+  }
+  mBusy.value = true
+  mSearched.value = false
+  mUsed.value = { title: t, artist: mArtist.value.trim() }
+  try {
+    mResults.value = await searchLyrics(t, mArtist.value.trim(), 0, dlSources())
+    mSearched.value = true
+  } finally {
+    mBusy.value = false
+  }
+}
+
+/** 点一条结果：把"这首曲目 = 这组关键词 + 这条候选"钉下来 */
+function applyMatch(c: LyricCandidate): void {
+  if (!runtime.trackTitle) {
+    say('当前没有在播放的曲目')
+    return
+  }
+  const t = mUsed.value.title || mTitle.value.trim()
+  if (!t) return
+  setMatch(runtime.trackTitle, runtime.trackArtist, {
+    title: t,
+    artist: mUsed.value.title ? mUsed.value.artist : mArtist.value.trim(),
+    pick: candidateId(c),
+  })
+  saveSettings()
+  say('已按这份歌词匹配')
+}
+
+function clearMatch(): void {
+  if (!runtime.trackTitle) return
+  setMatch(runtime.trackTitle, runtime.trackArtist, null)
+  saveSettings()
+  manualUi.value = false
 }
 
 
@@ -884,7 +1019,7 @@ async function onCacheLimitInput(e: Event): Promise<void> {
   const n = Math.max(0, Math.min(9999, Math.round(Number(el.value) || 0)))
   el.value = String(n)
   settings.lyric.cacheLimit = n
-  trimPicks()
+  trimTables()
   saveSettings()
   if (!isTauri) return
   cacheInfo.value = await lyricCachePrune(n)
@@ -1302,7 +1437,6 @@ watch(
   tab,
   (v) => {
     hideTip()
-    if (scrollEl.value) scrollEl.value.scrollTop = 0
     if (playerTimer) {
       clearInterval(playerTimer)
       playerTimer = null
@@ -1491,7 +1625,7 @@ onBeforeUnmount(() => {
 
         <div ref="scrollEl" class="scroll">
           <!-- 一级页签跟二级页签用同一套过渡：换页是淡出淡入 + 轻微位移 -->
-          <transition name="lk" mode="out-in">
+          <transition name="lk" mode="out-in" @before-enter="onPaneEnter">
             <div :key="tab" class="pgpane">
             <!-- ---------------------------------------------------- 常规 -->
             <section v-show="tab === 'general'">
@@ -1706,6 +1840,7 @@ onBeforeUnmount(() => {
               <div class="row">
                 <span class="lbl">当前</span>
                 <div class="grow">
+                  <span v-if="currentMatch" class="srcbadge">手动匹配</span>
                   <span v-if="lyricSource" class="srcbadge">{{ lyricSource }}</span>
                   <span v-else-if="runtime.loading" class="muted">正在获取…</span>
                   <span v-else class="muted">{{ runtime.notice || '无可用歌词' }}</span>
@@ -1758,6 +1893,72 @@ onBeforeUnmount(() => {
               <p class="hint">
                 长按可拖动歌词源进行排序，优先使用上面的词源
               </p>
+
+              <!-- 匹配方式：自动 = 现有的打分匹配；手动 = 自己填关键词搜一次 -->
+              <div class="row">
+                <span class="lbl">匹配方式</span>
+                <div class="seg grow">
+                  <button :class="{ on: !manualUi }" @click="setMatchMode('auto')">自动</button>
+                  <button :class="{ on: manualUi }" @click="setMatchMode('manual')">手动</button>
+                </div>
+                <span class="val"></span>
+              </div>
+
+              <!-- ------- 手动：搜索框 + 结果 ------- -->
+              <template v-if="manualUi">
+                <div class="row">
+                  <span class="lbl">歌名</span>
+                  <input
+                    v-model="mTitle"
+                    class="txt grow"
+                    type="text"
+                    placeholder="要搜的歌名"
+                    @keyup.enter="searchManual"
+                  />
+                  <span class="val"></span>
+                </div>
+                <div class="row">
+                  <span class="lbl">歌手</span>
+                  <input
+                    v-model="mArtist"
+                    class="txt grow"
+                    type="text"
+                    placeholder="歌手（可留空）"
+                    @keyup.enter="searchManual"
+                  />
+                  <span class="val"></span>
+                </div>
+                <div class="row srcadd">
+                  <button class="mini" :disabled="mBusy" @click="searchManual">
+                    {{ mBusy ? '搜索中…' : '搜索' }}
+                  </button>
+                  <button v-if="currentMatch" class="mini" @click="clearMatch">清除匹配</button>
+                </div>
+                <p v-if="mSearched && !mResults.length" class="hint">没搜到，换个写法再试。</p>
+                <div v-if="mResults.length" class="candbox">
+                  <div
+                    v-for="(c, ci) in mResults"
+                    :key="ci"
+                    class="cand"
+                    :class="{ sel: !!currentMatch && currentMatch.pick === candidateId(c) }"
+                    :title="c.title ? `${c.title} — ${c.artist}` : ''"
+                    @click="applyMatch(c)"
+                  >
+                    <span class="csrc">{{ c.source }}</span>
+                    <span class="cname">{{ c.title || '未知曲目' }}</span>
+                    <span class="cart">{{ c.artist || '未知歌手' }}</span>
+                    <span class="cdur">{{ c.duration > 1 ? fmtTime(c.duration) : '—' }}</span>
+                    <span class="ctag" :class="{ off: !c.synced }">
+                      {{ c.synced ? '时间轴' : '纯文本' }}
+                    </span>
+                  </div>
+                </div>
+                <p v-if="mResults.length" class="hint">点一条即用这份歌词，下次播放这首还会用它。</p>
+                <p class="hint">手动匹配只影响当前这首，换到下一首会自动回到自动匹配。</p>
+              </template>
+
+              <!-- ------- 自动：现有的候选列表 ------- -->
+              <template v-else>
               <p v-if="runtime.searching" class="hint">正在搜索，稍等一下…</p>
 
               <div v-if="candList.length" class="candbox">
@@ -1786,6 +1987,7 @@ onBeforeUnmount(() => {
               <p v-if="lyricSource" class="hint">
                 歌词来自第三方曲库，可能存在错字、缺句或时间轴偏差；整体快了慢了可用下方「时间偏移」微调。
               </p>
+              </template>
 
               <h3>同步</h3>
               <div class="row">
