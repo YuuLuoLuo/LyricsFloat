@@ -132,14 +132,16 @@ pub fn strip_window_border(win: &WebviewWindow) {
 /// DWM 就会按「这是一个带标题栏的窗口」重新算一遍非客户区：
 /// 屏幕上闪出一条浅色标题栏，右边还带着最小化 / 关闭按钮，歌词被往下挤。
 /// 这就是"偶现的标题栏"。
-pub fn strip_caption(win: &WebviewWindow) -> bool {
+pub fn strip_caption(win: &WebviewWindow, keep_min: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return hwnd_of(win).map(imp::strip_caption).unwrap_or(false);
+        return hwnd_of(win)
+            .map(|h| imp::strip_caption(h, keep_min))
+            .unwrap_or(false);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = win;
+        let (_, _) = (win, keep_min);
         false
     }
 }
@@ -343,16 +345,20 @@ mod imp {
 
     /// 摘掉标题栏样式。只在样式真的变了的时候才写一次，
     /// 轮询里反复调用不会一直触发 SetWindowPos。
-    pub fn strip_caption(hwnd: HWND) -> bool {
+    pub fn strip_caption(hwnd: HWND, keep_min: bool) -> bool {
         // 这几个位一起摘：CAPTION 本身包含 BORDER | DLGFRAME，
         // 单独留着任何一个，DWM 都还会认为"这是个有边框的窗口"
-        let drop = WS_CAPTION.0
+        let mut drop = WS_CAPTION.0
             | WS_SYSMENU.0
             | WS_THICKFRAME.0
-            | WS_MINIMIZEBOX.0
             | WS_MAXIMIZEBOX.0
             | WS_DLGFRAME.0
             | WS_BORDER.0;
+        // 设置页要保留最小化位：任务栏点一下就能收起。
+        // 摘掉 WS_MINIMIZEBOX 后，任务栏按钮点了不会有任何反应 —— 用户以为卡住了。
+        if !keep_min {
+            drop |= WS_MINIMIZEBOX.0;
+        }
         let drop_ex = WS_EX_WINDOWEDGE.0
             | WS_EX_DLGMODALFRAME.0
             | WS_EX_CLIENTEDGE.0

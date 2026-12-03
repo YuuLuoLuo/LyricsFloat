@@ -118,7 +118,7 @@ function standOut(color: string, bg: string, gap = 0.26): [number, number, numbe
 
 const mediaStyle = computed(() => {
   const t = cardText.value
-  const leftSide = t === 'hidden' ? cardCover.value === 'right' : t === 'right'
+  const leftSide = t === 'hidden' ? mediaSideLeft.value : t === 'right'
   const style: Record<string, string | number> = { order: mediaOrder.value }
   // 文本显示时由 meta 的 flex:1 把控件顶到另一侧；文本不显示时没有那个撑开的
   // 元素，得自己用 auto margin 顶过去。
@@ -319,6 +319,14 @@ const mediaOn = computed(
 )
 const mediaParts = computed(() => settings.media.parts)
 
+/**
+ * 文本隐藏时控件站哪一侧。
+ *
+ * 以前是"看封面在哪，控件就去反侧"：封面也隐藏时没有参照物，只能永远待在右边，
+ * 用户想把它挪到左边无路可走。现在文本隐藏时由 `media.side` 说了算。
+ */
+const mediaSideLeft = computed(() => settings.media.side === 'left')
+
 /** 三个按钮里只要还有一个开着，按钮组就要渲染 */
 const mediaBarOn = computed(
   () =>
@@ -363,7 +371,7 @@ const effectiveText = computed(() => {
  */
 const mediaOrder = computed(() => {
   const t = cardText.value
-  const leftSide = t === 'hidden' ? cardCover.value === 'right' : t === 'right'
+  const leftSide = t === 'hidden' ? mediaSideLeft.value : t === 'right'
   if (leftSide) return cardCover.value === 'left' ? 1 : 0
   return cardCover.value === 'right' ? 3 : 4
 })

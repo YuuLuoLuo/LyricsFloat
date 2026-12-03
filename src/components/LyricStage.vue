@@ -33,6 +33,9 @@ const karaokeOn = computed(() => settings.view.karaoke)
 /** 左右内边距（.line-inner 的 padding），算可用宽度时要扣掉 */
 const H_PAD = 26
 
+/** 换行模式：超长句折行显示，和「自动缩小」互斥 */
+const wrapOn = computed(() => settings.appearance.autoWrap)
+
 /**
  * 高度和宽度都必须用「渲染出来的真实尺寸」，不能拿设置里的数值算：
  * 窗口改尺寸、DPI 缩放、父容器留白都会让两者对不上，
@@ -159,7 +162,9 @@ const unitH = computed(() => {
   const lh = Math.max(1, a.value.lineHeight, denseSize.value * 1.25)
   const trans = showTrans.value ? 1.5 : 1
   const tight = rotateOn.value ? (showTrans.value ? 0.86 : 0.78) : 1
-  return lh * trans * tight
+  // 换行模式：这一格得装下折出来的所有行，否则会跟上下行叠在一起
+  const extra = wrapOn.value ? (maxWrap.value - 1) * denseSize.value * 1.25 : 0
+  return (lh + extra) * trans * tight
 })
 
 /**
@@ -359,12 +364,46 @@ const denseSize = computed(() => {
   const base = a.value.fontSize
   if (!a.value.autoFit) return base
   const scale = Math.max(1, a.value.currentScale)
+  // 旋转样式里上下句是叠在当前句「后面」的，行距只需要服务当前句。
+  // 以前这里取全篇最大，别处长句会把当前句的行距一起拖小。
+  if (rotateOn.value) {
+    const i = cur.value
+    const line = i >= 0 && i < props.lines.length ? props.lines[i] : null
+    if (!line) return base
+    return base * fitWidth(line.text || '♪', base, a.value.fontWeight, scale)
+  }
   let max = 0
   for (const l of props.lines) {
     const s = base * fitWidth(l.text || '♪', base, a.value.fontWeight, scale)
     if (s > max) max = s
   }
   return max > 0 ? max : base
+})
+
+/** 这一句折成几行（只在换行模式下有实际意义） */
+function wrapCount(text: string, size: number, weight: number): number {
+  if (!ctx || !text) return 1
+  const avail = stageWidth.value - H_PAD * 2
+  if (avail <= 0) return 1
+  ctx.font = `${weight} ${size}px ${fontStack()}`
+  const w = ctx.measureText(text).width * 1.01 * 1.02
+  return Math.min(4, Math.max(1, Math.ceil(w / avail)))
+}
+
+/**
+ * 全篇最多折几行。行距要按它留高度 —— 每行都留同样的高度，
+ * 换行时就不会出现"某一句突然把下面几句顶下去"的跳动。
+ */
+const maxWrap = computed(() => {
+  if (!wrapOn.value) return 1
+  const size = a.value.fontSize
+  const weight = a.value.fontWeight
+  let m = 1
+  for (const l of props.lines) {
+    const n = wrapCount(l.text || '♪', size, weight)
+    if (n > m) m = n
+  }
+  return m
 })
 
 /**
@@ -489,7 +528,12 @@ function displayText(line: LyricLine): string {
 </script>
 
 <template>
-  <div ref="root" class="stage" :style="[boxStyle, { '--hl': a.colorHighlight }]">
+  <div
+    ref="root"
+    class="stage"
+    :class="{ wrap: wrapOn }"
+    :style="[boxStyle, { '--hl': a.colorHighlight }]"
+  >
     <div class="rail" :style="{ transform: `translate3d(0, ${railY}px, 0)` }">
       <div
         v-for="row in rows"
@@ -563,6 +607,13 @@ function displayText(line: LyricLine): string {
   line-height: 1.25;
   white-space: nowrap;
   letter-spacing: 0.01em;
+}
+
+/* 换行模式：允许折行，宽度就是词板可用宽度 */
+.stage.wrap .txt {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .trans {

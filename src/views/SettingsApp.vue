@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import LyricStage from '../components/LyricStage.vue'
 import AppPicker from '../components/AppPicker.vue'
 import FontSelect from '../components/FontSelect.vue'
+import RangeNum from '../components/RangeNum.vue'
 import { settings, runtime, saveSettings, resetSettings, pullSettings } from '../core/store'
 import { clock } from '../core/clock'
 import { findLineIndex } from '../core/parser'
@@ -94,6 +95,31 @@ const TABS = [
 ] as const
 
 const tab = ref<(typeof TABS)[number]['id']>('general')
+
+/**
+ * 外观页的二级页签。
+ *
+ * 外观里的设置项已经三十多个，一列排下来得从头滚到尾。按"改什么"分成四类，
+ * 每类都在一屏内：文本（字与色）、布局（容器）、动效、歌词信息（开关 + 内容）。
+ */
+const LOOK_TABS = [
+  { k: 'text', label: '文本' },
+  { k: 'layout', label: '布局' },
+  { k: 'motion', label: '动效' },
+  { k: 'info', label: '歌词信息' },
+] as const
+const lookTab = ref<(typeof LOOK_TABS)[number]['k']>('text')
+
+/**
+ * 超长句怎么处理：缩小还是换行。
+ * 两者互斥，界面上是一对二选一，同一个按钮不会同时亮。
+ */
+const overflowMode = computed(() => (settings.appearance.autoWrap ? 'wrap' : 'shrink'))
+
+function setOverflow(mode: 'shrink' | 'wrap'): void {
+  settings.appearance.autoWrap = mode === 'wrap'
+  settings.appearance.autoFit = mode === 'shrink'
+}
 
 /* --------------------------------------------------------------- 预览 */
 
@@ -1910,586 +1936,633 @@ onBeforeUnmount(() => {
 
           <!-- ---------------------------------------------------- 外观 -->
           <section v-show="tab === 'look'">
-            <h3>歌词样式</h3>
-            <div class="swrow">
-              <label class="switch">
-                <span>歌词旋转</span>
-                <input
-                  type="checkbox"
-                  :checked="settings.view.rotate"
-                  @change="toggleRotate(($event.target as HTMLInputElement).checked)"
-                />
-                <i></i>
-              </label>
-              <label class="switch">
-                <span>歌词翻译</span>
-                <input v-model="settings.view.translation" type="checkbox" />
-                <i></i>
-              </label>
+            <div class="seg subtabs">
+              <button
+                v-for="t in LOOK_TABS"
+                :key="t.k"
+                :class="{ on: lookTab === t.k }"
+                @click="lookTab = t.k"
+              >
+                {{ t.label }}
+              </button>
             </div>
-            <div class="swrow">
-              <label class="switch">
-                <span>逐字高亮</span>
-                <input v-model="settings.view.karaoke" type="checkbox" />
-                <i></i>
-              </label>
-              <label class="switch">
-                <span>显示歌词信息</span>
-                <input v-model="settings.info.show" type="checkbox" />
-                <i></i>
-              </label>
-            </div>
-            <p v-if="settings.view.karaoke" class="hint">
-              有逐字时间轴时按原速点亮；没有的歌词按这一句的时长平均分配。
-            </p>
 
-            <template v-if="show.card">
-              <h3>歌词信息布局</h3>
-              <div class="row">
-                <span class="lbl">位置</span>
-                <div class="seg grow">
-                  <button
-                    :class="{ on: settings.info.pos === 'top' }"
-                    @click="settings.info.pos = 'top'"
-                  >
-                    顶部
-                  </button>
-                  <button
-                    :class="{ on: settings.info.pos === 'bottom' }"
-                    @click="settings.info.pos = 'bottom'"
-                  >
-                    底部
-                  </button>
-                </div>
-                <span class="val"></span>
-              </div>
-              <div class="row">
-                <span class="lbl">封面</span>
-                <div class="seg grow">
-                  <button
-                    :class="{ on: settings.info.cover === 'left' }"
-                    @click="settings.info.cover = 'left'"
-                  >
-                    左侧
-                  </button>
-                  <button
-                    :class="{ on: settings.info.cover === 'right' }"
-                    @click="settings.info.cover = 'right'"
-                  >
-                    右侧
-                  </button>
-                  <button
-                    :class="{ on: settings.info.cover === 'hidden' }"
-                    @click="settings.info.cover = 'hidden'"
-                  >
-                    不显示
-                  </button>
-                </div>
-                <span class="val"></span>
-              </div>
-              <div class="row">
-                <span class="lbl">文本位置</span>
-                <div class="seg grow">
-                  <button
-                    :class="{ on: settings.info.text === 'left' }"
-                    @click="settings.info.text = 'left'"
-                  >
-                    左
-                  </button>
-                  <button
-                    :class="{ on: settings.info.text === 'center' }"
-                    :disabled="settings.media.show"
-                    @click="settings.info.text = 'center'"
-                  >
-                    中
-                  </button>
-                  <button
-                    :class="{ on: settings.info.text === 'right' }"
-                    @click="settings.info.text = 'right'"
-                  >
-                    右
-                  </button>
-                  <button
-                    :class="{ on: settings.info.text === 'hidden' }"
-                    @click="settings.info.text = 'hidden'"
-                  >
-                    不显示
-                  </button>
-                </div>
-                <span class="val"></span>
-              </div>
-              <div class="row">
-                <span class="lbl">文字颜色</span>
-                <label class="color">
-                  <input
-                    type="color"
-                    :value="settings.info.color"
-                    @input="settings.info.color = ($event.target as HTMLInputElement).value"
-                  />
-                  <em>{{ settings.info.color }}</em>
-                </label>
-                <span class="val"></span>
-              </div>
-              <div class="row">
-                <span class="lbl">无歌词时</span>
-                <div class="seg grow">
-                  <button
-                    :class="{ on: settings.info.emptyPos === 'top' }"
-                    @click="settings.info.emptyPos = 'top'"
-                  >
-                    顶部
-                  </button>
-                  <button
-                    :class="{ on: settings.info.emptyPos === 'bottom' }"
-                    @click="settings.info.emptyPos = 'bottom'"
-                  >
-                    底部
-                  </button>
-                </div>
-                <span class="val"></span>
-              </div>
-              <p v-if="settings.media.show" class="hint">媒体控件将会显示在文本的另一侧。</p>
-
-              <h3>媒体控件</h3>
-              <div class="swrow single">
-                <label class="switch">
-                  <span>显示媒体控件</span>
-                  <input
-                    type="checkbox"
-                    :checked="settings.media.show"
-                    @change="toggleMedia(($event.target as HTMLInputElement).checked)"
-                  />
-                  <i></i>
-                </label>
-              </div>
-              <template v-if="settings.media.show">
-                <div class="row">
-                  <span class="lbl">显示部件</span>
-                  <div class="grow partchips">
-                    <button
-                      class="chipbtn"
-                      :class="{ on: settings.media.parts.prev }"
-                      @click="togglePart('prev')"
-                    >
-                      上一曲
-                    </button>
-                    <button
-                      class="chipbtn"
-                      :class="{ on: settings.media.parts.toggle }"
-                      @click="togglePart('toggle')"
-                    >
-                      播放
-                    </button>
-                    <button
-                      class="chipbtn"
-                      :class="{ on: settings.media.parts.next }"
-                      @click="togglePart('next')"
-                    >
-                      下一曲
-                    </button>
-                    <button
-                      class="chipbtn"
-                      :class="{ on: settings.media.parts.bar }"
-                      @click="togglePart('bar')"
-                    >
-                      进度条
-                    </button>
+            <transition name="lk" mode="out-in">
+              <div :key="lookTab" class="lkpane">
+                <!-- ------------------------------------------------ 文本 -->
+                <template v-if="lookTab === 'text'">
+                  <div class="swrow three">
+                    <label class="switch">
+                      <span>歌词旋转</span>
+                      <input
+                        type="checkbox"
+                        :checked="settings.view.rotate"
+                        @change="toggleRotate(($event.target as HTMLInputElement).checked)"
+                      />
+                      <i></i>
+                    </label>
+                    <label class="switch">
+                      <span>歌词翻译</span>
+                      <input v-model="settings.view.translation" type="checkbox" />
+                      <i></i>
+                    </label>
+                    <label class="switch">
+                      <span>逐字高亮</span>
+                      <input v-model="settings.view.karaoke" type="checkbox" />
+                      <i></i>
+                    </label>
                   </div>
-                  <span class="val"></span>
-                </div>
-                <div class="row">
-                  <span class="lbl">进度条位置</span>
-                  <div class="seg grow">
-                    <button
-                      :class="{ on: settings.media.bar === 'top' }"
-                      @click="settings.media.bar = 'top'"
-                    >
-                      顶部
-                    </button>
-                    <button
-                      :class="{ on: settings.media.bar === 'bottom' }"
-                      @click="settings.media.bar = 'bottom'"
-                    >
-                      底部
-                    </button>
-                    <button
-                      :class="{ on: settings.media.bar === 'follow' }"
-                      @click="settings.media.bar = 'follow'"
-                    >
-                      跟随信息
-                    </button>
+                  <p v-if="settings.view.karaoke" class="hint">
+                    没有逐字时间轴时，按这一句的时长平均点亮。
+                  </p>
+
+                  <div class="row">
+                    <span class="lbl">字体</span>
+                    <FontSelect
+                      v-model="settings.appearance.fontFamily"
+                      :fonts="fonts"
+                      :curated="CURATED"
+                    />
+                    <span class="val"></span>
                   </div>
-                  <span class="val"></span>
-                </div>
-                <div class="row">
-                  <span class="lbl">显示时机</span>
-                  <div class="seg grow">
-                    <button
-                      :class="{ on: settings.media.mode === 'always' }"
-                      @click="setMediaMode('always')"
-                    >
-                      一直显示
-                    </button>
-                    <button
-                      :class="{ on: settings.media.mode === 'hover' }"
-                      @click="setMediaMode('hover')"
-                    >
-                      悬停时显示
-                    </button>
+
+                  <div class="cols">
+                    <div class="row">
+                      <span class="lbl">字号</span>
+                      <RangeNum
+                        v-model="settings.appearance.fontSize"
+                        :min="14"
+                        :max="96"
+                        :step="1"
+                        unit="px"
+                      />
+                    </div>
+                    <div class="row">
+                      <span class="lbl">字重</span>
+                      <RangeNum
+                        v-model="settings.appearance.fontWeight"
+                        :min="300"
+                        :max="900"
+                        :step="100"
+                      />
+                    </div>
                   </div>
-                  <span class="val"></span>
-                </div>
-                <div class="swrow single">
-                  <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
-                    <span>锁定时可点击</span>
-                    <input
-                      type="checkbox"
-                      :checked="settings.media.lockedClickable"
-                      :disabled="settings.media.mode === 'hover'"
-                      @change="settings.media.lockedClickable = ($event.target as HTMLInputElement).checked"
+
+                  <div class="cols">
+                    <div class="row">
+                      <span class="lbl">行距</span>
+                      <RangeNum
+                        v-model="settings.appearance.lineHeight"
+                        :min="26"
+                        :max="140"
+                        :step="1"
+                        unit="px"
+                      />
+                    </div>
+                    <div class="row">
+                      <span class="lbl">垂直</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.appearance.vAlign === 'top' }"
+                          @click="settings.appearance.vAlign = 'top'"
+                        >
+                          顶部
+                        </button>
+                        <button
+                          :class="{ on: settings.appearance.vAlign === 'center' }"
+                          @click="settings.appearance.vAlign = 'center'"
+                        >
+                          居中
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="row">
+                    <span class="lbl">水平</span>
+                    <div class="seg grow">
+                      <button
+                        v-for="al in H_ALIGNS"
+                        :key="al.k"
+                        :class="{ on: settings.appearance.align === al.k }"
+                        @click="settings.appearance.align = al.k"
+                      >
+                        {{ al.label }}
+                      </button>
+                    </div>
+                    <span class="val"></span>
+                  </div>
+
+                  <div class="row">
+                    <span class="lbl">太长时</span>
+                    <div class="seg grow">
+                      <button
+                        :class="{ on: overflowMode === 'shrink' }"
+                        @click="setOverflow('shrink')"
+                      >
+                        自动缩小
+                      </button>
+                      <button
+                        :class="{ on: overflowMode === 'wrap' }"
+                        @click="setOverflow('wrap')"
+                      >
+                        自动换行
+                      </button>
+                    </div>
+                    <span class="val"></span>
+                  </div>
+
+                  <div class="row">
+                    <span class="lbl">模板</span>
+                    <div class="seg grow">
+                      <button
+                        :class="{ on: activePreset === 'light' }"
+                        @click="applyPreset('light')"
+                      >
+                        白字
+                      </button>
+                      <button :class="{ on: activePreset === 'dark' }" @click="applyPreset('dark')">
+                        黑字
+                      </button>
+                    </div>
+                    <span class="val"></span>
+                  </div>
+
+                  <div class="cols">
+                    <div class="row">
+                      <span class="lbl">当前行</span>
+                      <label class="color">
+                        <input
+                          type="color"
+                          :value="settings.appearance.colorCurrent"
+                          @input="
+                            settings.appearance.colorCurrent = ($event.target as HTMLInputElement).value
+                          "
+                        />
+                        <em>{{ settings.appearance.colorCurrent }}</em>
+                      </label>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">其余行</span>
+                      <label class="color">
+                        <input
+                          type="color"
+                          :value="settings.appearance.colorOther"
+                          @input="
+                            settings.appearance.colorOther = ($event.target as HTMLInputElement).value
+                          "
+                        />
+                        <em>{{ settings.appearance.colorOther }}</em>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div v-if="show.ktvColor" class="cols">
+                    <div class="row">
+                      <span class="lbl">逐字高亮</span>
+                      <label class="color">
+                        <input
+                          type="color"
+                          :value="settings.appearance.colorHighlight"
+                          @input="
+                            settings.appearance.colorHighlight = ($event.target as HTMLInputElement)
+                              .value
+                          "
+                        />
+                        <em>{{ settings.appearance.colorHighlight }}</em>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="row">
+                    <span class="lbl">描边</span>
+                    <RangeNum
+                      v-model="settings.appearance.strokeWidth"
+                      :min="0"
+                      :max="5"
+                      :step="0.1"
+                      :decimals="1"
                     />
-                    <i></i>
-                  </label>
-                </div>
-                <p v-if="settings.media.mode === 'hover'" class="hint">
-                  悬停模式下锁定时控件不显形，这项暂不生效；切回「一直显示」时保留当前选择。
-                </p>
-                <div class="swrow">
-                  <label class="switch">
-                    <span>控件底色跟随取色</span>
-                    <input
-                      type="checkbox"
-                      :checked="settings.media.tint"
-                      @change="settings.media.tint = ($event.target as HTMLInputElement).checked"
+                    <label v-if="settings.appearance.strokeWidth > 0" class="color sw">
+                      <input
+                        type="color"
+                        :value="settings.appearance.strokeColor"
+                        @input="
+                          settings.appearance.strokeColor = ($event.target as HTMLInputElement).value
+                        "
+                      />
+                    </label>
+                  </div>
+
+                  <div class="row">
+                    <span class="lbl">阴影</span>
+                    <RangeNum
+                      v-model="settings.appearance.shadow"
+                      :min="0"
+                      :max="1"
+                      :step="0.01"
+                      :decimals="2"
                     />
-                    <i></i>
-                  </label>
-                  <label class="switch">
-                    <span>进度条跟随取色</span>
-                    <input
-                      type="checkbox"
-                      :checked="settings.media.barTint"
-                      @change="settings.media.barTint = ($event.target as HTMLInputElement).checked"
+                    <label v-if="settings.appearance.shadow > 0" class="color sw">
+                      <input
+                        type="color"
+                        :value="settings.appearance.shadowColor"
+                        @input="
+                          settings.appearance.shadowColor = ($event.target as HTMLInputElement).value
+                        "
+                      />
+                    </label>
+                  </div>
+                </template>
+
+                <!-- ------------------------------------------------ 布局 -->
+                <template v-else-if="lookTab === 'layout'">
+                  <p v-if="parkMode" class="hint">
+                    请先关闭「无播放时关闭词板」或开始播放后再调整相关设置
+                  </p>
+                  <div class="dimmed" :class="{ on: parkMode }">
+                    <div class="cols">
+                      <div class="row">
+                        <span class="lbl">宽度</span>
+                        <RangeNum
+                          v-model="settings.window.width"
+                          :min="320"
+                          :max="1400"
+                          :step="10"
+                          unit="px"
+                        />
+                      </div>
+                      <div class="row">
+                        <span class="lbl">高度</span>
+                        <RangeNum
+                          v-model="settings.window.height"
+                          :min="90"
+                          :max="620"
+                          :step="10"
+                          unit="px"
+                        />
+                      </div>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">可显示</span>
+                      <div class="grow muted">当前大约可显示 {{ capacity }} 行歌词</div>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">不透明度</span>
+                      <RangeNum
+                        v-model="settings.glass.alpha"
+                        :min="0"
+                        :max="0.92"
+                        :step="0.01"
+                        :decimals="2"
+                      />
+                    </div>
+                    <div class="swrow">
+                      <label class="switch">
+                        <span>背景常显</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.glass.always"
+                          @change="toggleGlassAlways(($event.target as HTMLInputElement).checked)"
+                        />
+                        <i></i>
+                      </label>
+                      <label class="switch">
+                        <span>从封面取色</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.glass.autoColor"
+                          @change="
+                            settings.glass.autoColor = ($event.target as HTMLInputElement).checked
+                          "
+                        />
+                        <i></i>
+                      </label>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">背景颜色</span>
+                      <label class="color" :class="{ off: settings.glass.autoColor }">
+                        <input
+                          type="color"
+                          :value="settings.glass.tint"
+                          :disabled="settings.glass.autoColor"
+                          @input="settings.glass.tint = ($event.target as HTMLInputElement).value"
+                        />
+                        <em>{{ autoTint }}</em>
+                      </label>
+                      <span class="val"></span>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- ------------------------------------------------ 动效 -->
+                <template v-else-if="lookTab === 'motion'">
+                  <div class="cols">
+                    <div class="row">
+                      <span class="lbl">当前行放大</span>
+                      <RangeNum
+                        v-model="settings.appearance.currentScale"
+                        :min="1"
+                        :max="1.6"
+                        :step="0.01"
+                        :decimals="2"
+                      />
+                    </div>
+                    <div v-if="show.blur" class="row">
+                      <span class="lbl">模糊强度</span>
+                      <RangeNum
+                        v-model="settings.appearance.blurStep"
+                        :min="0"
+                        :max="2.5"
+                        :step="0.1"
+                        :decimals="1"
+                      />
+                    </div>
+                  </div>
+                  <div v-if="show.fade" class="row">
+                    <span class="lbl">淡出速度</span>
+                    <RangeNum
+                      v-model="settings.appearance.fadeStep"
+                      :min="0.04"
+                      :max="0.35"
+                      :step="0.01"
+                      :decimals="2"
                     />
-                    <i></i>
-                  </label>
-                </div>
-                <p class="hint">
-                  取色会自动与背景拉开明暗差。进度条不取色时为白色，不可手动更改。
-                </p>
-              </template>
-            </template>
+                  </div>
+                </template>
 
-            <h3>词板尺寸</h3>
-            <p v-if="parkMode" class="hint">请先关闭「无播放时关闭词板」或开始播放后再调整相关设置</p>
-            <div class="dimmed" :class="{ on: parkMode }">
-            <div class="row">
-              <span class="lbl">宽度</span>
-              <input
-                v-model.number="settings.window.width"
-                class="range"
-                type="range"
-                min="320"
-                max="1400"
-                step="10"
-              />
-              <span class="val">{{ settings.window.width }}</span>
-            </div>
-            <div class="row">
-              <span class="lbl">高度</span>
-              <input
-                v-model.number="settings.window.height"
-                class="range"
-                type="range"
-                min="90"
-                max="620"
-                step="10"
-              />
-              <span class="val">{{ settings.window.height }}</span>
-            </div>
-            <div class="row">
-              <span class="lbl">可显示</span>
-              <div class="grow muted">当前大约可显示 {{ capacity }} 行歌词</div>
-            </div>
-            </div>
+                <!-- -------------------------------------------- 歌词信息 -->
+                <template v-else>
+                  <div class="swrow single">
+                    <label class="switch">
+                      <span>显示歌词信息</span>
+                      <input v-model="settings.info.show" type="checkbox" />
+                      <i></i>
+                    </label>
+                  </div>
 
-            <h3>字体</h3>
-            <div class="row">
-              <span class="lbl">字体</span>
-              <FontSelect
-                v-model="settings.appearance.fontFamily"
-                :fonts="fonts"
-                :curated="CURATED"
-              />
-              <span class="val"></span>
-            </div>
-            <div class="row">
-              <span class="lbl">字号</span>
-              <input
-                v-model.number="settings.appearance.fontSize"
-                class="range"
-                type="range"
-                min="14"
-                max="96"
-                step="1"
-              />
-              <span class="val">{{ settings.appearance.fontSize }}</span>
-            </div>
-            <div class="row">
-              <span class="lbl">字重</span>
-              <input
-                v-model.number="settings.appearance.fontWeight"
-                class="range"
-                type="range"
-                min="300"
-                max="900"
-                step="100"
-              />
-              <span class="val">{{ settings.appearance.fontWeight }}</span>
-            </div>
-            <div class="row">
-              <span class="lbl">行距</span>
-              <input
-                v-model.number="settings.appearance.lineHeight"
-                class="range"
-                type="range"
-                min="26"
-                max="140"
-                step="1"
-              />
-              <span class="val">{{ settings.appearance.lineHeight }}</span>
-            </div>
-            <label class="switch">
-              <span>文本超出时自动缩小</span>
-              <input v-model="settings.appearance.autoFit" type="checkbox" />
-              <i></i>
-            </label>
+                  <template v-if="settings.info.show">
+                    <div class="cols">
+                      <div class="row">
+                        <span class="lbl">位置</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.info.pos === 'top' }"
+                            @click="settings.info.pos = 'top'"
+                          >
+                            顶部
+                          </button>
+                          <button
+                            :class="{ on: settings.info.pos === 'bottom' }"
+                            @click="settings.info.pos = 'bottom'"
+                          >
+                            底部
+                          </button>
+                        </div>
+                      </div>
+                      <div class="row">
+                        <span class="lbl">无歌词时</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.info.emptyPos === 'top' }"
+                            @click="settings.info.emptyPos = 'top'"
+                          >
+                            顶部
+                          </button>
+                          <button
+                            :class="{ on: settings.info.emptyPos === 'bottom' }"
+                            @click="settings.info.emptyPos = 'bottom'"
+                          >
+                            底部
+                          </button>
+                        </div>
+                      </div>
+                    </div>
 
-            <h3>对齐</h3>
-            <div class="row">
-              <span class="lbl">水平</span>
-              <div class="seg grow">
-                <button
-                  v-for="al in H_ALIGNS"
-                  :key="al.k"
-                  :class="{ on: settings.appearance.align === al.k }"
-                  @click="settings.appearance.align = al.k"
-                >
-                  {{ al.label }}
-                </button>
+                    <div class="row">
+                      <span class="lbl">封面</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.info.cover === 'left' }"
+                          @click="settings.info.cover = 'left'"
+                        >
+                          左侧
+                        </button>
+                        <button
+                          :class="{ on: settings.info.cover === 'right' }"
+                          @click="settings.info.cover = 'right'"
+                        >
+                          右侧
+                        </button>
+                        <button
+                          :class="{ on: settings.info.cover === 'hidden' }"
+                          @click="settings.info.cover = 'hidden'"
+                        >
+                          不显示
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+
+                    <div class="row">
+                      <span class="lbl">文本位置</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.info.text === 'left' }"
+                          @click="settings.info.text = 'left'"
+                        >
+                          左
+                        </button>
+                        <button
+                          :class="{ on: settings.info.text === 'center' }"
+                          :disabled="settings.media.show"
+                          @click="settings.info.text = 'center'"
+                        >
+                          中
+                        </button>
+                        <button
+                          :class="{ on: settings.info.text === 'right' }"
+                          @click="settings.info.text = 'right'"
+                        >
+                          右
+                        </button>
+                        <button
+                          :class="{ on: settings.info.text === 'hidden' }"
+                          @click="settings.info.text = 'hidden'"
+                        >
+                          不显示
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+
+                    <div class="row">
+                      <span class="lbl">文字颜色</span>
+                      <label class="color">
+                        <input
+                          type="color"
+                          :value="settings.info.color"
+                          @input="settings.info.color = ($event.target as HTMLInputElement).value"
+                        />
+                        <em>{{ settings.info.color }}</em>
+                      </label>
+                      <span class="val"></span>
+                    </div>
+
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>显示媒体控件</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.media.show"
+                          @change="toggleMedia(($event.target as HTMLInputElement).checked)"
+                        />
+                        <i></i>
+                      </label>
+                    </div>
+
+                    <template v-if="settings.media.show">
+                      <div class="row">
+                        <span class="lbl">显示部件</span>
+                        <div class="grow partchips">
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.prev }"
+                            @click="togglePart('prev')"
+                          >
+                            上一曲
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.toggle }"
+                            @click="togglePart('toggle')"
+                          >
+                            播放
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.next }"
+                            @click="togglePart('next')"
+                          >
+                            下一曲
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.bar }"
+                            @click="togglePart('bar')"
+                          >
+                            进度条
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+
+                      <div v-if="settings.info.text === 'hidden'" class="row">
+                        <span class="lbl">控件位置</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.media.side === 'left' }"
+                            @click="settings.media.side = 'left'"
+                          >
+                            左
+                          </button>
+                          <button
+                            :class="{ on: settings.media.side === 'right' }"
+                            @click="settings.media.side = 'right'"
+                          >
+                            右
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+
+                      <div class="row">
+                        <span class="lbl">进度条位置</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.media.bar === 'top' }"
+                            @click="settings.media.bar = 'top'"
+                          >
+                            顶部
+                          </button>
+                          <button
+                            :class="{ on: settings.media.bar === 'bottom' }"
+                            @click="settings.media.bar = 'bottom'"
+                          >
+                            底部
+                          </button>
+                          <button
+                            :class="{ on: settings.media.bar === 'follow' }"
+                            @click="settings.media.bar = 'follow'"
+                          >
+                            跟随信息
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+
+                      <div class="row">
+                        <span class="lbl">显示时机</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.media.mode === 'always' }"
+                            @click="setMediaMode('always')"
+                          >
+                            一直显示
+                          </button>
+                          <button
+                            :class="{ on: settings.media.mode === 'hover' }"
+                            @click="setMediaMode('hover')"
+                          >
+                            悬停时显示
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+
+                      <div class="swrow">
+                        <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
+                          <span>锁定时可点击</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.media.lockedClickable"
+                            :disabled="settings.media.mode === 'hover'"
+                            @change="
+                              settings.media.lockedClickable = ($event.target as HTMLInputElement)
+                                .checked
+                            "
+                          />
+                          <i></i>
+                        </label>
+                        <label class="switch">
+                          <span>控件底色跟随取色</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.media.tint"
+                            @change="settings.media.tint = ($event.target as HTMLInputElement).checked"
+                          />
+                          <i></i>
+                        </label>
+                      </div>
+
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>进度条跟随取色</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.media.barTint"
+                            @change="
+                              settings.media.barTint = ($event.target as HTMLInputElement).checked
+                            "
+                          />
+                          <i></i>
+                        </label>
+                      </div>
+                    </template>
+                  </template>
+                </template>
               </div>
-              <span class="val"></span>
-            </div>
-            <div class="row">
-              <span class="lbl">垂直</span>
-              <div class="seg grow">
-                <button
-                  :class="{ on: settings.appearance.vAlign === 'top' }"
-                  @click="settings.appearance.vAlign = 'top'"
-                >
-                  顶部对齐
-                </button>
-                <button
-                  :class="{ on: settings.appearance.vAlign === 'center' }"
-                  @click="settings.appearance.vAlign = 'center'"
-                >
-                  垂直居中
-                </button>
-              </div>
-              <span class="val"></span>
-            </div>
-
-            <h3>颜色</h3>
-            <div class="row">
-              <span class="lbl">模板</span>
-              <div class="seg grow">
-                <button :class="{ on: activePreset === 'light' }" @click="applyPreset('light')">
-                  白字
-                </button>
-                <button :class="{ on: activePreset === 'dark' }" @click="applyPreset('dark')">
-                  黑字
-                </button>
-              </div>
-              <span class="val"></span>
-            </div>
-            <div class="row">
-              <span class="lbl">当前行</span>
-              <label class="color">
-                <input
-                  type="color"
-                  :value="settings.appearance.colorCurrent"
-                  @input="settings.appearance.colorCurrent = ($event.target as HTMLInputElement).value"
-                />
-                <em>{{ settings.appearance.colorCurrent }}</em>
-              </label>
-              <span class="val"></span>
-            </div>
-            <div class="row">
-              <span class="lbl">其余行</span>
-              <label class="color">
-                <input
-                  type="color"
-                  :value="settings.appearance.colorOther"
-                  @input="settings.appearance.colorOther = ($event.target as HTMLInputElement).value"
-                />
-                <em>{{ settings.appearance.colorOther }}</em>
-              </label>
-              <span class="val"></span>
-            </div>
-            <div v-if="show.ktvColor" class="row">
-              <span class="lbl">逐字高亮</span>
-              <label class="color">
-                <input
-                  type="color"
-                  :value="settings.appearance.colorHighlight"
-                  @input="settings.appearance.colorHighlight = ($event.target as HTMLInputElement).value"
-                />
-                <em>{{ settings.appearance.colorHighlight }}</em>
-              </label>
-              <span class="val"></span>
-            </div>
-
-            <h3>描边与阴影</h3>
-            <div class="row">
-              <span class="lbl">描边宽度</span>
-              <input
-                v-model.number="settings.appearance.strokeWidth"
-                class="range"
-                type="range"
-                min="0"
-                max="5"
-                step="0.1"
-              />
-              <span class="val">{{ settings.appearance.strokeWidth.toFixed(1) }}</span>
-            </div>
-            <div class="row">
-              <span class="lbl">描边颜色</span>
-              <label class="color">
-                <input
-                  type="color"
-                  :value="settings.appearance.strokeColor"
-                  @input="settings.appearance.strokeColor = ($event.target as HTMLInputElement).value"
-                />
-                <em>{{ settings.appearance.strokeColor }}</em>
-              </label>
-              <span class="val"></span>
-            </div>
-            <div class="row">
-              <span class="lbl">阴影强度</span>
-              <input
-                v-model.number="settings.appearance.shadow"
-                class="range"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-              />
-              <span class="val">{{ settings.appearance.shadow.toFixed(2) }}</span>
-            </div>
-            <div class="row">
-              <span class="lbl">阴影颜色</span>
-              <label class="color">
-                <input
-                  type="color"
-                  :value="settings.appearance.shadowColor"
-                  @input="settings.appearance.shadowColor = ($event.target as HTMLInputElement).value"
-                />
-                <em>{{ settings.appearance.shadowColor }}</em>
-              </label>
-              <span class="val"></span>
-            </div>
-
-            <template v-if="show.blur || show.fade">
-              <h3>动效</h3>
-              <div class="row">
-                <span class="lbl">当前行放大</span>
-                <input
-                  v-model.number="settings.appearance.currentScale"
-                  class="range"
-                  type="range"
-                  min="1"
-                  max="1.6"
-                  step="0.01"
-                />
-                <span class="val">{{ settings.appearance.currentScale.toFixed(2) }}</span>
-              </div>
-              <div v-if="show.blur" class="row">
-                <span class="lbl">模糊强度</span>
-                <input
-                  v-model.number="settings.appearance.blurStep"
-                  class="range"
-                  type="range"
-                  min="0"
-                  max="2.5"
-                  step="0.1"
-                />
-                <span class="val">{{ settings.appearance.blurStep.toFixed(1) }}</span>
-              </div>
-              <div v-if="show.fade" class="row">
-                <span class="lbl">淡出速度</span>
-                <input
-                  v-model.number="settings.appearance.fadeStep"
-                  class="range"
-                  type="range"
-                  min="0.04"
-                  max="0.35"
-                  step="0.01"
-                />
-                <span class="val">{{ settings.appearance.fadeStep.toFixed(2) }}</span>
-              </div>
-            </template>
-
-            <h3>背景样式</h3>
-            <p v-if="parkMode" class="hint">请先关闭「无播放时关闭词板」或开始播放后再调整相关设置</p>
-            <div class="dimmed" :class="{ on: parkMode }">
-            <div class="row">
-              <span class="lbl">不透明度</span>
-              <input
-                v-model.number="settings.glass.alpha"
-                class="range"
-                type="range"
-                min="0"
-                max="0.92"
-                step="0.01"
-              />
-              <span class="val">{{ settings.glass.alpha.toFixed(2) }}</span>
-            </div>
-            <div class="swrow single">
-              <label class="switch">
-                <span>背景常显</span>
-                <input
-                  type="checkbox"
-                  :checked="settings.glass.always"
-                  @change="toggleGlassAlways(($event.target as HTMLInputElement).checked)"
-                />
-                <i></i>
-              </label>
-            </div>
-            <div class="swrow single">
-              <label class="switch">
-                <span>从封面取色</span>
-                <input
-                  type="checkbox"
-                  :checked="settings.glass.autoColor"
-                  @change="settings.glass.autoColor = ($event.target as HTMLInputElement).checked"
-                />
-                <i></i>
-              </label>
-            </div>
-            <div class="row">
-              <span class="lbl">背景颜色</span>
-              <label class="color" :class="{ off: settings.glass.autoColor }">
-                <input
-                  type="color"
-                  :value="settings.glass.tint"
-                  :disabled="settings.glass.autoColor"
-                  @input="settings.glass.tint = ($event.target as HTMLInputElement).value"
-                />
-                <em>{{ autoTint }}</em>
-              </label>
-              <span class="val"></span>
-            </div>
-            </div>
+            </transition>
           </section>
 
           <!-- ---------------------------------------------------- 关于 -->
@@ -3641,6 +3714,13 @@ section > h3:first-child {
   border-radius: 6px;
 }
 
+/* 描边、阴影旁边的色块：只留方块，不显示色值 */
+.color.sw {
+  flex: none;
+  width: 24px;
+  gap: 0;
+}
+
 .color em {
   font-style: normal;
   font-size: 11px;
@@ -3723,11 +3803,59 @@ section > h3:first-child {
 }
 
 /* 开关两列排布：一行两个，比竖着排一长串好扫 */
+/* 外观页的二级页签：一行四个，跟内容同一层，不加背景块 */
+.subtabs {
+  margin: 2px 0 16px;
+}
+
+.subtabs button {
+  flex: none;
+  min-width: 74px;
+  height: 28px;
+  padding: 0 14px;
+}
+
+/* 两个短项并排。窄窗口自动退回一列，不至于把控件压成一条缝 */
+.cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 26px;
+}
+
+@media (max-width: 760px) {
+  .cols {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 页签切换：淡入 + 轻微位移。太快会显不出，太慢会拖沓 */
+.lk-enter-active,
+.lk-leave-active {
+  transition:
+    opacity 120ms ease,
+    transform 120ms ease;
+}
+
+.lk-enter-from {
+  opacity: 0;
+  transform: translateY(5px);
+}
+
+.lk-leave-to {
+  opacity: 0;
+  transform: translateY(-5px);
+}
+
 .swrow {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px 26px;
   margin-bottom: 12px;
+}
+
+/* 三个开关一行（歌词样式那三个） */
+.swrow.three {
+  grid-template-columns: repeat(3, 1fr);
 }
 
 /* 单独一个开关时占满整行（标签在左、开关在右），别缩在左半边 */

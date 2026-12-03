@@ -40,6 +40,11 @@ export interface AppSettings {
     vAlign: 'top' | 'center'
     /** 某句太长超出词板宽度时，自动把这一句缩到放得下 */
     autoFit: boolean
+    /**
+     * 换行：某句太长时折成多行，而不是缩小。
+     * 与 autoFit 互斥（设置页里是一对二选一），同开时以 autoWrap 为准。
+     */
+    autoWrap: boolean
     shadow: number
     shadowColor: string
     /** 描边宽度（px），0 = 不描边 */
@@ -108,6 +113,11 @@ export interface AppSettings {
     bar: 'top' | 'bottom' | 'follow'
     /** 显示时机：一直显示 / 只在鼠标悬停词板时显示 */
     mode: 'always' | 'hover'
+    /**
+     * 文本位置被隐藏时，控件自己站哪一侧。
+     * 文本显示时控件固定贴在文本的反侧，这一项不生效。
+     */
+    side: 'left' | 'right'
     /** 锁定时控件仍可点（只有「一直显示」时可选） */
     lockedClickable: boolean
     /**
@@ -200,6 +210,7 @@ export const DEFAULTS: AppSettings = {
     align: 'center',
     vAlign: 'center',
     autoFit: true,
+    autoWrap: false,
     shadow: 0.55,
     shadowColor: '#000000',
     strokeWidth: 0,
@@ -224,6 +235,7 @@ export const DEFAULTS: AppSettings = {
     show: false,
     bar: 'bottom',
     mode: 'hover',
+    side: 'right',
     lockedClickable: false,
     tint: false,
     barTint: false,
@@ -370,6 +382,8 @@ function tame(s: AppSettings): AppSettings {
   a.blurStep = Math.max(0, Math.min(a.blurStep, 1.5))
   a.blurMax = Math.max(0, Math.min(a.blurMax, 2.5))
   a.fadeStep = Math.max(0.02, Math.min(a.fadeStep, 0.2))
+  // 自动缩小 / 自动换行二选一，两个都开时按换行算
+  if (a.autoWrap) a.autoFit = false
   // 旋转样式没有"居中"这种画法：圆心必须落在某一侧，
   // 存量的 center（老版本允许）统一收到左边。
   if (s.view.rotate && a.align === 'center') a.align = 'left'

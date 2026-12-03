@@ -96,7 +96,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     effects::set_click_through(&win, true);
     // tao 建窗口时把 WS_CAPTION 一起写进了 GWL_STYLE，这里先摘干净，
     // 之后由悬停轮询盯着（tao 每次改标志都会把它塞回来）
-    effects::strip_caption(&win);
+    effects::strip_caption(&win, false);
     // 终极保险：子类化 WM_NCCALCSIZE，整窗永远是客户区。
     // 光摘样式位不够 —— DWM 画出来的标题栏帧在样式干净后没人重算，
     // 会一直留到下次 resize。非客户区为 0 就永远没地方画。
@@ -107,7 +107,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         effects::set_system_corner(&settings_win, true);
         effects::strip_window_border(&settings_win);
         // 设置窗的标题栏是自绘的，同样不需要系统那份
-        effects::strip_caption(&settings_win);
+        effects::strip_caption(&settings_win, true);
         effects::subclass_frameless(&settings_win);
     }
 
@@ -166,7 +166,7 @@ fn reveal_on(win: &WebviewWindow) {
     crate::logbuf::info("悬停显形");
     effects::enable_glass(win, GLASS_COLOR.load(Ordering::Relaxed));
     effects::set_click_through(win, false);
-    effects::strip_caption(win);
+    effects::strip_caption(win, false);
 }
 
 fn reveal_off(win: &WebviewWindow) {
@@ -180,7 +180,7 @@ fn reveal_off(win: &WebviewWindow) {
     }
     // 媒体控件的局部可点由悬停线程按光标位置处理，这里统一先穿透
     effects::set_click_through(win, true);
-    effects::strip_caption(win);
+    effects::strip_caption(win, false);
 }
 
 /// 背景常显开关。关掉时要立刻把窗口收回去，否则会留一块看不见的"幽灵"背景。
@@ -294,7 +294,7 @@ fn resize_exact(win: &WebviewWindow, width: f64, height: f64) {
         }
     }
     // set_size 之后 tao 也会重写样式，顺手把标题栏摘掉
-    effects::strip_caption(win);
+    effects::strip_caption(win, false);
     // 尺寸变了形状还是旧区域，必须按新尺寸重裁一次。
     // set_size 是异步生效的，立刻量还是旧尺寸，所以稍后补一次。
     effects::apply_round_region(win);
@@ -310,7 +310,7 @@ fn resize_exact(win: &WebviewWindow, width: f64, height: f64) {
 pub fn set_always_on_top(app: AppHandle, on: bool) {
     if let Some(win) = board(&app) {
         let _ = win.set_always_on_top(on);
-        effects::strip_caption(&win);
+        effects::strip_caption(&win, false);
     }
 }
 
@@ -323,7 +323,8 @@ pub fn open_settings(app: AppHandle) {
     crate::logbuf::info("打开设置");
     let _ = win.show();
     // show 会让 tao 重写一次窗口样式，标题栏样式要再摘一次
-    effects::strip_caption(&win);
+    // （保留最小化位，否则任务栏点一下没反应）
+    effects::strip_caption(&win, true);
     let _ = win.set_focus();
 }
 
@@ -411,7 +412,7 @@ pub fn set_board_parked(app: AppHandle, parked: bool) {
         // show() 会让 tao 整份重写 GWL_STYLE / GWL_EXSTYLE，
         // WS_EX_LAYERED | WS_EX_TRANSPARENT 会被抹掉 —— 这里立刻补回来，
         // 否则恢复显示的一瞬间窗口会挡住点击（锁定时还会看见它）
-        effects::strip_caption(&win);
+        effects::strip_caption(&win, false);
         effects::set_click_through(&win, !REVEALED.load(Ordering::Relaxed));
         if !REVEALED.load(Ordering::Relaxed) {
             effects::disable_glass(&win);
@@ -442,7 +443,7 @@ pub fn reset_board_position(app: AppHandle) -> Option<(f64, f64)> {
     let pos = tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32);
     let _ = win.set_position(pos);
     // set_position 同样会让 tao 重写样式，标题栏再摘一次
-    effects::strip_caption(&win);
+    effects::strip_caption(&win, false);
     peek_board(app.clone(), 1600);
     Some((pos.x as f64, pos.y as f64))
 }
