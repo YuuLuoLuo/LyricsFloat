@@ -9,7 +9,7 @@
  */
 
 import { clock } from './clock'
-import { runtime, settings, isTauriEnv } from './store'
+import { runtime, settings, isTauriEnv, pickOf, trackKey } from './store'
 import { fetchLyric, getNowPlaying, listenNative, getCover, logLine } from './bridge'
 import type { LyricSourceSpec } from './bridge'
 import { parseLyric, mergeTranslation, synthesizeWords } from './parser'
@@ -122,12 +122,11 @@ export function reapplyOffset(): void {
 }
 
 async function loadLyric(np: NowPlaying): Promise<void> {
-  const key = `${np.title}\u0001${np.artist}`
+  const key = trackKey(np.title, np.artist)
   const sameTrack = key === currentKey
-  // 换歌：上一首手动挑的那条不该带过来
-  if (!sameTrack && settings.lyric.pick) settings.lyric.pick = ''
+  // 手选是"按曲目记"的：换歌不用清，这首歌自己的记录会跟着回来
   const prefer = sourceSig()
-  const pick = settings.lyric.pick
+  const pick = pickOf(np.title, np.artist)
   // 词源顺序/启停变了、或改选了候选，同一首歌也要重新取一次
   if (sameTrack && prefer === loadedPrefer && pick === loadedPick) return
   /**
@@ -443,7 +442,7 @@ export async function initPlayer(): Promise<() => void> {
       if (
         `${np.title}\u0001${np.artist}` !== currentKey ||
         sourceSig() !== loadedPrefer ||
-        settings.lyric.pick !== loadedPick
+        pickOf(np.title, np.artist) !== loadedPick
       ) {
         void loadLyric(np)
       }

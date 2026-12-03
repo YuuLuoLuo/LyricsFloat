@@ -140,6 +140,13 @@ pub fn settings_load() -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+/// 给别的模块（歌词缓存上限）只读地拿一份设置原文。
+///
+/// 不做迁移、不建目录：缓存那边只是想知道"上限多少"，读不到就用默认值。
+pub(crate) fn read_settings() -> Option<String> {
+    existing_path().and_then(|p| fs::read_to_string(p).ok())
+}
+
 /// 写设置。返回实际写入的路径，失败返回空串。
 #[tauri::command]
 pub fn settings_save(json: String) -> String {

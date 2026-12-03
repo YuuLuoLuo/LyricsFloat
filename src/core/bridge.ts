@@ -97,6 +97,21 @@ export function clearLyricCache() {
   return call<CacheClearResult>('clear_lyric_cache')
 }
 
+/** 歌词缓存占用：几首、多大。设置页打开时问一次，不做实时刷新 */
+export interface CacheInfo {
+  files: number
+  bytes: number
+}
+
+export function lyricCacheInfo() {
+  return call<CacheInfo>('lyric_cache_info')
+}
+
+/** 改了上限之后立刻按新上限收一次，返回收完的占用 */
+export function lyricCachePrune(limit: number) {
+  return call<CacheInfo>('lyric_cache_prune', { limit })
+}
+
 /* ------------------------------------------------------------- 下载歌词 */
 
 /** exe 同级 `歌词` 文件夹的绝对路径（Rust 侧会顺手建出来） */

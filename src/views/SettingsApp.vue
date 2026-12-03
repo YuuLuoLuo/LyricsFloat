@@ -5,7 +5,17 @@ import AppPicker from '../components/AppPicker.vue'
 import FontSelect from '../components/FontSelect.vue'
 import RangeNum from '../components/RangeNum.vue'
 import Collapse from '../components/Collapse.vue'
-import { settings, runtime, saveSettings, resetSettings, pullSettings } from '../core/store'
+import {
+  settings,
+  runtime,
+  saveSettings,
+  resetSettings,
+  pullSettings,
+  trackKey,
+  pickOf,
+  setPick,
+  trimPicks,
+} from '../core/store'
 import { clock } from '../core/clock'
 import { findLineIndex } from '../core/parser'
 import { initPlayer, reapplyOffset } from '../core/player'
@@ -14,6 +24,7 @@ import { ABOUT } from '../core/about'
 import type { LyricLine } from '../core/types'
 import type { PlayerInfo } from '../core/bridge'
 import type {
+  CacheInfo,
   CandidateBoard,
   ForegroundInfo,
   LyricCandidate,
@@ -41,6 +52,8 @@ import {
   splashDone,
   lyricOutDir,
   openLyricOutDir,
+  lyricCacheInfo,
+  lyricCachePrune,
   searchLyrics,
   pickLyricFolder,
   getAutostart,
@@ -356,18 +369,21 @@ function onSrcPointerUp(): void {
   commitSources()
 }
 
+/** 当前这首歌手选的是哪一条（按曲目从表里取，切回来还在） */
+const currentPick = computed(() => pickOf(runtime.trackTitle, runtime.trackArtist))
+
 /**
  * 候选里高亮哪一条：**只能有一条**，所以按下标算。
  *
- * 用户点过某条就以 `pick` 为准，否则用 Rust 标出来的 `chosen`。
- * 以前两个条件各自画一次，pick 和 chosen 指向不同候选时（点了 A、Rust 那边
+ * 用户点过某条就以手选为准，否则用 Rust 标出来的 `chosen`。
+ * 以前两个条件各自画一次，手选和 chosen 指向不同候选时（点了 A、Rust 那边
  * 这次装载还没回来，或装载失败）两行会同时亮；用 id 比也会撞 —— 同一个源
  * 返回两条同曲名同歌手的候选时 id 一模一样。按下标取第一条，绝不会亮两行。
  */
 const selIndex = computed(() => {
   const list = candList.value
-  if (settings.lyric.pick) {
-    const i = list.findIndex((c) => candidateId(c) === settings.lyric.pick)
+  if (currentPick.value) {
+    const i = list.findIndex((c) => candidateId(c) === currentPick.value)
     if (i >= 0) return i
   }
   return list.findIndex((c) => c.chosen)
@@ -400,11 +416,13 @@ const candList = computed(() => {
 
 /**
  * 词源列表的每次改动都走这里收尾：
- * 清掉"手动选的候选"（原来的源可能已经不在列表里）、锁住搜索按钮、立刻落盘。
- * 词板和设置页的播放循环每拍比对词源签名，发现变了就自己重取这首。
+ * 锁住搜索按钮、立刻落盘。词板和设置页的播放循环每拍比对词源签名，
+ * 发现变了就自己重取这首。
+ *
+ * 手选表不动：它是按曲目记的，某个源被停用/删掉不代表这条记录就作废 ——
+ * 真取不到时后端会退回自动打分，日志里留一行，用户重新点一条就覆盖掉了。
  */
 function commitSources(): void {
-  settings.lyric.pick = ''
   lockSearch()
   saveSettings()
 }
@@ -533,7 +551,7 @@ async function downloadNow(): Promise<void> {
         duration: runtime.duration,
         sources: dlSources(),
         // 用户在前面手动点过候选就下那一条，否则由后端按分数挑
-        id: settings.lyric.pick,
+        id: currentPick.value,
         nameFmt: settings.download.nameFmt,
       }),
     )
@@ -575,10 +593,14 @@ async function downloadItem(c: LyricCandidate): Promise<void> {
   }
 }
 
-/** 点一条候选就用它；再点一次取消，回到自动打分 */
+/**
+ * 点一条候选就用它，再点一次取消、回到自动打分。
+ * 记住的是"这首歌 + 这一条"，切歌、重启之后照样生效。
+ */
 function pickCandidate(c: LyricCandidate): void {
+  if (!runtime.trackTitle) return
   const id = candidateId(c)
-  settings.lyric.pick = settings.lyric.pick === id ? '' : id
+  setPick(runtime.trackTitle, runtime.trackArtist, currentPick.value === id ? '' : id)
   lockSearch()
   saveSettings()
 }
@@ -831,6 +853,41 @@ async function doClearCache(): Promise<void> {
   }
   const mb = (r.bytes / 1048576).toFixed(1)
   say(`已清除 ${r.files} 个歌词缓存（${mb} MB）`)
+  void refreshCacheInfo()
+}
+
+/* --------------------------------------------------- 歌词缓存上限与占用 */
+
+/** 缓存占用。只在打开设置页时问一次，之后改了上限或清了缓存才刷新 —— 不做实时轮询 */
+const cacheInfo = ref<CacheInfo | null>(null)
+
+async function refreshCacheInfo(): Promise<void> {
+  if (!isTauri) return
+  cacheInfo.value = await lyricCacheInfo()
+}
+
+/** 占用文案：`128 首 · 3.4 MB` */
+const cacheUsage = computed(() => {
+  const c = cacheInfo.value
+  if (!c) return '—'
+  const mb = c.bytes / 1048576
+  const size = mb >= 10 ? `${mb.toFixed(0)} MB` : `${mb.toFixed(1)} MB`
+  return `${c.files} 首 · ${size}`
+})
+
+/**
+ * 改上限：落盘后立刻让后端按新上限收一次。
+ * 收完把占用刷新一下，用户能直接看到"从 500 首压到 200 首"的结果。
+ */
+async function onCacheLimitInput(e: Event): Promise<void> {
+  const el = e.target as HTMLInputElement
+  const n = Math.max(0, Math.min(9999, Math.round(Number(el.value) || 0)))
+  el.value = String(n)
+  settings.lyric.cacheLimit = n
+  trimPicks()
+  saveSettings()
+  if (!isTauri) return
+  cacheInfo.value = await lyricCachePrune(n)
 }
 
 function toggleLocked(v: boolean) {
@@ -1294,6 +1351,8 @@ onMounted(async () => {
 
   // 输出目录在页面打开时取一次就够（exe 位置不会中途变）
   void loadOutDir()
+  // 缓存占用同理：开页面量一次，之后只在改上限/清缓存时刷
+  void refreshCacheInfo()
 
   // 上次已经下好更新、但没重启就关了设置：恢复成"立即重启"
   // 启动时的检查在设置窗口挂载之后才出结果，所以除了挂载时 take 一次，
@@ -1543,6 +1602,24 @@ onBeforeUnmount(() => {
 
               <h3>歌词缓存</h3>
               <p class="hint">搜到的歌词存在本机，同一首歌下次不再联网。清掉后重新匹配。</p>
+              <div class="row">
+                <span class="lbl">缓存上限</span>
+                <input
+                  class="num"
+                  type="number"
+                  min="0"
+                  max="9999"
+                  :value="settings.lyric.cacheLimit"
+                  @change="onCacheLimitInput"
+                />
+                <span class="val">首</span>
+              </div>
+              <div class="row">
+                <span class="lbl">当前占用</span>
+                <div class="grow muted">{{ cacheUsage }}</div>
+                <span class="val"></span>
+              </div>
+              <p class="hint">上限填 0 表示不限制，超出时先删最久没用过的那几首。缓存占用非实时更新。</p>
               <div class="danger-zone">
                 <button class="ghost" @click="doClearCache">清除歌词缓存</button>
               </div>
@@ -1703,7 +1780,9 @@ onBeforeUnmount(() => {
               </div>
               <p v-else-if="boardStale" class="hint">正在换成这首歌的搜索结果…</p>
               <p v-else class="hint">还没有搜索结果。</p>
-              <p v-if="candList.length" class="hint">点一条即可改用那份歌词。</p>
+              <p v-if="candList.length" class="hint">
+                点一条即可改用那份歌词，下次播放这首还会记着。
+              </p>
               <p v-if="lyricSource" class="hint">
                 歌词来自第三方曲库，可能存在错字、缺句或时间轴偏差；整体快了慢了可用下方「时间偏移」微调。
               </p>

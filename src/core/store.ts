@@ -151,10 +151,18 @@ export interface AppSettings {
      */
     sources: LyricSource[]
     /**
-     * 用户从搜索结果里点中的那一条，格式 `词源id|歌名|歌手`。
-     * 空串 = 不指定，用自动打分。换歌或换词源时清空。
+     * 手动选过的候选，按曲目记：key = `歌名\u0001歌手`（和 Rust 的 track_key 一致），
+     * value = `词源id|歌名|歌手`。没有记录 = 按分数自动挑。
+     *
+     * 存成"表"而不是一个格子，是因为切歌、重启之后还要能认回来。
+     * 表的大小跟随歌词缓存上限（见 cacheLimit），只留最近写入的 N 条。
      */
-    pick: string
+    picks: Record<string, string>
+    /**
+     * 歌词缓存上限（首）。0 = 不限制。超了按"最久没用过"淘汰。
+     * 设这个值只是给缓存和 picks 表定个顶，不参与播放逻辑。
+     */
+    cacheLimit: number
   }
   /** 歌词下载：只影响「下载」页存出来的文件名 */
   download: {
@@ -246,7 +254,8 @@ export const DEFAULTS: AppSettings = {
     player: '',
     pinPlayer: false,
     sources: BUILTIN_SOURCES.map((s) => ({ ...s })),
-    pick: '',
+    picks: {},
+    cacheLimit: 200,
   },
   download: { nameFmt: 'artist-title' },
   game: {
@@ -340,6 +349,10 @@ function prune(base: unknown, val: unknown): unknown {
   }
   const b = base as Record<string, unknown>
   const v = (val && typeof val === 'object' ? val : {}) as Record<string, unknown>
+  // 默认值是空对象 = 开放字典（目前只有按曲目记的手选表），键不固定，原样留下
+  if (Object.keys(b).length === 0 && !Array.isArray(val)) {
+    return JSON.parse(JSON.stringify(v))
+  }
   const out: Record<string, unknown> = {}
   for (const k of Object.keys(b)) {
     out[k] = k in v ? prune(b[k], v[k]) : JSON.parse(JSON.stringify(b[k]))
@@ -426,6 +439,22 @@ function tame(s: AppSettings): AppSettings {
     if (!list.some((x) => x.id === b.id)) list.push({ ...b })
   }
   s.lyric.sources = list
+
+  // 手选表：键是曲目身份、值是候选 id。导入的配置可能是手写的，形状不对就丢。
+  const rawPicks = (s.lyric.picks ?? {}) as Record<string, unknown>
+  const picks: Record<string, string> = {}
+  for (const [k, v] of Object.entries(rawPicks)) {
+    if (typeof v === 'string' && v.trim()) picks[k] = v
+  }
+  s.lyric.cacheLimit = Math.max(0, Math.min(9999, Math.round(Number(s.lyric.cacheLimit) || 0)))
+  // 表比上限长（老版本没上限、或用户调小了上限）就丢最早写进来的那几条。
+  // 放在 tame 里做：设置页每 900ms 会把磁盘上的那份 pull 回来，只在内存里裁一次会被它盖回去。
+  const cap = s.lyric.cacheLimit
+  if (cap > 0) {
+    const keys = Object.keys(picks)
+    for (let i = 0; i < keys.length - cap; i++) delete picks[keys[i]]
+  }
+  s.lyric.picks = picks
   return s
 }
 
@@ -440,6 +469,41 @@ function load(): AppSettings {
 }
 
 export const settings = reactive<AppSettings>(load())
+
+/**
+ * 曲目身份。必须和 Rust 的 `track_key` 完全一致（用 \u0001 分隔，
+ * 免得「A - B」这种歌名把分隔符撞出来）。
+ */
+export function trackKey(title: string, artist: string): string {
+  return `${title}\u0001${artist}`
+}
+
+/** 这首歌手动选的是哪一条；空串 = 没选，按分数自动挑 */
+export function pickOf(title: string, artist: string): string {
+  return settings.lyric.picks[trackKey(title, artist)] || ''
+}
+
+/**
+ * 手选表超出缓存上限时，丢掉最早写进来的那几条。
+ *
+ * JS 对象的字符串键按插入顺序遍历，`delete` 再赋值就等于"挪到队尾"，
+ * 所以表尾就是最近动过的。曲目身份里带 \u0001，不可能是整数键，
+ * 不用担心被引擎重排成"数字键优先"。
+ */
+export function trimPicks(): void {
+  const cap = settings.lyric.cacheLimit
+  if (cap <= 0) return
+  const keys = Object.keys(settings.lyric.picks)
+  for (let i = 0; i < keys.length - cap; i++) delete settings.lyric.picks[keys[i]]
+}
+
+/** 记住某首歌手选的候选。id 传空串 = 撤销手选，回到自动打分。 */
+export function setPick(title: string, artist: string, id: string): void {
+  const k = trackKey(title, artist)
+  delete settings.lyric.picks[k]
+  if (id) settings.lyric.picks[k] = id
+  trimPicks()
+}
 
 let saving = false
 let lastSerialized = ''

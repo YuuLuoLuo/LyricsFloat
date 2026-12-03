@@ -330,33 +330,33 @@ fn fetch_sync(
         }
     };
 
-    // 用户手动点过某一条：只用它。这一条取不到就当没有 ——
-    // 悄悄退回打分最优会让人以为"点了没生效"。
+    // 用户手动点过某一条：优先用它。这一条这次取不到（词源没了、曲库改名、
+    // 记着的是很久以前的选择）就退回自动打分 —— 记着的选择失效时宁可给份
+    // 能看的歌词，也不要让词板整个空掉。日志里留一行，便于排查"为什么不按我选的"。
     if !pick.is_empty() {
-        publish_candidates(title, artist, &sig, &cands, None, started);
-        let idx = cands.iter().position(|c| candidate_id(c) == pick)?;
-        match take_lyric(&handles[idx]) {
-            Some(r) => {
-                crate::logbuf::info(&format!(
-                    "歌词按用户选择装载：{title} - {artist} → {} / {}（{}，耗时 {}ms）",
-                    r.matched_title,
-                    r.matched_artist,
-                    r.source,
-                    t0.elapsed().as_millis()
-                ));
-                write_cache(&key, &r);
-                publish_candidates(title, artist, &sig, &cands, Some(idx), started);
-                Some(r)
-            }
-            None => {
-                crate::logbuf::warn(&format!("用户选中的候选没有有效歌词：{pick}"));
-                None
-            }
+        let hit = cands
+            .iter()
+            .position(|c| candidate_id(c) == pick)
+            .and_then(|idx| take_lyric(&handles[idx]).map(|r| (idx, r)));
+        if let Some((idx, r)) = hit {
+            crate::logbuf::info(&format!(
+                "歌词按用户选择装载：{title} - {artist} → {} / {}（{}，耗时 {}ms）",
+                r.matched_title,
+                r.matched_artist,
+                r.source,
+                t0.elapsed().as_millis()
+            ));
+            write_cache(&key, &r);
+            publish_candidates(title, artist, &sig, &cands, Some(idx), started);
+            return Some(r);
         }
-    } else {
-        publish_candidates(title, artist, &sig, &cands, None, started);
-        pick_best(&q_title, &q_artist, sources, &key, t0, started, cands, handles)
+        crate::logbuf::warn(&format!(
+            "记住的候选这次取不到，退回自动打分：{title} - {artist}（{pick}）"
+        ));
     }
+
+    publish_candidates(title, artist, &sig, &cands, None, started);
+    pick_best(&q_title, &q_artist, sources, &key, t0, started, cands, handles)
 }
 
 /// 按词源优先级挑首选：从上往下找第一个"歌名对得上"的源，取它分数最高的那条。
@@ -1438,8 +1438,29 @@ fn cache_dir() -> Option<PathBuf> {
 
 fn read_cache(key: &str) -> Option<LyricResult> {
     let path = cache_dir()?.join(format!("{key}.json"));
-    let text = fs::read_to_string(path).ok()?;
+    let text = fs::read_to_string(&path).ok()?;
+    // 命中就当"最近用过"：偶尔把文件时间推一下，缓存上限按时间淘汰时
+    // 才不会把常听的歌当成最旧的删掉。Windows 默认不更新访问时间，
+    // 所以这里自己续期，且只在这份已经放了半天以上时才写。
+    touch_cache(&path);
     serde_json::from_str(&text).ok()
+}
+
+/// 缓存文件的修改时间超过这个间隔就续期（12 小时）
+const TOUCH_AFTER: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+
+fn touch_cache(path: &std::path::Path) {
+    let Ok(meta) = fs::metadata(path) else { return };
+    let Ok(modified) = meta.modified() else { return };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) if age < TOUCH_AFTER => {}
+        _ => {
+            // 不改内容，只把时间戳挪到"现在"
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+        }
+    }
 }
 
 fn write_cache(key: &str, value: &LyricResult) {
@@ -1451,9 +1472,112 @@ fn write_cache(key: &str, value: &LyricResult) {
             let dst = dir.join(format!("{key}.json"));
             if fs::write(&tmp, text).is_ok() {
                 let _ = fs::rename(&tmp, &dst);
+                // 写完顺手按上限收一次：多出来的按时间从旧到新删
+                prune_cache();
             }
         }
     }
+}
+
+/// 缓存上限（首）。0 = 不限制。
+///
+/// 值存在 settings.json 的 `lyric.cacheLimit`。为此读一遍设置文件是划算的：
+/// 只有真的写到新歌词时才走这里，一次播放最多几次。
+fn cache_limit() -> usize {
+    crate::settings_io::read_settings()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("lyric")?.get("cacheLimit")?.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_CACHE_LIMIT)
+}
+
+/// 缓存上限的默认值：200 首
+const DEFAULT_CACHE_LIMIT: usize = 200;
+
+/// 盘点缓存目录：返回 (路径, 大小, 修改时间)，只算 `.json`
+fn cache_entries_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().map(|x| x == "json") != Some(true) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        let t = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        out.push((p, meta.len(), t));
+    }
+    out
+}
+
+fn cache_entries() -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    cache_dir().map(|d| cache_entries_in(&d)).unwrap_or_default()
+}
+
+/// 超出上限就删最旧的，返回删掉几份。上限为 0（不限）时什么都不做。
+fn prune_dir(dir: &std::path::Path, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let mut files = cache_entries_in(dir);
+    if files.len() <= limit {
+        return 0;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    let mut removed = 0usize;
+    for (p, _, _) in files.iter().take(files.len() - limit) {
+        if fs::remove_file(p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn prune_cache() {
+    let Some(dir) = cache_dir() else { return };
+    let limit = cache_limit();
+    let removed = prune_dir(&dir, limit);
+    if removed > 0 {
+        crate::logbuf::info(&format!("歌词缓存超出上限 {limit} 首，清掉最旧的 {removed} 份"));
+    }
+}
+
+/// 缓存占用（几首、多大）。设置页打开时问一次，不做实时刷新。
+#[derive(Serialize)]
+pub struct CacheInfo {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+fn cache_info() -> CacheInfo {
+    let files = cache_entries();
+    CacheInfo {
+        files: files.len(),
+        bytes: files.iter().map(|(_, n, _)| *n).sum(),
+    }
+}
+
+#[tauri::command]
+pub fn lyric_cache_info() -> CacheInfo {
+    cache_info()
+}
+
+/// 改了上限之后立刻收一次（把现有的多出来的先删掉），返回收完的占用。
+///
+/// 上限由前端直接传进来：设置落盘有 350ms 防抖，刚改完就 prune 的话
+/// 从 settings.json 读到的还是旧值，什么都不会删。
+#[tauri::command]
+pub fn lyric_cache_prune(limit: Option<usize>) -> CacheInfo {
+    if let Some(dir) = cache_dir() {
+        let cap = limit.unwrap_or_else(cache_limit);
+        let removed = prune_dir(&dir, cap);
+        if removed > 0 {
+            crate::logbuf::info(&format!("歌词缓存收到上限 {cap} 首，删掉最旧的 {removed} 份"));
+        }
+    }
+    cache_info()
 }
 
 // ---------------------------------------------------------------- 清缓存
@@ -2043,5 +2167,34 @@ mod tests {
             "又选中了蹭名条目：{}",
             cands[chosen].title
         );
+    }
+
+    /// 上限裁剪：留下最新的 N 份，旧的全删；0 = 不限，一份不动
+    #[test]
+    fn prune_keeps_newest_and_respects_zero() {
+        let dir = std::env::temp_dir().join(format!("lf-cache-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("建临时目录");
+        for i in 0..5u64 {
+            let p = dir.join(format!("{i}.json"));
+            fs::write(&p, "{}").expect("写缓存");
+            let f = fs::OpenOptions::new().write(true).open(&p).expect("打开");
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000 + i);
+            f.set_modified(t).expect("改时间");
+        }
+        // 0 = 不限制
+        assert_eq!(prune_dir(&dir, 0), 0);
+        assert_eq!(cache_entries_in(&dir).len(), 5);
+        // 收到 2 份：最旧的 0/1/2 被删，留下 3/4
+        assert_eq!(prune_dir(&dir, 2), 3);
+        let left = cache_entries_in(&dir);
+        assert_eq!(left.len(), 2);
+        assert!(!dir.join("0.json").exists());
+        assert!(!dir.join("2.json").exists());
+        assert!(dir.join("3.json").exists());
+        assert!(dir.join("4.json").exists());
+        // 再收一次没有可删的
+        assert_eq!(prune_dir(&dir, 2), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

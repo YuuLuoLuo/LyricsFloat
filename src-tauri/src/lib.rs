@@ -123,6 +123,8 @@ pub fn run() {
             lyrics::fetch_lyric,
             lyrics::last_candidates,
             lyrics::clear_lyric_cache,
+            lyrics::lyric_cache_info,
+            lyrics::lyric_cache_prune,
             lyrics::lyric_out_dir,
             lyrics::open_lyric_out_dir,
             lyrics::search_lyrics,
