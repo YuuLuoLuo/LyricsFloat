@@ -327,6 +327,18 @@ pub fn now_playing() -> Option<NowPlaying> {
     LATEST.lock().ok().and_then(|g| g.clone())
 }
 
+/// 当前曲目的身份串（`歌名\u{1}歌手`），没有在播就是空串。
+///
+/// 候选清单要靠它判断"这份结果还是不是当前这首" —— 交给前端自己比容易被
+/// 各窗口的 tick 时序坑到（设置窗慢半拍就永远显示"正在换…"）。
+pub(crate) fn current_track() -> String {
+    LATEST
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|np| format!("{}\u{1}{}", np.title, np.artist)))
+        .unwrap_or_default()
+}
+
 /// 当前曲目的封面（data URL）。取不到返回 None。
 #[tauri::command]
 pub fn now_cover() -> Option<String> {

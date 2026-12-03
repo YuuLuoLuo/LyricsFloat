@@ -88,8 +88,15 @@ export interface LyricCandidate {
 }
 
 export interface CandidateBoard {
-  /** 这份清单对应哪首（title\u0001artist），前端自己比对 */
+  /** 这份清单对应哪首（title\u0001artist） */
   track: string
+  /**
+   * 读清单那一刻正在播的那首（后端给，权威）。
+   *
+   * 别拿本窗口的 `runtime.trackTitle` 去比：设置窗慢半拍、标题差个空格都会
+   * 让界面永远停在"正在换成这首歌的搜索结果…"。`track !== current` 就是旧清单。
+   */
+  current: string
   prefer: string
   items: LyricCandidate[]
 }

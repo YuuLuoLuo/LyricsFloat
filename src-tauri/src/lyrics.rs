@@ -108,6 +108,13 @@ pub struct LyricCandidate {
 pub struct CandidateBoard {
     /// 这份清单对应的曲目（title\u{1}artist），前端比对后决定要不要显示
     pub track: String,
+    /// 读清单那一刻**正在播放**的曲目。
+    ///
+    /// 前端原来拿自己窗口里的 `runtime.trackTitle` 去和 `track` 比，只要两边
+    /// 有一边慢半拍（设置窗还没收到新 tick、或者标题里多了个空格）就会永远
+    /// 卡在"正在换成这首歌的搜索结果…"。改成由后端给出权威值：
+    /// `track != current` 就是"清单还是上一首的"，不用前端猜。
+    pub current: String,
     pub prefer: String,
     pub items: Vec<LyricCandidate>,
     /// 发起这次搜索的时刻（epoch ms）。
@@ -133,7 +140,10 @@ static LAST_SEARCH: Mutex<Option<(String, String, String, Vec<LyricCandidate>, V
 
 #[tauri::command]
 pub fn last_candidates() -> Option<CandidateBoard> {
-    LAST.lock().ok().and_then(|g| g.as_ref().cloned())
+    let mut b = LAST.lock().ok().and_then(|g| g.as_ref().cloned())?;
+    // 读的这一刻正在播的是哪首，由后端说了算（见 `CandidateBoard::current` 的注释）
+    b.current = crate::player::current_track();
+    Some(b)
 }
 
 fn now_ms() -> u64 {
@@ -198,6 +208,7 @@ fn publish_candidates(
     }
     store_board(
         CandidateBoard {
+            current: track.clone(),
             track,
             prefer: prefer.to_string(),
             items: list,

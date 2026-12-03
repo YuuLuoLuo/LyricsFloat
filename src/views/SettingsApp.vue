@@ -411,17 +411,32 @@ async function refreshBoard(): Promise<void> {
   board.value = await lastCandidates()
 }
 
+/**
+ * 同一个曲目身份比较稳一点：两边只差首尾空格/多空格/大小写时不该判成"另一首"。
+ * 真按原串比，SMTC 偶尔多吐一个空格就永远卡在"正在换成…"。
+ */
+function sameTrackKey(a: string, b: string): boolean {
+  const n = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase()
+  return n(a) === n(b)
+}
+
 /** 清单还是上一首歌的（刚切歌、搜索还没回来）。这时不能说"没有结果" */
 const boardStale = computed(() => {
   const b = board.value
-  return !!b && b.track !== `${runtime.trackTitle}\u0001${runtime.trackArtist}`
+  // 后端在 `current` 里给了"读清单时正在播的那首"，以它为准；
+  // 老版本后端没有这个字段时退回本窗口的 runtime 比对。
+  if (b && b.current) return !sameTrackKey(b.track, b.current)
+  return !!b && !sameTrackKey(b.track, `${runtime.trackTitle}\u0001${runtime.trackArtist}`)
 })
 
 /** 只显示当前这首歌的候选：Rust 那边切歌后会整份换掉清单 */
 const candList = computed(() => {
   const b = board.value
   if (!b) return []
-  if (b.track !== `${runtime.trackTitle}\u0001${runtime.trackArtist}`) return []
+  const isCurrent = b.current
+    ? sameTrackKey(b.track, b.current)
+    : sameTrackKey(b.track, `${runtime.trackTitle}\u0001${runtime.trackArtist}`)
+  if (!isCurrent) return []
   return b.items
     .filter((c) => c.score >= 30 || c.chosen)
     .slice()
@@ -1904,8 +1919,10 @@ onBeforeUnmount(() => {
                 <span class="val"></span>
               </div>
 
+              <!-- 自动 / 手动两块共用换页过渡：切过去时淡出淡入，不做高度突变 -->
+              <transition name="lk" mode="out-in">
               <!-- ------- 手动：搜索框 + 结果 ------- -->
-              <template v-if="manualUi">
+              <div v-if="manualUi" key="manual">
                 <div class="row">
                   <span class="lbl">歌名</span>
                   <input
@@ -1955,10 +1972,10 @@ onBeforeUnmount(() => {
                 </div>
                 <p v-if="mResults.length" class="hint">点一条即用这份歌词，下次播放这首还会用它。</p>
                 <p class="hint">手动匹配只影响当前这首，换到下一首会自动回到自动匹配。</p>
-              </template>
+              </div>
 
               <!-- ------- 自动：现有的候选列表 ------- -->
-              <template v-else>
+              <div v-else key="auto">
               <p v-if="runtime.searching" class="hint">正在搜索，稍等一下…</p>
 
               <div v-if="candList.length" class="candbox">
@@ -1987,7 +2004,8 @@ onBeforeUnmount(() => {
               <p v-if="lyricSource" class="hint">
                 歌词来自第三方曲库，可能存在错字、缺句或时间轴偏差；整体快了慢了可用下方「时间偏移」微调。
               </p>
-              </template>
+              </div>
+              </transition>
 
               <h3>同步</h3>
               <div class="row">
@@ -2016,7 +2034,8 @@ onBeforeUnmount(() => {
                 </button>
               </div>
 
-              <template v-if="dlMode === 'now'">
+              <transition name="lk" mode="out-in">
+              <div v-if="dlMode === 'now'" key="now">
                 <div class="row">
                   <span class="lbl">曲目</span>
                   <div class="grow muted">
@@ -2030,9 +2049,9 @@ onBeforeUnmount(() => {
                     {{ dlBusy ? '下载中…' : '下载' }}
                   </button>
                 </div>
-              </template>
+              </div>
 
-              <template v-else>
+              <div v-else key="manual">
                 <div class="row">
                   <span class="lbl">歌名</span>
                   <input
@@ -2070,7 +2089,8 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <p v-else-if="dlSearched && !dlBusy" class="hint">没有搜到合适的歌词。</p>
-              </template>
+              </div>
+              </transition>
 
               <h3>输出</h3>
               <div class="row">
