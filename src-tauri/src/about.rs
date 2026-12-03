@@ -23,7 +23,7 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.12_13";
+pub const APP_VERSION: &str = "26.12_14";
 
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -324,8 +324,8 @@ mod tests {
         assert!(!is_newer("26.11_1", "26.11_1"));
         assert!(!is_newer("26.11_1", "26.11_2"));
         assert!(is_newer("v26.12_1", "26.11_9"));
-        assert!(is_newer("27.1_1", "26.12_13"));
-        assert!(is_newer("2027.1_1", "2026.12_13"));
+        assert!(is_newer("27.1_1", "26.12_14"));
+        assert!(is_newer("2027.1_1", "2026.12_14"));
         // 点号版（exe 文件属性那种写法）和带下划线的等价
         assert!(!is_newer("26.11.2", "26.11_2"));
         // 老式语义仍然可用
@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(ver_cmp("v26.11_7", "26.11_7"), Ordering::Equal);
         // 位不够时补 0：26.11 和 26.11_0 是同一个版本
         assert_eq!(ver_cmp("26.11", "26.11_0"), Ordering::Equal);
-        assert_eq!(ver_cmp("27.1_1", "26.12_13"), Ordering::Greater);
+        assert_eq!(ver_cmp("27.1_1", "26.12_14"), Ordering::Greater);
     }
 
     /// APP_VERSION 和 Cargo.toml 的 package.version 必须对得上，

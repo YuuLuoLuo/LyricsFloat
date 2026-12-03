@@ -90,7 +90,7 @@ pub struct LyricResult {
 }
 
 /// 一条候选，给设置页的「歌词源」板块展示用。
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LyricCandidate {
     pub source: String,
     pub source_id: String,
@@ -137,6 +137,38 @@ static LAST: Mutex<Option<CandidateBoard>> = Mutex::new(None);
 /// 拿错了就是"点了没反应、直接掉回自动"。
 static LAST_SEARCH: Mutex<Option<(String, String, String, Vec<LyricCandidate>, Vec<Handle>)>> =
     Mutex::new(None);
+
+/// 正在跑的后台补全搜索：(曲目+词源+关键词, 登记时刻)。
+///
+/// 词板窗口和设置窗口**各自**会取一次词，同一首歌同一套词源于是会同时起两份补全。
+/// 快速切歌时这等于把请求量直接翻倍，网易云的搜索接口被连续打十几次之后会开始
+/// 返回空列表（实测 48ms 就回了个空，40 秒后再搜同一首又正常有 2 条）。
+/// 表现出来就是"切了几首之后，后面几首的候选永远是零条"。
+static INFLIGHT: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
+
+/// 登记一次后台搜索；已经有同一首在跑就返回 false（让它去搜，别重复请求）。
+fn inflight_claim(key: &str) -> bool {
+    let now = now_ms();
+    let Ok(mut g) = INFLIGHT.lock() else {
+        return false;
+    };
+    let list = g.get_or_insert_with(Vec::new);
+    // 兜底清理：卡住不返回（线程 panic 之类）的登记超过 30 秒就作废
+    list.retain(|(_, t)| now.saturating_sub(*t) < 30_000);
+    if list.iter().any(|(k, _)| k == key) {
+        return false;
+    }
+    list.push((key.to_string(), now));
+    true
+}
+
+fn inflight_done(key: &str) {
+    if let Ok(mut g) = INFLIGHT.lock() {
+        if let Some(list) = g.as_mut() {
+            list.retain(|(k, _)| k != key);
+        }
+    }
+}
 
 #[tauri::command]
 pub fn last_candidates() -> Option<CandidateBoard> {
@@ -330,11 +362,10 @@ fn fetch_sync(
                     }
                 }
                 _ => {
-                    publish_candidates(
-                        title,
-                        artist,
-                        &sig,
-                        &[LyricCandidate {
+                    // 上次搜到的完整清单直接铺开 —— 命中缓存本来就不该再等一轮网络。
+                    // 源限流时空手而归的那一轮会让候选只剩一条，看着就像"搜不到"。
+                    let base = read_board_cache(&key, &sig).unwrap_or_else(|| {
+                        vec![LyricCandidate {
                             source: hit.source.clone(),
                             source_id: hit.source_id.clone(),
                             title: hit.matched_title.clone(),
@@ -343,12 +374,25 @@ fn fetch_sync(
                             synced: true,
                             score: 0.0,
                             chosen: false,
-                        }],
-                        Some(0),
-                        // 单条垫底清单给最低优先级：任何真正的搜索结果都能顶掉它，
-                        // 免得"命中缓存"这一下把正在跑的完整列表挡在外面。
-                        0,
-                    );
+                        }]
+                    });
+                    // 这次实际用的是哪条：缓存里的 id / 曲名 / 歌手对得上的那一条。
+                    // 只有一条时就是它本身（哪怕 id 因为源改名对不上）。
+                    let chosen = base
+                        .iter()
+                        .position(|c| {
+                            c.source_id == hit.source_id
+                                && c.title == hit.matched_title
+                                && c.artist == hit.matched_artist
+                        })
+                        .or(if base.len() == 1 { Some(0) } else { None });
+                    let saved_n = base.len();
+                    publish_candidates(title, artist, &sig, &base, chosen, started);
+                    if saved_n > 1 {
+                        crate::logbuf::info(&format!(
+                            "命中缓存，候选清单沿用上次搜到的 {saved_n} 条"
+                        ));
+                    }
                     // 缓存只带回"当初选中的那一条"，而候选板块要的是"这次搜到了哪些"。
                     // 不补这一轮的话，凡是从缓存进来的歌候选列表永远只有一条 ——
                     // 快速切歌时尤其是这样（每首都命中缓存，于是每首都只剩一条）。
@@ -356,23 +400,62 @@ fn fetch_sync(
                     let (bt, ba) = (title.to_string(), artist.to_string());
                     let (bq, bqa) = (q_title.clone(), q_artist.clone());
                     let (bsig, btrack, bqkey) = (sig.clone(), track.clone(), qkey.clone());
+                    let bkey = key.clone();
                     let bsrc = sources.to_vec();
                     let want = (
                         hit.source_id.clone(),
                         hit.matched_title.clone(),
                         hit.matched_artist.clone(),
                     );
+                    let ifl = format!("{btrack}\u{1}{bsig}\u{1}{bqkey}");
                     std::thread::spawn(move || {
-                        let (cands, handles) = collect(&bq, &bqa, duration, &bsrc);
-                        if cands.is_empty() {
+                        // 快速连切时每首都去补一遍纯属浪费，而且会把网易云打到限流。
+                        // 等一拍，确认还停在这首歌再搜 —— 连切时只有最后留下的那首值得搜。
+                        std::thread::sleep(std::time::Duration::from_millis(450));
+                        if crate::player::current_track() != btrack {
                             return;
                         }
+                        let mut got = (Vec::new(), Vec::new());
+                        for attempt in 0..2 {
+                            // 两个窗口各取一次词 = 两份完全一样的补全，留一份就够
+                            if !inflight_claim(&ifl) {
+                                return;
+                            }
+                            got = collect(&bq, &bqa, duration, &bsrc);
+                            inflight_done(&ifl);
+                            if !got.0.is_empty() {
+                                break;
+                            }
+                            if attempt == 1 {
+                                // 空结果也要留一行：之前静默 return，日志里看不到任何痕迹，
+                                // "候选一直是零条"根本没法查。
+                                crate::logbuf::info(&format!(
+                                    "缓存命中后补全候选清单：{bt} - {ba}（0 条，重试后仍没搜到）"
+                                ));
+                                return;
+                            }
+                            // 一次全是空，多半是短时间请求太多被源限流了。等一拍再试一次，
+                            // 这会儿前面几首的补全也都跑完了，不用跟它们抢。
+                            std::thread::sleep(std::time::Duration::from_millis(1800));
+                            if crate::player::current_track() != btrack {
+                                return;
+                            }
+                        }
+                        let (cands, handles) = got;
                         let chosen = cands.iter().position(|c| {
                             c.source_id == want.0 && c.title == want.1 && c.artist == want.2
                         });
                         if let Ok(mut g) = LAST_SEARCH.lock() {
-                            *g = Some((btrack, bsig.clone(), bqkey, cands.clone(), handles));
+                            *g = Some((
+                                btrack,
+                                bsig.clone(),
+                                bqkey,
+                                cands.clone(),
+                                handles,
+                            ));
                         }
+                        // 存一份完整清单：下次切回这首（哪怕网络抽风）也能立刻铺开
+                        write_board_cache(&bkey, &bsig, &cands);
                         publish_candidates(&bt, &ba, &bsig, &cands, chosen, started);
                         crate::logbuf::info(&format!(
                             "缓存命中后补全候选清单：{bt} - {ba}（{} 条）",
@@ -537,6 +620,8 @@ fn pick_best(
             ));
             write_cache(key, &r);
             let sig = source_sig(sources);
+            // 记下这次搜到的完整清单：下次命中缓存不用再联网也能铺开候选
+            write_board_cache(key, &sig, &cands);
             publish_candidates(title, artist, &sig, &cands, Some(idx), started);
             return Some(r);
         }
@@ -826,6 +911,9 @@ struct NeSong {
     name: String,
     #[serde(default)]
     duration: f64,
+    /// cloudsearch 接口里时长叫 `dt`，单位毫秒
+    #[serde(default)]
+    dt: f64,
     #[serde(default)]
     artists: Vec<NeArtist>,
     #[serde(default)]
@@ -850,23 +938,50 @@ struct NeText {
     lyric: String,
 }
 
+/// 打一次搜索请求。返回 None = 这次没成功（网络 / 被限流 / 解析失败），
+/// 空 Vec = 服务端明确说没有结果 —— 两者必须分开，否则限流会被当成"搜不到"。
+fn netease_search(url: &str) -> Option<Vec<NeSong>> {
+    let body = http_get(url, Some("https://music.163.com/"))?;
+    let raw: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let code = raw.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+    if code != 200 {
+        crate::logbuf::warn(&format!(
+            "网易云搜索 code={code}：{}",
+            raw.get("msg").and_then(|m| m.as_str()).unwrap_or("无说明")
+        ));
+        return None;
+    }
+    let parsed: NeSearch = serde_json::from_value(raw).ok()?;
+    Some(parsed.result.and_then(|r| r.songs).unwrap_or_default())
+}
+
+/// 搜索歌曲，新旧两个接口依次试。
+///
+/// `/api/search/get/web` 只要被高频调用就开始整体返回
+/// `{"code":405,"msg":"操作频繁，请稍候再试"}`，而且限流窗口能持续十几分钟：
+/// 快速切歌时正好把它打满，表现就是"这首怎么都搜不到，手动搜也一样"。
+/// `cloudsearch/pc` 是网易云网页端自己用的那个，配额宽松得多 ——
+/// 实测同一个词前者 405、后者正常返回 20 条。
+fn netease_songs(q: &str) -> Vec<NeSong> {
+    let cloud = format!("https://music.163.com/api/cloudsearch/pc?s={q}&type=1&offset=0&limit=20");
+    if let Some(songs) = netease_search(&cloud) {
+        return songs;
+    }
+    let legacy = format!("https://music.163.com/api/search/get?s={q}&type=1&offset=0&limit=20");
+    netease_search(&legacy).unwrap_or_default()
+}
+
 fn netease_candidates(
     title: &str,
     artist: &str,
     duration: f64,
 ) -> Vec<(LyricCandidate, Handle)> {
     let q = encode(&format!("{title} {artist}"));
-    let search_url =
-        format!("https://music.163.com/api/search/get/web?s={q}&type=1&offset=0&limit=20");
-    let Some(body) = http_get(&search_url, Some("https://music.163.com/")) else {
+    let songs = netease_songs(&q);
+    if songs.is_empty() {
+        crate::logbuf::info(&format!("网易云搜索没有结果：{title} - {artist}"));
         return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<NeSearch>(&body) else {
-        return Vec::new();
-    };
-    let Some(songs) = parsed.result.and_then(|r| r.songs) else {
-        return Vec::new();
-    };
+    }
 
     songs
         .iter()
@@ -877,7 +992,12 @@ fn netease_candidates(
                 .map(|a| a.name.clone())
                 .collect::<Vec<_>>()
                 .join("/");
-            let dur = s.duration / 1000.0;
+            // 老接口给 duration（秒），cloudsearch 给 dt（毫秒）
+            let dur = if s.duration > 0.0 {
+                s.duration
+            } else {
+                s.dt / 1000.0
+            };
             // 网易云的搜索接口不告诉我们"这首歌有没有歌词"，先按有处理：
             // 真取不到时 sanitize 会拒，take_lyric 再退下一条。
             let score = unified_score(title, artist, duration, &s.name, &joined, dur, true);
@@ -1562,6 +1682,52 @@ fn write_cache(key: &str, value: &LyricResult) {
     }
 }
 
+/// 跟歌词缓存放在一起的"上次搜到的候选清单"。
+///
+/// 只存歌词的话，命中缓存时手上只有一个"当初选中的那一条"，想画出候选列表
+/// 就得再联网搜一遍。快速切歌时每首都这么干，源那边很快就开始回空，
+/// 于是候选列表"只有一条 / 一条都没有"——而明明手动搜同一首是有结果的。
+/// 把清单一起存下来，命中缓存就能立刻原样铺开，联网只用来刷新。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedBoard {
+    /// 这份清单是按哪套词源搜出来的。改了顺序或启停就是另一种问题，不能拿来用。
+    prefer: String,
+    items: Vec<LyricCandidate>,
+}
+
+fn board_cache_path(key: &str) -> Option<std::path::PathBuf> {
+    let dir = cache_dir()?.join("cand");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{key}.json")))
+}
+
+fn write_board_cache(key: &str, prefer: &str, items: &[LyricCandidate]) {
+    if items.is_empty() {
+        return;
+    }
+    let Some(path) = board_cache_path(key) else { return };
+    let payload = CachedBoard {
+        prefer: prefer.to_string(),
+        items: items.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn read_board_cache(key: &str, prefer: &str) -> Option<Vec<LyricCandidate>> {
+    let path = board_cache_path(key)?;
+    let text = fs::read_to_string(&path).ok()?;
+    let got: CachedBoard = serde_json::from_str(&text).ok()?;
+    if got.prefer != prefer || got.items.is_empty() {
+        return None;
+    }
+    Some(got.items)
+}
+
 /// 缓存上限（首）。0 = 不限制。
 ///
 /// 值存在 settings.json 的 `lyric.cacheLimit`。为此读一遍设置文件是划算的：
@@ -1613,6 +1779,10 @@ fn prune_dir(dir: &std::path::Path, limit: usize) -> usize {
     for (p, _, _) in files.iter().take(files.len() - limit) {
         if fs::remove_file(p).is_ok() {
             removed += 1;
+            // 候选清单跟着歌词一起淘汰，否则子目录会越堆越多
+            if let Some(stem) = p.file_stem() {
+                let _ = fs::remove_file(dir.join("cand").join(stem).with_extension("json"));
+            }
         }
     }
     removed
@@ -1690,6 +1860,16 @@ pub fn clear_lyric_cache() -> CacheClearResult {
     };
     for e in entries.flatten() {
         let p = e.path();
+        if p.is_dir() {
+            // 候选清单子目录：跟着歌词一起清掉，不单独计数
+            if let Ok(inner) = fs::read_dir(&p) {
+                for f in inner.flatten() {
+                    let _ = fs::remove_file(f.path());
+                }
+            }
+            let _ = fs::remove_dir(&p);
+            continue;
+        }
         let is_cache = p
             .extension()
             .map(|x| x == "json" || x == "tmp")
@@ -1760,8 +1940,9 @@ pub async fn search_lyrics(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let (cands, handles) = collect(&t, &a, duration, &sources);
+        let sig = source_sig(&sources);
         if let Ok(mut g) = DL_SEARCH.lock() {
-            *g = Some((track_key(&t, &a), source_sig(&sources), cands.clone(), handles));
+            *g = Some((track_key(&t, &a), sig.clone(), cands.clone(), handles));
         }
         let mut out: Vec<LyricCandidate> = cands
             .into_iter()
@@ -1773,6 +1954,9 @@ pub async fn search_lyrics(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         out.truncate(12);
+        // 这一批也存到「自动模式」的 key 下：用户多半是自动搜不到才来手动搜的，
+        // 存下来之后下次自动取词命中缓存就能直接铺开候选，不用再赌网络。
+        write_board_cache(&cache_key(&t, &a, &sig, ""), &sig, &out);
         out
     })
     .await
@@ -1989,6 +2173,25 @@ mod tests {
         None
     }
 
+    /// cloudsearch 的字段名和老接口不一样：时长叫 `dt`（毫秒）、歌手在 `ar` 里。
+    /// 解析错了的表现是"搜到了但候选全空"，且悄无声息 —— 值得钉住。
+    #[test]
+    fn parses_both_search_payloads() {
+        let body = r#"{"code":200,"result":{"songs":[
+            {"id":1,"name":"晴天","ar":[{"name":"周杰伦"}],"dt":269000},
+            {"id":2,"name":"晴天 (伴奏)","artists":[{"name":"周杰伦"}],"duration":268.5}
+        ]}}"#;
+        let parsed: NeSearch = serde_json::from_str(body).unwrap();
+        let songs = parsed.result.unwrap().songs.unwrap();
+        assert_eq!(songs.len(), 2);
+        // 新接口：artists 空、走 ar；时长只有 dt
+        assert!(songs[0].artists.is_empty());
+        assert_eq!(songs[0].ar[0].name, "周杰伦");
+        assert!((songs[0].dt / 1000.0 - 269.0).abs() < 0.01);
+        // 老接口：duration 是秒
+        assert!((songs[1].duration - 268.5).abs() < 0.01);
+    }
+
     #[test]
     fn netease_live() {
         let h = best_of(netease_candidates("晴天", "周杰伦", 269.0)).expect("网易云没有返回歌词");
@@ -2090,6 +2293,37 @@ mod tests {
             score,
             chosen: false,
         }
+    }
+
+    /// 换歌时"缓存只带回一条"的垫底清单要能立刻顶掉上一首的清单。
+    ///
+    /// 以前这条用 at=0 当"最低优先级"，结果被上一首正常的毫秒级 at 挡掉：
+    /// LAST 里一直挂着上一首的 track，前端比对不上就一直显示
+    /// 「正在换成这首歌的搜索结果…」——而歌词其实早就装好了。
+    #[test]
+    fn cache_fallback_board_replaces_previous_track() {
+        // 用极大的时刻：其它测试（联网那几条）也会往这同一份全局清单里写，
+        // 用真实毫秒数会被它们穿插进来越搞越乱，抬到 MAX 附近就只有这份能生效。
+        const T0: u64 = u64::MAX - 100;
+        if let Ok(mut g) = LAST.lock() {
+            *g = None;
+        }
+        publish_candidates("上一首", "某人", "sig", &[fake("src", 1.0)], Some(0), T0);
+
+        publish_candidates("予明日的叶笺", "HOYO-MiX", "sig", &[fake("src", 1.0)], Some(0), T0 + 50);
+        let got = last_candidates().expect("换歌后的单条清单应当生效");
+        assert_eq!(got.track, track_key("予明日的叶笺", "HOYO-MiX"));
+        assert_eq!(got.items.len(), 1);
+        assert!(got.items[0].chosen);
+
+        // 上一首那条更早发起、晚回来的搜索结果，不许把新歌顶掉
+        publish_candidates("上一首", "某人", "sig", &[fake("src", 1.0)], Some(0), T0 + 20);
+        let got = last_candidates().unwrap();
+        assert_eq!(
+            got.track,
+            track_key("予明日的叶笺", "HOYO-MiX"),
+            "过早发起的结果不该覆盖换歌后的清单"
+        );
     }
 
     /// 用户把本地文件夹拖到第一位，就该用本地那份 —— 哪怕网易云因为有时长加分更高
