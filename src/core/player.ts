@@ -166,6 +166,8 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   negStreak = 0
   moveStreak = 0
   pausedBase = Number.NaN
+  // 换歌时上一条命令的乐观值作废，交给新歌自己的采样
+  assumed = null
   const token = ++loadToken
 
   runtime.trackTitle = np.title
@@ -319,6 +321,25 @@ let lastAdvanceAt = 0
 let negStreak = 0
 /** 播放器报 Paused、进度却还在往前走的次数（见 applyTick 里的误报判断） */
 let moveStreak = 0
+
+/** 上一拍认定的"在不在播"，用来捕捉「暂停 → 播放」这一拍（要重置外推基准） */
+let prevPlaying = false
+
+/**
+ * 媒体命令成功后的乐观状态（到期时间戳）。
+ *
+ * 命令返回 true 只代表播放器接受了，不代表它已经刷新 SMTC 状态 —— 网易云实测
+ * 能拖到 10 秒。这期间按命令结果先画（图标、时钟、词板显隐都跟着走），
+ * 到期或真实状态追上了就自动交还。只在用户手点按钮后设置，不参与自动推断。
+ */
+let assumed: { playing: boolean; until: number } | null = null
+/** 乐观窗口：够覆盖滞后最狠的那批播放器，又不至于让"其实没播"一直骗着自己 */
+const ASSUME_MS = 4000
+
+/** 媒体命令成功后由按钮调用：先按"已经切过去了"显示，等真值追上 */
+export function assumePlaying(on: boolean): void {
+  assumed = { playing: on, until: performance.now() + ASSUME_MS }
+}
 /** 暂停期间上一次报上来的位置，用来分辨"重复采样"和"用户拖了进度条" */
 let pausedBase = Number.NaN
 /**
@@ -405,7 +426,36 @@ function applyTick(np: NowPlaying): void {
   // 现在直接信播放器的暂停状态；只有那种播放中也报 Paused 的播放器
   // （位置却一直在前进）才在连续两次前进后重新认定在播。
   const misreport = !np.playing && moveStreak >= 2 && now - lastAdvanceAt < 2000
-  const playing = np.playing || misreport
+  let playing = np.playing || misreport
+
+  // 媒体命令刚发成功：先按命令结果走，别干等播放器回报。
+  //
+  // 有的播放器（网易云）接受 TryTogglePlayPauseAsync 后要 10 秒才刷新 SMTC 的
+  // PlaybackStatus，这期间它其实已经在放了。只信上报的话，图标弹回暂停、
+  // 词板也跟着停，用户以为"点了没反应"。窗口到期或上报追上就交还给真实值。
+  if (assumed) {
+    if (now >= assumed.until || np.playing === assumed.playing) {
+      assumed = null
+    } else {
+      playing = assumed.playing
+    }
+  }
+
+  // 从暂停恢复：**必须重置外推基准**。
+  //
+  // 暂停期间 raw 一直不变，`rawChangedAt` 就停在上次进度跳变的时刻。一恢复播放，
+  // `now - rawChangedAt` 是整段暂停的时长，位置会被直接推到片尾（落在"尾奏"区间，
+  // 一句都不画），等播放器真刷新 timeline 再猛地跳回来 —— 表现就是
+  // "点了播放歌词不显示 / 对不上"。恢复这一拍从"现在"重新起算才对。
+  if (playing && !prevPlaying) {
+    lastRawMs = rawMs
+    rawChangedAt = now
+    lastAdvanceAt = now
+    pausedBase = Number.NaN
+    negStreak = 0
+  }
+  prevPlaying = playing
+
   const posMs = playing ? rawMs + (now - rawChangedAt) : rawMs
 
   // 先定"在不在播"，再校准：顺序反过来时，播放器误报 Paused 会让
@@ -433,7 +483,10 @@ function applyTick(np: NowPlaying): void {
     negStreak = 0
   }
 
-  runtime.playing = np.playing
+  // 这里写"有效状态"（含暂停误报与命令乐观值），不是原始上报：
+  // 图标、词板显隐、暂停自动隐藏都读它，读原始值就会在播放器回报慢时集体装死。
+  // 位置 `runtime.position` 仍然保持播放器原值，设置页靠它和时钟两个读数定位问题。
+  runtime.playing = playing
   runtime.position = np.position
   runtime.duration = np.duration
 }
@@ -487,6 +540,8 @@ export async function initPlayer(): Promise<() => void> {
       negStreak = 0
       moveStreak = 0
       pausedBase = Number.NaN
+      prevPlaying = false
+      assumed = null
       clock.setPlaying(false)
       runtime.doc = null
       runtime.playing = false

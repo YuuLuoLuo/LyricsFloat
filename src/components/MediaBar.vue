@@ -8,6 +8,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { runtime } from '../core/store'
 import { mediaNext, mediaPrev, mediaToggle } from '../core/bridge'
+import { assumePlaying } from '../core/player'
 
 /** 按钮底色。由 Board.vue 算好传进来（默认暗色，或跟随封面取色） */
 const props = defineProps<{
@@ -57,13 +58,18 @@ watch(
 async function toggle(): Promise<void> {
   // 上一次还没落地就忽略连点，否则会连发两次把播放器切回原样
   if (optimistic.value !== null) return
-  optimistic.value = !runtime.playing
+  const want = !runtime.playing
+  optimistic.value = want
   const ok = await mediaToggle()
   if (!ok) {
     optimistic.value = null
     clearHold()
     return
   }
+  // 命令成功 = 播放器已收下，但它的 SMTC 状态可能十几秒后才更新。
+  // 交给播放器那层先按"切过去了"走（图标、时钟、词板显隐都跟着），
+  // 真值追上或 4 秒到期自动交还 —— 只靠这里 2 秒的兜底会让整块界面干等。
+  assumePlaying(want)
   clearHold()
   // 兜底：万一真实状态一直没变（播放器不回报），2 秒后回到真实值
   holdTimer = window.setTimeout(() => {
