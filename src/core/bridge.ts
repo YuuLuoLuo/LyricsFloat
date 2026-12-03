@@ -535,9 +535,12 @@ export async function setBoardAlpha(alpha: number): Promise<void> {
 
 /* --------------------------------------------------------------- 媒体控制 */
 
-/** 播放 / 暂停。返回播放器是否真的接受了这次操作 */
-export async function mediaToggle(): Promise<boolean> {
-  return (await call<boolean>('media_toggle')) ?? false
+/**
+ * 播放 / 暂停。按**目标状态**发命令（不是 toggle）：播放器自己缓存的播放状态
+ * 可能和实际脱节，toggle 会按错误缓存取反、返回成功却什么也没做。
+ */
+export async function mediaSet(playing: boolean): Promise<boolean> {
+  return (await call<boolean>('media_set', { playing })) ?? false
 }
 
 export async function mediaNext(): Promise<boolean> {

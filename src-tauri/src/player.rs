@@ -455,16 +455,27 @@ where
     ok
 }
 
-/// 播放 / 暂停切换
+/// 播放 / 暂停：按**目标状态**发命令，不走 `TryTogglePlayPauseAsync`。
+///
+/// toggle 是让播放器按它**自己缓存的**播放状态去取反。网易云的缓存会和实际状态
+/// 脱节（缓存说在放、其实停着）：这时点我们的「播放」，它算出来"该暂停"，
+/// 于是发了个暂停 —— 返回 true，但一点动静都没有。用户看到的就是
+/// 「按了播放没反应、图标来回闪」，重启网易云才好。
+///
+/// `TryPlayAsync` / `TryPauseAsync` 是幂等的：已经在放时再发一次 play 什么都不做，
+/// 不会像 toggle 那样把状态越切越乱。
 #[tauri::command]
-pub async fn media_toggle() -> bool {
-    run_ctl("toggle", || {
+pub async fn media_set(playing: bool) -> bool {
+    run_ctl(if playing { "play" } else { "pause" }, move || {
         #[cfg(windows)]
         {
             with_session(|s| {
-                s.TryTogglePlayPauseAsync()
-                    .and_then(|op| op.get())
-                    .unwrap_or(false)
+                let op = if playing {
+                    s.TryPlayAsync()
+                } else {
+                    s.TryPauseAsync()
+                };
+                op.and_then(|o| o.get()).unwrap_or(false)
             })
         }
         #[cfg(not(windows))]

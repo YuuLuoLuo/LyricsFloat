@@ -340,6 +340,17 @@ const ASSUME_MS = 4000
 export function assumePlaying(on: boolean): void {
   assumed = { playing: on, until: performance.now() + ASSUME_MS }
 }
+
+/**
+ * 播放器**自己上报**的在播状态（不含误报判定与命令乐观值）。
+ *
+ * 按钮用它判断"命令发出去这么久，播放器还是不认账" —— 这时补发一次显式的
+ * play/pause（幂等），对付那种缓存状态卡住、把命令吞掉的播放器。
+ */
+export function reportedPlaying(): boolean {
+  return lastReportedPlaying
+}
+let lastReportedPlaying = false
 /** 暂停期间上一次报上来的位置，用来分辨"重复采样"和"用户拖了进度条" */
 let pausedBase = Number.NaN
 /**
@@ -426,6 +437,7 @@ function applyTick(np: NowPlaying): void {
   // 现在直接信播放器的暂停状态；只有那种播放中也报 Paused 的播放器
   // （位置却一直在前进）才在连续两次前进后重新认定在播。
   const misreport = !np.playing && moveStreak >= 2 && now - lastAdvanceAt < 2000
+  lastReportedPlaying = np.playing
   let playing = np.playing || misreport
 
   // 媒体命令刚发成功：先按命令结果走，别干等播放器回报。

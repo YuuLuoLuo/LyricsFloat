@@ -7,8 +7,8 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { runtime } from '../core/store'
-import { mediaNext, mediaPrev, mediaToggle } from '../core/bridge'
-import { assumePlaying } from '../core/player'
+import { mediaNext, mediaPrev, mediaSet } from '../core/bridge'
+import { assumePlaying, reportedPlaying } from '../core/player'
 
 /** 按钮底色。由 Board.vue 算好传进来（默认暗色，或跟随封面取色） */
 const props = defineProps<{
@@ -28,18 +28,27 @@ function next(): void {
 /**
  * 乐观状态：点下去先按"已经切了"画图标。
  *
- * SMTC 的 TryTogglePlayPauseAsync 要等播放器回话才算完（网易云这类常在 0.5~1 秒），
- * 而且等待期间我们那条 250ms 的采样也会被同一个会话对象挡住 —— 干等真实状态
- * 的话，按钮要过一秒才变，看着就像"没点上"。这里先翻转，真实状态回来后对齐。
+ * 命令返回 true 只代表播放器收下了，它刷新 SMTC 状态可能要好几秒（网易云实测能到 10 秒），
+ * 干等真实状态的话按钮会弹回去再弹回来 —— 用户看到的就是"图标来回闪"。
  */
 const optimistic = ref<boolean | null>(null)
 const shownPlaying = computed(() => optimistic.value ?? runtime.playing)
 let holdTimer: number | null = null
+let retryTimer: number | null = null
+/** 连点/重试的世代号：旧的重试回调不许再发命令 */
+let seq = 0
 
 function clearHold(): void {
   if (holdTimer) {
     clearTimeout(holdTimer)
     holdTimer = null
+  }
+}
+
+function clearRetry(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer)
+    retryTimer = null
   }
 }
 
@@ -60,7 +69,7 @@ async function toggle(): Promise<void> {
   if (optimistic.value !== null) return
   const want = !runtime.playing
   optimistic.value = want
-  const ok = await mediaToggle()
+  const ok = await mediaSet(want)
   if (!ok) {
     optimistic.value = null
     clearHold()
@@ -76,9 +85,23 @@ async function toggle(): Promise<void> {
     optimistic.value = null
     holdTimer = null
   }, 2000)
+  // 命令发出去 2.5 秒，播放器还是说自己没变 —— 多半是它的缓存状态卡住了，
+  // 把命令吞了。补发一次显式的 play/pause（幂等，不会越切越乱）。
+  const my = ++seq
+  retryTimer = window.setTimeout(() => {
+    retryTimer = null
+    if (my !== seq) return
+    if (reportedPlaying() !== want) {
+      void mediaSet(want)
+      assumePlaying(want)
+    }
+  }, 2500)
 }
 
-onBeforeUnmount(clearHold)
+onBeforeUnmount(() => {
+  clearHold()
+  clearRetry()
+})
 </script>
 
 <template>

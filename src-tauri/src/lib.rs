@@ -134,7 +134,7 @@ pub fn run() {
             player::now_cover,
             player::list_players,
             player::set_player_pref,
-            player::media_toggle,
+            player::media_set,
             player::media_next,
             player::media_prev,
             player::media_seek,
