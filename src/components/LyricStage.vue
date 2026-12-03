@@ -148,40 +148,65 @@ watch(
 )
 
 /**
- * 单行占位高度。
+ * 一行（单行文本 + 可选译文）的标准占位高度。
  *
  * 开翻译时每一行下面还挂着译文，按纯歌词的行距排会挤在一起，放大一档。
  * 旋转样式刻意压紧行距：上下句要"叠"在当前句下面才像指针扫过；
  * 此时若还开着翻译，每一格都是「原文 + 译文」两块，压太紧会互相盖住，
  * 所以收缩幅度比纯歌词小一点。
  */
-const unitH = computed(() => {
+const baseH = computed(() => {
   // 行高按「自适应缩完之后」的字号算：字号开到很大时每句都会被缩小，
   // 若还按原始字号排行距，两句之间就空出一大片。
   // 下限仍是用户设的行距，正常字号下排版不变。
   const lh = Math.max(1, a.value.lineHeight, denseSize.value * 1.25)
   const trans = showTrans.value ? 1.5 : 1
   const tight = rotateOn.value ? (showTrans.value ? 0.86 : 0.78) : 1
-  // 换行模式：这一格得装下折出来的所有行，否则会跟上下行叠在一起
-  const extra = wrapOn.value ? (maxWrap.value - 1) * denseSize.value * 1.25 : 0
-  return (lh + extra) * trans * tight
+  return lh * trans * tight
 })
 
-/**
- * 行数完全由高度决定：能塞几行就显示几行。
- * 用户调词板高度就是在调"看得见几句" —— 高度压到只放得下一句，
- * 就是旧版的「单行聚焦」，不需要再单独选行数。
- */
-const capacity = computed(() => {
-  const u = Math.max(1, unitH.value)
-  return Math.max(1, Math.floor(stageHeight.value / u))
+/** 当前句折成几行（只有换行模式下会 > 1） */
+const curWrapN = computed(() => {
+  if (!wrapOn.value) return 1
+  const i = cur.value
+  const line = i >= 0 && i < props.lines.length ? props.lines[i] : null
+  if (!line) return 1
+  // 当前句会被放大 currentScale，排版宽度要跟着收窄（见 wrapCount）
+  return wrapCount(
+    line.text || '♪',
+    a.value.fontSize,
+    a.value.fontWeight,
+    Math.max(1, a.value.currentScale),
+  )
 })
 
+/** 当前句的占位高度（折几行就占几倍） */
+const curH = computed(() => baseH.value * curWrapN.value)
+
 /**
- * 单行实际占位。高度不够时按实际空间压缩行距 ——
- * 宁可挤一点，也不要让上下两边各切掉半行。
+ * 第 i 行占多高。
+ *
+ * **只有当前句会变高**：换行是为了"这一句看得全"，上下句只要还在就够了。
+ * 早先按"全篇最多折几行"给每行都留高度，结果一句长词就把整屏撑成一行，
+ * 上下句全被挤出词板 —— 那正是"只剩单行显示"的来源。
  */
-const rowH = computed(() => Math.min(unitH.value, stageHeight.value / capacity.value))
+function rowHeight(i: number): number {
+  return hasCur.value && i === cur.value ? curH.value : baseH.value
+}
+
+/**
+ * 第 i 行的上沿（相对轨道原点）。
+ *
+ * 行高不再统一（当前句可能折成多行），位置只能按前缀和算：
+ * 当前句之前每行 baseH，当前句 curH，之后继续 baseH。
+ */
+function rowTop(i: number): number {
+  const c = cur.value
+  const h = baseH.value
+  // 前奏（-1）/尾奏（n）：当前格是空的，按普通行距推，正中那格自然空出来
+  if (!hasCur.value || i <= c) return i * h
+  return c * h + curH.value + (i - c - 1) * h
+}
 
 /**
  * 可见区间：以当前句为锚点。
@@ -195,7 +220,7 @@ const rowH = computed(() => Math.min(unitH.value, stageHeight.value / capacity.v
 const range = computed(() => {
   const total = props.lines.length
   const i = cur.value
-  const per = Math.max(1, rowH.value)
+  const per = Math.max(1, baseH.value)
   const down = Math.ceil(stageHeight.value / per) + 1
   const up =
     a.value.vAlign === 'top' ? 1 : Math.ceil(stageHeight.value / 2 / per) + 1
@@ -212,16 +237,17 @@ const rows = computed(() =>
 const railY = computed(() => {
   // 这里故意用未夹紧的 cur：前奏是 -1、尾奏是 n，
   // 轨道会多滚一行，正好把"当前格"让空。
-  const i = cur.value
-  const per = rowH.value
+  const c = cur.value
+  const per = baseH.value
+  const hCur = hasCur.value ? curH.value : per
   if (a.value.vAlign === 'top') {
     // 贴顶：当前句压在窗口上沿，唱过的句子滚出可视区，下面全是还没唱的。
     // 留一点余量，免得放大后的当前句被上沿切掉。
     const pad = Math.max(0, (per * (Math.max(1, a.value.currentScale) - 1)) / 2) + 2
-    return pad - i * per
+    return pad - rowTop(c)
   }
   // 居中：当前句永远压在窗口正中，上面是被唱过的，下面是还没唱的
-  return (stageHeight.value - per) / 2 - i * per
+  return stageHeight.value / 2 - (rowTop(c) + hCur / 2)
 })
 
 /** 每行的缩放/模糊/透明度。文本布局也要用这个 scale，所以抽出来复用 */
@@ -289,16 +315,18 @@ function scaleOrigin(): string {
 
 function lineStyle(index: number) {
   const look = rowLook(index)
+  const h = rowHeight(index)
+  const relTop = rowTop(index)
   // 只露半个字的行会在窗口边缘拖出一条模糊的亮边（看着就像一条白色虚线）。
   // 干脆整行不画：这些行本来就是淡出/模糊的上下文，少一行没有观感损失。
-  const top = index * rowH.value + railY.value
+  const top = relTop + railY.value
   // 窗口矮到连一整行都放不下时不做这个裁决，否则整块会空白
-  if (stageHeight.value >= rowH.value && (top < -0.5 || top + rowH.value > stageHeight.value + 0.5)) {
+  if (stageHeight.value >= h && (top < -0.5 || top + h > stageHeight.value + 0.5)) {
     look.visible = false
   }
   return {
-    top: `${index * rowH.value}px`,
-    height: `${rowH.value}px`,
+    top: `${relTop}px`,
+    height: `${h}px`,
     transformOrigin: scaleOrigin(),
     transform:
       look.rotate !== 0
@@ -380,31 +408,21 @@ const denseSize = computed(() => {
   return max > 0 ? max : base
 })
 
-/** 这一句折成几行（只在换行模式下有实际意义） */
-function wrapCount(text: string, size: number, weight: number): number {
+/**
+ * 这一句折成几行（只在换行模式下有实际意义）。
+ *
+ * `scale` 是这一行最终会被 transform 放大的倍数：放大后的文字会往两边撑，
+ * 所以排版宽度要按「可用宽度 ÷ 缩放」算，否则折出来的两行放大后又溢出窗口，
+ * 行首那几个词就被裁掉了（"前面几个词语被挤出词板"）。
+ */
+function wrapCount(text: string, size: number, weight: number, scale = 1): number {
   if (!ctx || !text) return 1
-  const avail = stageWidth.value - H_PAD * 2
+  const avail = (stageWidth.value - H_PAD * 2) / Math.max(0.5, scale)
   if (avail <= 0) return 1
   ctx.font = `${weight} ${size}px ${fontStack()}`
   const w = ctx.measureText(text).width * 1.01 * 1.02
-  return Math.min(4, Math.max(1, Math.ceil(w / avail)))
+  return Math.min(6, Math.max(1, Math.ceil(w / avail)))
 }
-
-/**
- * 全篇最多折几行。行距要按它留高度 —— 每行都留同样的高度，
- * 换行时就不会出现"某一句突然把下面几句顶下去"的跳动。
- */
-const maxWrap = computed(() => {
-  if (!wrapOn.value) return 1
-  const size = a.value.fontSize
-  const weight = a.value.fontWeight
-  let m = 1
-  for (const l of props.lines) {
-    const n = wrapCount(l.text || '♪', size, weight)
-    if (n > m) m = n
-  }
-  return m
-})
 
 /**
  * 这句最终要缩到多少。返回 1 表示不用缩。
@@ -415,7 +433,10 @@ const maxWrap = computed(() => {
 function fitRatio(text: string, size: number, weight: number, scale: number): number {
   const rw = fitWidth(text, size, weight, scale)
   if (!a.value.autoFit || !ctx) return rw
-  const availH = Math.max(1, rowH.value) / Math.max(0.5, scale)
+  // 旋转样式的行距是**刻意压紧**的（上下句要叠在当前句后面才像指针扫过），
+  // 行盒本来就不该拿来限制字号 —— 否则同一个字号在旋转下会明显小一圈。
+  if (rotateOn.value) return rw
+  const availH = Math.max(1, baseH.value) / Math.max(0.5, scale)
   // 开翻译时这一格里还有译文那一行
   const blockH = size * rw * 1.25 * (showTrans.value ? 1.55 : 1)
   if (blockH <= availH) return rw
@@ -499,12 +520,28 @@ function textStyle(index: number) {
     )
   }
 
+  // 换行模式下给文字一个「按缩放收窄过」的宽度上限：
+  // 排版宽度是缩放前的，放大 1.1 倍就会往两边各多出 5%，行首那几个字会被
+  // 窗口裁掉（"前面几个词语被挤出词板"）。限制宽度 + 按对齐贴边，
+  // 放大后正好落在可见区域内。
+  const narrow =
+    wrapOn.value && stageWidth.value > 0
+      ? Math.max(80, (stageWidth.value - H_PAD * 2) / Math.max(0.5, look.scale))
+      : 0
+
   return {
     fontSize: `${size}px`,
     fontFamily: fontStack(),
     fontWeight: String(weight),
     color: isCur ? cfg.colorCurrent : cfg.colorOther,
     textShadow: shadows.length ? shadows.join(', ') : 'none',
+    ...(narrow
+      ? {
+          maxWidth: `${narrow}px`,
+          marginLeft: cfg.align === 'left' ? '0' : 'auto',
+          marginRight: cfg.align === 'right' ? '0' : 'auto',
+        }
+      : {}),
   }
 }
 
@@ -614,6 +651,18 @@ function displayText(line: LyricLine): string {
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
+  /* 折出来的两行长短别差太多（一长一短、末尾孤零零一个字很难看）。
+     浏览器不支持时这条会被忽略，不影响排版。 */
+  text-wrap: balance;
+}
+
+/* 但**只有当前句折行**。上下句保持单行（超长用省略号），
+   否则一句长词占掉两三行，上下句就被挤出词板了 —— 用户要的是
+   "当前句看全 + 上下句还在"，不是"整屏只剩这一句"。 */
+.stage.wrap .line:not(.is-current) .txt {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .trans {

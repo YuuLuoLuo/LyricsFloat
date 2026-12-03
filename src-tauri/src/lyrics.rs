@@ -329,25 +329,57 @@ fn fetch_sync(
                         *g = Some(b);
                     }
                 }
-                _ => publish_candidates(
-                    title,
-                    artist,
-                    &sig,
-                    &[LyricCandidate {
-                        source: hit.source.clone(),
-                        source_id: hit.source_id.clone(),
-                        title: hit.matched_title.clone(),
-                        artist: hit.matched_artist.clone(),
-                        duration,
-                        synced: true,
-                        score: 0.0,
-                        chosen: false,
-                    }],
-                    Some(0),
-                    // 单条垫底清单给最低优先级：任何真正的搜索结果都能顶掉它，
-                    // 免得"命中缓存"这一下把正在跑的完整列表挡在外面。
-                    0,
-                ),
+                _ => {
+                    publish_candidates(
+                        title,
+                        artist,
+                        &sig,
+                        &[LyricCandidate {
+                            source: hit.source.clone(),
+                            source_id: hit.source_id.clone(),
+                            title: hit.matched_title.clone(),
+                            artist: hit.matched_artist.clone(),
+                            duration,
+                            synced: true,
+                            score: 0.0,
+                            chosen: false,
+                        }],
+                        Some(0),
+                        // 单条垫底清单给最低优先级：任何真正的搜索结果都能顶掉它，
+                        // 免得"命中缓存"这一下把正在跑的完整列表挡在外面。
+                        0,
+                    );
+                    // 缓存只带回"当初选中的那一条"，而候选板块要的是"这次搜到了哪些"。
+                    // 不补这一轮的话，凡是从缓存进来的歌候选列表永远只有一条 ——
+                    // 快速切歌时尤其是这样（每首都命中缓存，于是每首都只剩一条）。
+                    // 放到后台线程：歌词已经能显示了，没道理让它等这一两秒的联网。
+                    let (bt, ba) = (title.to_string(), artist.to_string());
+                    let (bq, bqa) = (q_title.clone(), q_artist.clone());
+                    let (bsig, btrack, bqkey) = (sig.clone(), track.clone(), qkey.clone());
+                    let bsrc = sources.to_vec();
+                    let want = (
+                        hit.source_id.clone(),
+                        hit.matched_title.clone(),
+                        hit.matched_artist.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        let (cands, handles) = collect(&bq, &bqa, duration, &bsrc);
+                        if cands.is_empty() {
+                            return;
+                        }
+                        let chosen = cands.iter().position(|c| {
+                            c.source_id == want.0 && c.title == want.1 && c.artist == want.2
+                        });
+                        if let Ok(mut g) = LAST_SEARCH.lock() {
+                            *g = Some((btrack, bsig.clone(), bqkey, cands.clone(), handles));
+                        }
+                        publish_candidates(&bt, &ba, &bsig, &cands, chosen, started);
+                        crate::logbuf::info(&format!(
+                            "缓存命中后补全候选清单：{bt} - {ba}（{} 条）",
+                            cands.len()
+                        ));
+                    });
+                }
             }
             return Some(hit);
         }

@@ -412,6 +412,22 @@ async function refreshBoard(): Promise<void> {
 }
 
 /**
+ * 换歌时立刻补拉两次候选清单。
+ *
+ * 平时靠 2 秒一次的轮询，但快速切歌时那一瞬会停在"正在换成这首歌的搜索结果…"，
+ * 看着像卡住。这里在切歌后 350ms / 1400ms 各拉一次，把空窗压到几乎看不见。
+ */
+watch(
+  () => runtime.trackTitle,
+  (v, old) => {
+    if (!v || v === old) return
+    for (const ms of [350, 1400]) {
+      window.setTimeout(() => void refreshBoard(), ms)
+    }
+  },
+)
+
+/**
  * 同一个曲目身份比较稳一点：两边只差首尾空格/多空格/大小写时不该判成"另一首"。
  * 真按原串比，SMTC 偶尔多吐一个空格就永远卡在"正在换成…"。
  */
