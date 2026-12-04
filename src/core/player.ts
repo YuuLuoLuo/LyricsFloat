@@ -10,7 +10,7 @@
 
 import { clock } from './clock'
 import { runtime, settings, isTauriEnv, pickOf, matchOf, trackKey } from './store'
-import { fetchLyric, getNowPlaying, listenNative, getCover, logLine } from './bridge'
+import { fetchLyric, getNowPlaying, listenNative, getCover, logLine, currentLabel } from './bridge'
 import type { LyricSourceSpec, Query } from './bridge'
 import { parseLyric, mergeTranslation, synthesizeWords } from './parser'
 import { buildDemoLyric, DEMO_TRACK } from './demo'
@@ -26,6 +26,8 @@ interface NowPlaying {
   playing: boolean
   /** 这一拍检测到进度被拖动（Rust 侧判定，见 read_snapshot 的 seek 检测） */
   seeked?: boolean
+  /** 这条 timeline 是不是刚刷新过（age ≤ 2.5s），诊断日志用 */
+  fresh?: boolean
 }
 
 let raw: { lrc: string; trans: string; yrc: string } | null = null
@@ -326,6 +328,47 @@ let moveStreak = 0
 let prevPlaying = false
 
 /**
+ * 与 Rust 侧 `about::LOG_BUILD` 对应：只有诊断日志版才把这些细节写进日志。
+ * 正式版留 false（或直接删掉这个开关，把下面的调用一起删）。
+ */
+const LOG_BUILD = true
+
+/**
+ * 同步诊断：把"播放器报的位置"和"我们算出来的时钟"并排记下来。
+ *
+ * 最关键的数是 `外推` —— 后端已经把 `Position` 按 LastUpdatedTime 补到"现在"了，
+ * 前端又按"距上次 raw 变化多久"再加一次。两层叠加一旦遇到迟到的一拍，
+ * 多算的就是整整一拍；快歌里这就是"突然抢半句、下一拍又退回来"。
+ * 所以每 8 秒留一行基线，偏差超过 250ms 立刻单独记一行。
+ */
+let diagAt = 0
+/** 当前窗口（board / settings）：两个窗口各有播放循环，日志里得能分清是谁打的 */
+let roleTag = ''
+
+function diagSync(
+  posMs: number,
+  rawMs: number,
+  extrap: number,
+  playing: boolean,
+  np: NowPlaying,
+): void {
+  const now = performance.now()
+  const shown = clock.read()
+  const diff = shown - posMs
+  const gap = diagAt ? Math.round(now - diagAt) : 0
+  // 偏差大时立刻记，但最多每秒一行：持续偏着的时候不该把日志刷爆
+  const force = Math.abs(diff) > 250 && gap >= 1000
+  if (!force && gap < 8000) return
+  diagAt = now
+  void logLine(
+    'INFO',
+    `同步 上报=${Math.round(posMs)}ms 时钟=${Math.round(shown)}ms 差=${Math.round(diff)}ms` +
+      ` raw=${Math.round(rawMs)}ms 外推=${Math.round(extrap)}ms gap=${gap}ms w=${roleTag}` +
+      ` play=${playing ? 1 : 0} seek=${np.seeked ? 1 : 0} fresh=${np.fresh ? 1 : 0}`,
+  )
+}
+
+/**
  * 媒体命令成功后的乐观状态（到期时间戳）。
  *
  * 命令返回 true 只代表播放器接受了，不代表它已经刷新 SMTC 状态 —— 网易云实测
@@ -465,10 +508,14 @@ function applyTick(np: NowPlaying): void {
     lastAdvanceAt = now
     pausedBase = Number.NaN
     negStreak = 0
+    if (LOG_BUILD) {
+      void logLine('INFO', `恢复播放：外推基准重置 @ ${Math.round(rawMs)}ms`)
+    }
   }
   prevPlaying = playing
 
-  const posMs = playing ? rawMs + (now - rawChangedAt) : rawMs
+  const extrap = playing ? now - rawChangedAt : 0
+  const posMs = playing ? rawMs + extrap : rawMs
 
   // 先定"在不在播"，再校准：顺序反过来时，播放器误报 Paused 会让
   // 时钟走"暂停"分支，每 250ms 硬跳一次，歌词就来回抽搐。
@@ -494,6 +541,8 @@ function applyTick(np: NowPlaying): void {
     if (performance.now() >= seekHoldUntil) clock.syncPaused(posMs, moved)
     negStreak = 0
   }
+
+  if (LOG_BUILD) diagSync(posMs, rawMs, extrap, playing, np)
 
   // 这里写"有效状态"（含暂停误报与命令乐观值），不是原始上报：
   // 图标、词板显隐、暂停自动隐藏都读它，读原始值就会在播放器回报慢时集体装死。
@@ -521,6 +570,7 @@ export async function initPlayer(): Promise<() => void> {
     return () => {}
   }
 
+  roleTag = (await currentLabel()) || ''
   const off = await listenNative({
     onTrackChanged: (p) => {
       void loadLyric(p as NowPlaying)

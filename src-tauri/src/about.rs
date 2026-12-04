@@ -23,7 +23,15 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.12_15";
+pub const APP_VERSION: &str = "26.12_16";
+
+/// 详细日志：把每一拍的时间线细节写进 session.log（见 player.rs 的 `diag_sync`
+/// 与前端 player.ts 的 `diagSync`），用来查"歌词时快时慢"这类只有数字能讲清的问题。
+///
+/// 正式版也开着：日志本身不贵（每 8 秒一行基线，偏差超过 250ms 才额外记），
+/// 用户反馈问题时能直接把现场发过来。日志区据此多显示一行导出提示。
+pub const LOG_BUILD: bool = true;
+
 
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -69,6 +77,12 @@ pub fn take_update_notice() -> Option<String> {
 #[tauri::command]
 pub fn app_version() -> String {
     APP_VERSION.to_string()
+}
+
+/// 是否开着详细同步日志（界面据此在日志区多显示一行提示）。
+#[tauri::command]
+pub fn log_build() -> bool {
+    LOG_BUILD
 }
 
 /// 只放行 http(s)：别让前端把 file:// 之类的东西丢给系统去执行
@@ -177,7 +191,8 @@ fn fetch_latest(repo: &str) -> Result<UpdateInfo, String> {
         return Err("没有读到版本号".into());
     }
 
-    let current = app_version();
+    // 更新比较只用纯版本号；界面上那个带后缀的串由 app_version() 单独给
+    let current = APP_VERSION.to_string();
     let url = json
         .get("html_url")
         .and_then(|v| v.as_str())

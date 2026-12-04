@@ -680,6 +680,51 @@ fn pick_session(
     session
 }
 
+/// 日志版的同步诊断：把这一拍的时间线细节记下来。
+///
+/// 只在"值得看"的时候打：发生 seek、这一拍明显迟到（正常 250ms）、位置往回退了，
+/// 或者距离上次已经超过 8 秒。正常播放大约 8 秒一行，一首歌几十行，
+/// 用户导出日志不会太夸张，但足够还原"歌词时快时慢"到底是哪一环在变。
+struct DiagState {
+    at: std::time::Instant,
+    pos: f64,
+}
+
+static DIAG: Mutex<Option<DiagState>> = Mutex::new(None);
+
+fn diag_sync(raw: f64, pos: f64, age: f64, playing: bool, fresh: bool, seeked: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TICK_NO: AtomicU64 = AtomicU64::new(0);
+
+    let now = std::time::Instant::now();
+    let Ok(mut g) = DIAG.lock() else { return };
+    let (gap_ms, force) = match g.as_ref() {
+        Some(s) => {
+            let gap = now.duration_since(s.at).as_millis() as u64;
+            // 迟到的一拍最值得看：前端会拿"距上次 raw 变化的时间"再外推一次，
+            // 这一拍一慢，多算的就是整整一拍。
+            (gap, seeked || gap > 600 || pos + 0.3 < s.pos)
+        }
+        None => (0, true),
+    };
+    // 同一拍的重复采样（词板/设置窗各读一次）别刷屏
+    if gap_ms < 200 && !force {
+        return;
+    }
+    if !force && gap_ms < 8000 {
+        return;
+    }
+    *g = Some(DiagState { at: now, pos });
+
+    let n = TICK_NO.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::logbuf::info(&format!(
+        "同步#{n} pos={pos:.3}s raw={raw:.3}s age={age:.3}s gap={gap_ms}ms play={} fresh={} seek={}",
+        playing as u8,
+        fresh as u8,
+        seeked as u8
+    ));
+}
+
 #[cfg(windows)]
 fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
     // 复用缓存的管理器。**绝对不要在这里 RequestAsync**，那会每秒 4 次泄漏线程池线程。
@@ -817,6 +862,9 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
                 st.frozen.unwrap_or(now_pos)
             };
             let pos = if end > 0.0 { pos.min(end) } else { pos };
+            if crate::about::LOG_BUILD {
+                diag_sync(raw, pos, age, playing, fresh, seeked);
+            }
             (pos, end, fresh, seeked)
         }
         None => (0.0, 0.0, false, false),

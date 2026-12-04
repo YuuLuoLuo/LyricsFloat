@@ -34,6 +34,7 @@ import type {
 } from '../core/bridge'
 import {
   appVersion,
+  logBuild,
   checkUpdate,
   clearLyricCache,
   takeUpdateNotice,
@@ -1134,6 +1135,8 @@ let offUpdateAvailable: (() => void) | null = null
 /* --------------------------------------------------------------- 关于 */
 
 const version = ref('')
+/** 开着详细日志时，日志区多一行提示用户复现后导出 */
+const isLogBuild = ref(false)
 const repoUrl = computed(() => (ABOUT.repo ? `https://github.com/${ABOUT.repo}` : ''))
 /**
  * 两个版本号是不是同一版。GitHub 的 tag 带 v 前缀（v26.11_38），
@@ -1509,6 +1512,7 @@ onMounted(async () => {
     const v = await getAutostart()
     if (typeof v === 'boolean') autostart.value = v
     version.value = (await appVersion()) || ''
+    isLogBuild.value = await logBuild()
   } else {
     autostart.value = settings.behavior.autostart
   }
@@ -1791,6 +1795,9 @@ onBeforeUnmount(() => {
               <h3>日志</h3>
               <p class="hint">
                 导出到软件所在目录，内容含版本、系统、窗口与设置、播放器与歌词匹配过程、异常记录。
+              </p>
+              <p v-if="isLogBuild" class="hint">
+                日志含播放同步的细节。歌词快慢对不上时，复现后点下面「导出日志」，把文件发过来就能定位。
               </p>
               <div class="danger-zone">
                 <button class="ghost" @click="doExportLog">导出日志</button>

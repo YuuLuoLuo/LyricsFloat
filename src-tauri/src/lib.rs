@@ -113,6 +113,7 @@ pub fn run() {
             updater::update_discard,
             splash_done,
             about::app_version,
+            about::log_build,
             about::open_url,
             about::check_update,
             about::take_update_notice,
@@ -164,6 +165,9 @@ pub fn run() {
             // 先判断上次有没有正常退出，再开始写这一轮的日志
             logbuf::begin_session();
             install_panic_hook();
+            if about::LOG_BUILD {
+                logbuf::info("这一版是诊断日志版：会把同步细节写进日志，正常使用即可");
+            }
             logbuf::info(&format!(
                 "启动 LyricsFloat {}，exe={}",
                 about::APP_VERSION,

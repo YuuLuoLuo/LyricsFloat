@@ -334,6 +334,11 @@ export function appVersion() {
   return call<string>('app_version')
 }
 
+/** 这一版是不是诊断日志版（界面据此显示标记并提示导出日志） */
+export async function logBuild(): Promise<boolean> {
+  return (await call<boolean>('log_build')) ?? false
+}
+
 /** 交给系统默认浏览器打开（只放行 http(s)） */
 export function openUrl(url: string) {
   return call('open_url', { url })
