@@ -412,16 +412,18 @@ async function refreshBoard(): Promise<void> {
 }
 
 /**
- * 换歌时立刻补拉两次候选清单。
+ * 换歌时把候选清单多拉几次。
  *
- * 平时靠 2 秒一次的轮询，但快速切歌时那一瞬会停在"正在换成这首歌的搜索结果…"，
- * 看着像卡住。这里在切歌后 350ms / 1400ms 各拉一次，把空窗压到几乎看不见。
+ * 平时靠 2 秒一次的轮询，但一次真正的搜索（三个源并发）要 1~3 秒，
+ * 后台补全还要再等 450ms 才发起 —— 只拉 350 / 1400ms 这两下，补全的结果
+ * 往往落在两次之间，界面就一直停在"只有缓存那一条"。所以按补全最慢的
+ * 时间线多铺几拍。
  */
 watch(
   () => runtime.trackTitle,
   (v, old) => {
     if (!v || v === old) return
-    for (const ms of [350, 1400]) {
+    for (const ms of [350, 900, 1600, 2600, 4000, 6000]) {
       window.setTimeout(() => void refreshBoard(), ms)
     }
   },
@@ -453,11 +455,8 @@ const candList = computed(() => {
     ? sameTrackKey(b.track, b.current)
     : sameTrackKey(b.track, `${runtime.trackTitle}\u0001${runtime.trackArtist}`)
   if (!isCurrent) return []
-  return b.items
-    .filter((c) => c.score >= 30 || c.chosen)
-    .slice()
-    .sort((a, b2) => b2.score - a.score)
-    .slice(0, 8)
+  // 阈值早就由后端筛过了，这里只管排序和条数
+  return b.items.slice().sort((a, b2) => b2.score - a.score).slice(0, 8)
 })
 
 /**

@@ -202,6 +202,12 @@ fn store_board(board: CandidateBoard, at: u64) {
                 return;
             }
         }
+        crate::logbuf::info(&format!(
+            "候选板更新：{} → {} 条（发起 {}）",
+            board.track.replace('\u{1}', " - "),
+            board.items.len(),
+            board.at
+        ));
         *g = Some(board);
     }
 }
@@ -234,9 +240,26 @@ fn publish_candidates(
         }
     }
 
-    let mut list = items.to_vec();
+    // 只有够格的候选才进清单。设置页就不再自己按分数筛一遍 ——
+    // 以前两边各筛一次，一旦清单里的 score 丢了/变了（旧缓存、手写的导入文件），
+    // 前端就只剩 chosen 那一条，看着像"自动只搜到一条"。
+    let mut list: Vec<LyricCandidate> = Vec::with_capacity(items.len());
+    let mut keep_chosen = None;
+    for (i, c) in items.iter().enumerate() {
+        if c.score >= MIN_SCORE || chosen == Some(i) {
+            if chosen == Some(i) {
+                keep_chosen = Some(list.len());
+            }
+            list.push(c.clone());
+        }
+    }
+    if list.is_empty() {
+        // 全都低于阈值：宁可都留着让用户自己挑，也别摆一个空清单
+        list = items.to_vec();
+        keep_chosen = chosen;
+    }
     for (i, c) in list.iter_mut().enumerate() {
-        c.chosen = chosen == Some(i);
+        c.chosen = keep_chosen == Some(i);
     }
     store_board(
         CandidateBoard {
@@ -364,8 +387,11 @@ fn fetch_sync(
                 _ => {
                     // 上次搜到的完整清单直接铺开 —— 命中缓存本来就不该再等一轮网络。
                     // 源限流时空手而归的那一轮会让候选只剩一条，看着就像"搜不到"。
-                    let base = read_board_cache(&key, &sig).unwrap_or_else(|| {
-                        vec![LyricCandidate {
+                    let saved = read_board_cache(&key, &sig);
+                    let same_sig = matches!(&saved, Some((_, true)));
+                    let base = match saved {
+                        Some((items, _)) => items,
+                        None => vec![LyricCandidate {
                             source: hit.source.clone(),
                             source_id: hit.source_id.clone(),
                             title: hit.matched_title.clone(),
@@ -374,8 +400,8 @@ fn fetch_sync(
                             synced: true,
                             score: 0.0,
                             chosen: false,
-                        }]
-                    });
+                        }],
+                    };
                     // 这次实际用的是哪条：缓存里的 id / 曲名 / 歌手对得上的那一条。
                     // 只有一条时就是它本身（哪怕 id 因为源改名对不上）。
                     let chosen = base
@@ -390,7 +416,14 @@ fn fetch_sync(
                     publish_candidates(title, artist, &sig, &base, chosen, started);
                     if saved_n > 1 {
                         crate::logbuf::info(&format!(
-                            "命中缓存，候选清单沿用上次搜到的 {saved_n} 条"
+                            "命中缓存，候选清单沿用上次搜到的 {saved_n} 条{}",
+                            if same_sig { "" } else { "（词源变过，稍后刷新）" }
+                        ));
+                    } else {
+                        // 没有可用的清单，只能先摆这一条。后台补全会补上；
+                        // 要是补全也失败，这行就是排查的起点。
+                        crate::logbuf::warn(&format!(
+                            "命中缓存但没有候选清单，先只摆 1 条（key={key} 词源={sig}）"
                         ));
                     }
                     // 缓存只带回"当初选中的那一条"，而候选板块要的是"这次搜到了哪些"。
@@ -412,7 +445,10 @@ fn fetch_sync(
                         // 快速连切时每首都去补一遍纯属浪费，而且会把网易云打到限流。
                         // 等一拍，确认还停在这首歌再搜 —— 连切时只有最后留下的那首值得搜。
                         std::thread::sleep(std::time::Duration::from_millis(450));
-                        if crate::player::current_track() != btrack {
+                        // 只有"确实换成别的歌了"才放弃；LATEST 为空说明播放器这拍没上报，
+                        // 恰恰更需要这一轮搜索。
+                        let cur = crate::player::current_track();
+                        if !cur.is_empty() && cur != btrack {
                             return;
                         }
                         let mut got = (Vec::new(), Vec::new());
@@ -437,7 +473,8 @@ fn fetch_sync(
                             // 一次全是空，多半是短时间请求太多被源限流了。等一拍再试一次，
                             // 这会儿前面几首的补全也都跑完了，不用跟它们抢。
                             std::thread::sleep(std::time::Duration::from_millis(1800));
-                            if crate::player::current_track() != btrack {
+                            let cur = crate::player::current_track();
+                            if !cur.is_empty() && cur != btrack {
                                 return;
                             }
                         }
@@ -1718,14 +1755,18 @@ fn write_board_cache(key: &str, prefer: &str, items: &[LyricCandidate]) {
     }
 }
 
-fn read_board_cache(key: &str, prefer: &str) -> Option<Vec<LyricCandidate>> {
+/// 读上次存下的候选清单。
+///
+/// 返回 `(清单, 是否同一套词源)`。**词源变了也把旧的给出去** —— 候选列表只是
+/// 辅助显示，旧签名的一份总比"只有一条"强，后台补全会随后刷新成新词源的结果。
+fn read_board_cache(key: &str, prefer: &str) -> Option<(Vec<LyricCandidate>, bool)> {
     let path = board_cache_path(key)?;
     let text = fs::read_to_string(&path).ok()?;
     let got: CachedBoard = serde_json::from_str(&text).ok()?;
-    if got.prefer != prefer || got.items.is_empty() {
+    if got.items.is_empty() {
         return None;
     }
-    Some(got.items)
+    Some((got.items, got.prefer == prefer))
 }
 
 /// 缓存上限（首）。0 = 不限制。
@@ -1957,6 +1998,12 @@ pub async fn search_lyrics(
         // 这一批也存到「自动模式」的 key 下：用户多半是自动搜不到才来手动搜的，
         // 存下来之后下次自动取词命中缓存就能直接铺开候选，不用再赌网络。
         write_board_cache(&cache_key(&t, &a, &sig, ""), &sig, &out);
+        // 搜的就是当前在播的这首：顺手发布到候选板。
+        // 用户手动搜完切回「自动」，应该立刻看到这批结果，而不是重新等一轮补全。
+        if crate::player::current_track() == track_key(&t, &a) {
+            publish_candidates(&t, &a, &sig, &out, None, now_ms());
+            crate::logbuf::info(&format!("手动搜索结果已同步到候选板：{t} - {a}（{} 条）", out.len()));
+        }
         out
     })
     .await
