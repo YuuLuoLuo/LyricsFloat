@@ -315,13 +315,20 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
         return hide(&win, "hidden", "可用宽度不足");
     }
 
-    // 宽度只受「最大宽度」和区域宽度约束，不再受空档约束。
-    // 以前 `width = min(上限, 空档)`，中间的时钟/托盘把右侧三分之一挤得很窄，
-    // 于是"右侧 + 调宽度"永远看不出变化。
-    let width = max_w.min(zone_len).max(min_w.min(zone_len));
+    // 宽度 = min(最大宽度, 这块地方真正给得出的宽度)。
+    //
+    // 「给得出的宽度」在自动避让命中空档时就是空档本身：以前这里只看区域宽度，
+    // 结果窗口比空档还宽，两侧直接压在图标上（用户实测左/右都压）。宽度调到
+    // 比空档小才有意义，所以上限和空档取小，两者都是"更严"的一方说了算。
     let gap_len = gap_end - gap_start;
+    let span = if c.auto_avoid && !fallback {
+        gap_len
+    } else {
+        zone_len
+    };
+    let width = max_w.min(span).max(min_w.min(span));
     let base_x = if c.auto_avoid && !fallback {
-        // 找到图标空档：在空档里居中（宽度比空档大时会被两侧各压一点，这是用户要求的宽度）
+        // 找到图标空档：在空档里居中
         gap_start + (gap_len - width) / 2
     } else if c.auto_avoid {
         // 降级（没读到图标）：贴着远离任务栏边缘的一侧，别一上来就压住开始菜单/时钟
@@ -369,7 +376,7 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     };
     if changed {
         crate::logbuf::info(&format!(
-            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 上限={max_w} 区域={zone_len} 空档={gap_len} 模式={}{}",
+            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 上限={max_w} 区域={zone_len} 空档={gap_len} 可用={span} 模式={}{}",
             if c.auto_avoid {
                 format!("自动避让/{}", c.position)
             } else {

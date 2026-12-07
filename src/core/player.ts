@@ -319,6 +319,14 @@ async function loadCover(token: number): Promise<void> {
 let lastRawMs = Number.NaN
 let rawChangedAt = 0
 let lastAdvanceAt = 0
+/**
+ * 最近一次真正收到 tick 的时刻（performance.now）。
+ *
+ * 任务栏歌词窗口是独立 webview，事件偶发会断（窗口被重排、IPC 卡住之类），
+ * 断了以后时钟只会一路外推：同一句歌词一直挂着、切歌也不换。用这个时间戳
+ * 判定"多久没吃上饭了"，超时就自己拉一次快照（见 pumpIfStale）。
+ */
+let lastTickAt = 0
 /** 连续几次采样都说"我们比播放器超前" */
 let negStreak = 0
 /** 播放器报 Paused、进度却还在往前走的次数（见 applyTick 里的误报判断） */
@@ -456,6 +464,7 @@ function calibrate(posMs: number, playing: boolean): void {
 
 function applyTick(np: NowPlaying): void {
   const now = performance.now()
+  lastTickAt = now
   // SMTC 的 Position 单位是**秒**，歌词时间轴和时钟一律用**毫秒**。
   const rawMs = Math.max(0, np.position * 1000)
 
@@ -575,21 +584,7 @@ export async function initPlayer(): Promise<() => void> {
     onTrackChanged: (p) => {
       void loadLyric(p as NowPlaying)
     },
-    onTick: (p) => {
-      applyTick(p as NowPlaying)
-      // 兜底：如果因为事件丢失没换歌，这里补一次。
-      // 词源被手动切换时，同一首歌也要重新取一次。
-      const np = p as NowPlaying
-      const c = activeChoice(np)
-      if (
-        `${np.title}\u0001${np.artist}` !== currentKey ||
-        sourceSig() !== loadedPrefer ||
-        c.pick !== loadedPick ||
-        c.qsig !== loadedQuery
-      ) {
-        void loadLyric(np)
-      }
-    },
+    onTick: (p) => handleTick(p as NowPlaying),
     onStopped: () => {
       currentKey = ''
       loadedPrefer = ''
@@ -621,9 +616,63 @@ export async function initPlayer(): Promise<() => void> {
   // 事件只推变化：窗口刚起来时先拉一次快照，别等下一次换歌
   void getNowPlaying().then((np) => {
     if (!np) return
-    applyTick(np)
-    void loadLyric(np)
+    handleTick(np)
   })
 
   return off
+}
+
+/**
+ * 一拍的处理：先校时钟，再看要不要换歌词（事件与兜底轮询共用）。
+ *
+ * 换歌判断单独放在这里，是因为事件真丢的时候，只有靠轮询把这一步补齐，
+ * 否则 doc 永远停在上一首（表现就是"卡在上一句"）。
+ */
+function handleTick(np: NowPlaying): void {
+  applyTick(np)
+  const c = activeChoice(np)
+  if (
+    `${np.title}\u0001${np.artist}` !== currentKey ||
+    sourceSig() !== loadedPrefer ||
+    c.pick !== loadedPick ||
+    c.qsig !== loadedQuery
+  ) {
+    void loadLyric(np)
+  }
+}
+
+let pumping = false
+let lastPumpAt = 0
+let pumpWarnAt = 0
+
+/**
+ * 兜底轮询：超过 2 秒没收到播放事件，就自己向后端要一次快照。
+ *
+ * 任务栏歌词是独立 webview，事件通道断开后时钟只会一路外推 ——
+ * 表现正是"卡在上一句、切歌也不换"（日志里心跳照跑、now 一直涨）。
+ * 这里补上：长时间没事件时每 600ms 一次 IPC，正常情况一次都不会发。
+ */
+export async function pumpIfStale(): Promise<void> {
+  if (!isTauriEnv() || pumping) return
+  const t = performance.now()
+  if (t - lastTickAt < 2000) return
+  if (t - lastPumpAt < 600) return
+  lastPumpAt = t
+  pumping = true
+  try {
+    // 超过 12 秒还没事件，说明不是"偶尔慢一拍"，记一行方便复盘
+    if (t - lastTickAt > 12000 && t - pumpWarnAt > 60000) {
+      pumpWarnAt = t
+      void logLine(
+        'WARN',
+        `播放事件断了 ${Math.round((t - lastTickAt) / 1000)} 秒，改用快照轮询补上`,
+      )
+    }
+    const np = await getNowPlaying()
+    if (np) handleTick(np)
+  } catch {
+    /* 后端这一拍没给出来，等下一拍 */
+  } finally {
+    pumping = false
+  }
 }

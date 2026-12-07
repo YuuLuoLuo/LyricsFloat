@@ -8,7 +8,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { pullSettings, runtime, settings } from '../core/store'
 import { clock } from '../core/clock'
-import { initPlayer } from '../core/player'
+import { initPlayer, pumpIfStale } from '../core/player'
 import { isTauri, logLine, trayReposition } from '../core/bridge'
 
 const inner = ref<HTMLElement | null>(null)
@@ -132,6 +132,8 @@ onMounted(async () => {
     now.value = clock.read()
     checkFrozen()
     heartbeat()
+    // 事件断了就自己拉快照：否则这个窗口的时钟只会一路外推，卡在上一句
+    void pumpIfStale()
   }, 120)
   syncTimer = setInterval(pullSettings, 900)
   await nextTick(measure)
