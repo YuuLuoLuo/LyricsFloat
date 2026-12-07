@@ -103,8 +103,8 @@ const CURATED = [
 const fonts = ref<string[]>([...CURATED])
 
 const TABS = [
-  { id: 'general', label: '常规' },
-  { id: 'look', label: '外观' },
+  { id: 'general', label: '通用' },
+  { id: 'look', label: '词板样式' },
   { id: 'lyrics', label: '歌词' },
   { id: 'download', label: '歌词下载' },
   // 判定靠盯前台窗口，且只在这批行为上做叠加，所以标 BETA 提醒一句
@@ -130,18 +130,20 @@ function onPaneEnter(): void {
 }
 
 /**
- * 外观页的二级页签。
+ * 词板样式页的二级页签。
  *
- * 外观里的设置项已经三十多个，一列排下来得从头滚到尾。按"改什么"分成四类，
- * 每类都在一屏内：文本（字与色）、布局（容器）、动效、歌词信息（开关 + 内容）。
+ * 设置项已经四十多个，一列排下来得从头滚到尾。按"改什么"分成五类，
+ * 每类都在一屏内：常规（显隐/锁定/位置）、文本（字与色）、布局（容器）、
+ * 动效、歌词信息（开关 + 内容）。
  */
 const LOOK_TABS = [
+  { k: 'general', label: '常规' },
   { k: 'text', label: '文本' },
   { k: 'layout', label: '布局' },
   { k: 'motion', label: '动效' },
   { k: 'info', label: '歌词信息' },
 ] as const
-const lookTab = ref<(typeof LOOK_TABS)[number]['k']>('text')
+const lookTab = ref<(typeof LOOK_TABS)[number]['k']>('general')
 
 /**
  * 超长句怎么处理：缩小还是换行。
@@ -1637,7 +1639,7 @@ onBeforeUnmount(() => {
       </nav>
 
       <div class="body">
-        <!-- 预览只在「外观」页出现：其它页没有样式可调，占着位置反而干扰 -->
+        <!-- 预览只在「词板样式」页出现：其它页没有样式可调，占着位置反而干扰 -->
         <transition name="prev">
           <div
             v-if="tab === 'look'"
@@ -1663,10 +1665,11 @@ onBeforeUnmount(() => {
             <div :key="tab" class="pgpane">
             <!-- ---------------------------------------------------- 常规 -->
             <section v-show="tab === 'general'">
-              <h3>行为</h3>
-              <div class="swrow">
+              <h3>启动</h3>
+              <div class="row">
+                <span class="lbl">开机自动启动</span>
+                <div class="grow"></div>
                 <label class="switch">
-                  <span>开机自动启动</span>
                   <input
                     type="checkbox"
                     :checked="autostart.value"
@@ -1675,85 +1678,10 @@ onBeforeUnmount(() => {
                   />
                   <i></i>
                 </label>
-                <label class="switch">
-                  <span>总在最前</span>
-                  <input
-                    type="checkbox"
-                    :checked="settings.behavior.alwaysOnTop"
-                    @change="toggleAlwaysOnTop(($event.target as HTMLInputElement).checked)"
-                  />
-                  <i></i>
-                </label>
               </div>
-              <div class="swrow">
-                <label class="switch">
-                  <span>无播放时关闭词板</span>
-                  <input
-                    type="checkbox"
-                    :checked="settings.behavior.hideWhenIdle"
-                    @change="toggleHideWhenIdle(($event.target as HTMLInputElement).checked)"
-                  />
-                  <i></i>
-                </label>
-                <label class="switch">
-                  <span>锁定词板</span>
-                  <input
-                    type="checkbox"
-                    :checked="settings.behavior.locked"
-                    @change="toggleLocked(($event.target as HTMLInputElement).checked)"
-                  />
-                  <i></i>
-                </label>
-              </div>
-              <Collapse :show="settings.behavior.hideWhenIdle">
-                <p class="hint">没有播放时词板整个关闭；有歌在放但没有歌词时会留着信息和控件。</p>
-              </Collapse>
-              <div class="swrow">
-                <label class="switch">
-                  <span>暂停后自动隐藏</span>
-                  <input
-                    type="checkbox"
-                    :checked="settings.behavior.hideOnPause"
-                    @change="settings.behavior.hideOnPause = ($event.target as HTMLInputElement).checked"
-                  />
-                  <i></i>
-                </label>
-                <label class="switch" :class="{ dis: !settings.behavior.hideOnPause }">
-                  <span>同时隐藏歌词信息与控件</span>
-                  <input
-                    type="checkbox"
-                    :checked="settings.behavior.hideMediaOnPause"
-                    :disabled="!settings.behavior.hideOnPause"
-                    @change="settings.behavior.hideMediaOnPause = ($event.target as HTMLInputElement).checked"
-                  />
-                  <i></i>
-                </label>
-              </div>
-              <Collapse :show="settings.behavior.hideOnPause">
-                <div class="row">
-                  <span class="lbl">隐藏延迟</span>
-                  <input
-                    class="num"
-                    type="number"
-                    min="1"
-                    max="3600"
-                    :value="delayDraft"
-                    @input="delayDraft = ($event.target as HTMLInputElement).value"
-                    @change="onPauseDelayInput"
-                  />
-                  <span class="val">秒</span>
-                </div>
-                <p class="hint">
-                  暂停超过这个时间就先把歌词收起来。解锁时鼠标移到词板上会重新显示，锁定后要等重新播放。
-                </p>
-              </Collapse>
-              <div class="row">
-                <span class="lbl">词板位置</span>
-                <div class="grow"></div>
-                <button class="mini" @click="resetPos">移回屏幕中央</button>
-              </div>
+              <p class="hint">登录 Windows 后自动启动，平时待在托盘里。</p>
 
-              <h3>设置项</h3>
+              <h3>数据与缓存</h3>
               <div class="row">
                 <span class="lbl">数据文件夹</span>
                 <div class="grow path mono" :title="dataPath">
@@ -2292,8 +2220,104 @@ onBeforeUnmount(() => {
 
               <transition name="lk" mode="out-in">
                 <div :key="lookTab" class="lkpane">
+                  <!-- ------------------------------------------------ 常规（词板自己的） -->
+                  <template v-if="lookTab === 'general'">
+                    <h3>显示时机</h3>
+                    <div class="swrow">
+                      <label class="switch">
+                        <span>无播放时关闭词板</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.behavior.hideWhenIdle"
+                          @change="toggleHideWhenIdle(($event.target as HTMLInputElement).checked)"
+                        />
+                        <i></i>
+                      </label>
+                      <label class="switch">
+                        <span>暂停后自动隐藏</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.behavior.hideOnPause"
+                          @change="
+                            settings.behavior.hideOnPause = ($event.target as HTMLInputElement).checked
+                          "
+                        />
+                        <i></i>
+                      </label>
+                    </div>
+                    <Collapse :show="settings.behavior.hideWhenIdle">
+                      <p class="hint">
+                        没有播放时词板整个关闭；有歌在放但没有歌词时会留着信息和控件。
+                      </p>
+                    </Collapse>
+                    <Collapse :show="settings.behavior.hideOnPause">
+                      <div class="row">
+                        <span class="lbl">隐藏延迟</span>
+                        <input
+                          class="num"
+                          type="number"
+                          min="1"
+                          max="3600"
+                          :value="delayDraft"
+                          @input="delayDraft = ($event.target as HTMLInputElement).value"
+                          @change="onPauseDelayInput"
+                        />
+                        <span class="val">秒</span>
+                      </div>
+                      <label class="switch">
+                        <span>同时隐藏歌词信息与控件</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.behavior.hideMediaOnPause"
+                          @change="
+                            settings.behavior.hideMediaOnPause = (
+                              $event.target as HTMLInputElement
+                            ).checked
+                          "
+                        />
+                        <i></i>
+                      </label>
+                      <p class="hint">
+                        暂停超过这个时间就先把歌词收起来。解锁时鼠标移到词板上会重新显示，锁定后要等重新播放。
+                      </p>
+                    </Collapse>
+
+                    <h3>锁定与置顶</h3>
+                    <div class="swrow">
+                      <label class="switch">
+                        <span>锁定词板</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.behavior.locked"
+                          @change="toggleLocked(($event.target as HTMLInputElement).checked)"
+                        />
+                        <i></i>
+                      </label>
+                      <label class="switch">
+                        <span>总在最前</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.behavior.alwaysOnTop"
+                          @change="
+                            toggleAlwaysOnTop(($event.target as HTMLInputElement).checked)
+                          "
+                        />
+                        <i></i>
+                      </label>
+                    </div>
+                    <p class="hint">锁定后鼠标穿过词板，不再挡住下面的窗口。</p>
+
+                    <h3>位置</h3>
+                    <div class="row">
+                      <span class="lbl">词板位置</span>
+                      <div class="grow"></div>
+                      <button class="mini" @click="resetPos">移回屏幕中央</button>
+                    </div>
+                    <p class="hint">拖到屏幕外面找不回来时点这里。</p>
+                  </template>
+
                   <!-- ------------------------------------------------ 文本 -->
-                  <template v-if="lookTab === 'text'">
+                  <template v-else-if="lookTab === 'text'">
                     <div class="swrow three">
                       <label class="switch">
                         <span>歌词旋转</span>
@@ -4186,7 +4210,7 @@ section > h3:first-child {
 }
 
 /* 开关两列排布：一行两个，比竖着排一长串好扫 */
-/* 外观页的二级页签：一行四个，跟内容同一层，不加背景块 */
+/* 词板样式页的二级页签：一行五个，跟内容同一层，不加背景块 */
 .subtabs {
   margin: 2px 0 16px;
 }
@@ -4248,7 +4272,7 @@ section > h3:first-child {
   will-change: opacity, transform;
 }
 
-/* 预览条只在「外观」页，展开/收起时高度一起收放，内容不会被"顶"一下 */
+/* 预览条只在「词板样式」页，展开/收起时高度一起收放，内容不会被"顶"一下 */
 .prev-enter-active,
 .prev-leave-active {
   overflow: hidden;

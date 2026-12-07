@@ -41,4 +41,12 @@ const props = defineProps<{ show: boolean }>()
   visibility: visible;
   transition-delay: 0s;
 }
+
+/*
+ * 展开区里的提示不要用全局那套 -6px 上边距：
+ * 这里上面紧跟的是一行开关（自身没有下边距），负边距会直接压到开关上。
+ */
+.ex-in :deep(.hint) {
+  margin-top: 4px;
+}
 </style>
