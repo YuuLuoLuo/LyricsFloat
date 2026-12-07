@@ -1,16 +1,19 @@
 <script setup lang="ts">
 /**
- * 音频可视化：把 Rust 推来的 N 段能量画成一条线。
+ * 音乐响应：把 Rust 推来的 N 段能量画成一排柱子。
  *
- * 画在 Canvas 上而不是几十个 div：一条折线/曲线一次 stroke 就能画完，
- * 30fps 下开销比每帧改几十个元素的 transform 还低，也不用和布局打架。
+ * 画在 Canvas 上而不是几十个 div：一次 fillRect 组就能画完，30fps 下开销比每帧改
+ * 几十个元素的 transform 还低，也不用和布局打架。
  *
  * 位置不在这里算 —— 基线（贴进度条 / 当前行 / 词板上下）由 Board 算好传进来，
- * 因为它才知道进度条和当前句 DOM 的位置。这里只负责"从基线往哪边伸展"。
+ * 因为它才知道进度条和当前句 DOM 的位置。这里只负责"从基线往哪边跳、跳多高"。
+ *
+ * 柱高 = 最低高度 + 能量 × (最高高度 − 最低高度)，所以没声音时也留一排矮柱，
+ * 不会整块消失。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { VizFrame } from '../core/bridge'
-import { vizData } from '../core/store'
+import { VIZ_PAD, vizCanvasHeight, vizData } from '../core/store'
 import type { AppSettings } from '../core/store'
 
 const props = defineProps<{
@@ -20,9 +23,6 @@ const props = defineProps<{
 }>()
 
 const canvas = ref<HTMLCanvasElement | null>(null)
-/** 画布高度固定：上下双向伸展也能放下 */
-const H = 140
-const PAD = 6
 
 let raf = 0
 let peaks: number[] = []
@@ -46,6 +46,7 @@ function draw(): void {
   if (f === lastDrawn) return
   lastDrawn = f
 
+  const H = vizCanvasHeight(props.viz)
   const dpr = window.devicePixelRatio || 1
   const w = c.clientWidth
   if (w < 4) return
@@ -59,14 +60,21 @@ function draw(): void {
   ctx.clearRect(0, 0, w, H)
 
   const dir = props.viz.waveDir
-  const baseY = dir === 'down' ? PAD : dir === 'up' ? H - PAD : H / 2
-  const room = dir === 'both' ? H / 2 - PAD : H - PAD * 2
-  const amp = room * 0.92
+  const maxH = Math.max(12, props.viz.barMaxH)
+  const minH = Math.max(0, Math.min(props.viz.barMinH, maxH))
+  const span = maxH - minH
+
+  /**
+   * 基线：柱子从这里往外长。
+   * up = 底边往上长；down = 顶边往下长；both = 中线往两边同时长。
+   * 以前 down 方向算成了"从顶边往上长"，柱子全画在画布外面，看着就是一条直线。
+   */
+  const baseY = dir === 'down' ? VIZ_PAD : dir === 'up' ? H - VIZ_PAD : H / 2
 
   const n = f.b.length
   if (peaks.length !== n) peaks = f.b.map((v) => v / 255)
 
-  const ys = f.b.map((v, i) => {
+  const vals = f.b.map((v, i) => {
     let val = v / 255
     // 峰值残留：掉得比涨得慢，尾巴不会一闪就没
     if (props.viz.wavePeak) {
@@ -75,41 +83,52 @@ function draw(): void {
     } else {
       peaks[i] = val
     }
-    return baseY - val * amp
+    return val
   })
+
+  const slot = w / n
+  const barW = Math.max(1, slot * (props.viz.barWidth / 100))
+  const radius = Math.min(barW / 2, 3)
 
   const [r, g, b] = hexToRgb(props.viz.waveColor)
   ctx.globalAlpha = Math.max(0, Math.min(1, props.viz.waveAlpha / 100))
-  ctx.strokeStyle = `rgb(${r}, ${g}, ${b})`
-  ctx.lineWidth = props.viz.waveThickness
-  ctx.lineJoin = 'round'
-  ctx.lineCap = 'round'
+  ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
 
-  const path = (flip: boolean): void => {
-    ctx.beginPath()
-    const y0 = flip ? 2 * baseY - ys[0] : ys[0]
-    ctx.moveTo(0, y0)
-    if (props.viz.waveCurve && n > 2) {
-      for (let i = 1; i < n; i++) {
-        const x0 = ((i - 1) / (n - 1)) * w
-        const x1 = (i / (n - 1)) * w
-        const y1 = flip ? 2 * baseY - ys[i] : ys[i]
-        const yp = flip ? 2 * baseY - ys[i - 1] : ys[i - 1]
-        ctx.quadraticCurveTo(x0, yp, (x0 + x1) / 2, (yp + y1) / 2)
-      }
-      const yl = flip ? 2 * baseY - ys[n - 1] : ys[n - 1]
-      ctx.lineTo(w, yl)
-    } else {
-      for (let i = 1; i < n; i++) {
-        ctx.lineTo((i / (n - 1)) * w, flip ? 2 * baseY - ys[i] : ys[i])
-      }
+  // 圆角矩形：柱子短的时候半径要跟着收，否则会画成一个胶囊
+  const bar = (x: number, y: number, bw: number, bh: number): void => {
+    const rr = Math.min(radius, bh / 2, bw / 2)
+    if (rr <= 0.5) {
+      ctx.fillRect(x, y, bw, bh)
+      return
     }
-    ctx.stroke()
+    ctx.beginPath()
+    ctx.moveTo(x + rr, y)
+    ctx.lineTo(x + bw - rr, y)
+    ctx.quadraticCurveTo(x + bw, y, x + bw, y + rr)
+    ctx.lineTo(x + bw, y + bh - rr)
+    ctx.quadraticCurveTo(x + bw, y + bh, x + bw - rr, y + bh)
+    ctx.lineTo(x + rr, y + bh)
+    ctx.quadraticCurveTo(x, y + bh, x, y + bh - rr)
+    ctx.lineTo(x, y + rr)
+    ctx.quadraticCurveTo(x, y, x + rr, y)
+    ctx.closePath()
+    ctx.fill()
   }
 
-  path(false)
-  // 上下双向：再画一条镜像线，视觉上是"以基线为中心张开"
-  if (dir === 'both') path(true)
+  for (let i = 0; i < n; i++) {
+    const h = minH + vals[i] * span
+    const x = i * slot + (slot - barW) / 2
+    if (dir === 'both') {
+      // 中线两侧各伸一半（至少各留 minH/2，太矮时按一半画）
+      const half = Math.max(h / 2, minH / 2)
+      bar(x, baseY - half, barW, half)
+      bar(x, baseY, barW, half)
+    } else if (dir === 'down') {
+      bar(x, baseY, barW, h)
+    } else {
+      bar(x, baseY - h, barW, h)
+    }
+  }
   ctx.globalAlpha = 1
 }
 
@@ -117,8 +136,9 @@ onMounted(() => {
   raf = requestAnimationFrame(draw)
 })
 onBeforeUnmount(() => cancelAnimationFrame(raf))
+// 形状类参数变了要立刻重画一帧，别等下一份数据
 watch(
-  () => props.viz.waveDir,
+  () => [props.viz.waveDir, props.viz.barMaxH, props.viz.barMinH, props.viz.barWidth],
   () => {
     lastDrawn = null
   },
@@ -132,7 +152,7 @@ watch(
     class="viz"
     :style="{
       top: `${top}px`,
-      height: `${H}px`,
+      height: `${vizCanvasHeight(viz)}px`,
       width: `${viz.waveWidth}%`,
       left: '50%',
       transform: 'translateX(-50%)',

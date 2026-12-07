@@ -4,7 +4,7 @@ import LyricStage from './LyricStage.vue'
 import MediaBar from './MediaBar.vue'
 import MediaProgress from './MediaProgress.vue'
 import Viz from './Viz.vue'
-import { settings, runtime, glassVisible, vizData } from '../core/store'
+import { settings, runtime, glassVisible, vizData, VIZ_PAD, vizCanvasHeight } from '../core/store'
 import {
   applyBoard,
   isTauri,
@@ -480,19 +480,17 @@ const coverStyle = computed(() =>
 
 const boardEl = ref<HTMLElement | null>(null)
 const contentEl = ref<HTMLElement | null>(null)
-/** 声线基线在内容区里的 y —— Canvas 顶边由它和伸展方向推出来 */
+/** 音乐响应的基线在内容区里的 y —— Canvas 顶边由它和画布高度推出来 */
 const vizTop = ref(0)
-const VIZ_H = 140
-const VIZ_PAD = 6
 
 const vizMotionOn = computed(() => settings.viz.on && settings.viz.motion)
 
 /**
- * 算声线基线。位置规则（用户定的）：
+ * 算音乐响应的基线。位置规则（用户定的）：
  * - bar：贴进度条；进度条被关掉/藏起来时回退到"当前播放行"
  * - center：当前播放行
  * - top / bottom：内容区上下边缘
- * 之后统一叠加 waveOffset。
+ * 之后统一叠加 waveOffset，再按画布高度把 Canvas 顶边推出来。
  */
 function calcVizTop(): void {
   const content = contentEl.value
@@ -527,7 +525,9 @@ function calcVizTop(): void {
   }
   y += settings.viz.waveOffset
   const dir = settings.viz.waveDir
-  const top = dir === 'up' ? y - VIZ_H : dir === 'down' ? y - VIZ_PAD : y - VIZ_H / 2
+  const canvasH = vizCanvasHeight(settings.viz)
+  const top =
+    dir === 'up' ? y - canvasH : dir === 'down' ? y - VIZ_PAD : y - canvasH / 2
   const next = Math.round(top)
   if (next !== vizTop.value) vizTop.value = next
 }
@@ -536,15 +536,22 @@ let vizPosTimer: ReturnType<typeof setInterval> | null = null
 let motionRaf = 0
 let lvSmooth = 0
 
-/** 律动只用 CSS 变量驱动：每帧只改一个自定义属性，不碰布局 */
+/**
+ * 律动只用 CSS 变量驱动：每帧只改一个自定义属性，不碰布局。
+ *
+ * 电平先做一次软膝压缩（`pow(level, 0.7)`）：音乐里大部分时间电平只有满值的
+ * 三到五成，线性映射出来亮度只差 3%，肉眼基本看不出来 —— 之前"开了没效果"
+ * 就是这个原因。开方之后小音量也能推出明显的起伏。
+ */
 function motionLoop(): void {
   motionRaf = requestAnimationFrame(motionLoop)
   const el = boardEl.value
   if (!el) return
   const strength = vizMotionOn.value ? settings.viz.motionStrength / 100 : 0
-  const target = Math.min(1, vizData.level * 1.6) * strength
+  const lv = vizData.level > 0 ? Math.pow(Math.min(1, vizData.level * 1.6), 0.7) : 0
+  const target = lv * strength
   // 起得快、落得慢，鼓点才"跳"得出来
-  lvSmooth += (target - lvSmooth) * (target > lvSmooth ? 0.45 : 0.12)
+  lvSmooth += (target - lvSmooth) * (target > lvSmooth ? 0.5 : 0.1)
   el.style.setProperty('--lv', lvSmooth.toFixed(3))
 }
 
@@ -925,7 +932,7 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
   transform: translateY(4px) scale(0.98);
 }
 
-/* 声线跟着词板一起显隐：静止时不该有一条亮线杵在那儿 */
+/* 音乐响应跟着词板一起显隐：静止时不该有一排柱子杵在那儿 */
 :deep(canvas.viz) {
   opacity: 0;
   transition: opacity 240ms ease;
@@ -934,19 +941,24 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
 .board.glass-always :deep(canvas.viz) {
   opacity: 1;
 }
-/* 暂停自动隐藏时连声线一起收（它属于歌词的一部分） */
+/* 暂停自动隐藏时连音乐响应一起收（它属于歌词的一部分） */
 .board.pause-hidden :deep(canvas.viz) {
   opacity: 0;
 }
 
-/* 音频律动：只改 filter，不碰布局 */
+/*
+ * 音乐律动：只改 filter，不碰布局。
+ *
+ * 系数是"看得见"和"晃眼"之间的折中：0.45 倍亮度差在深色玻璃上一眼能看出来，
+ * 再大就开始闪了。叠了软膝压缩后的 --lv 上限是 1，所以最亮就是 1.45 倍。
+ */
 .board.viz-motion.viz-m-bg .glass {
-  filter: brightness(calc(1 + var(--lv, 0) * 0.22));
+  filter: brightness(calc(1 + var(--lv, 0) * 0.45));
 }
 .board.viz-motion.viz-m-text .stage-wrap {
-  filter: brightness(calc(1 + var(--lv, 0) * 0.16));
+  filter: brightness(calc(1 + var(--lv, 0) * 0.3));
 }
 .board.viz-motion.viz-m-media .mprogress {
-  filter: brightness(calc(1 + var(--lv, 0) * 0.3));
+  filter: brightness(calc(1 + var(--lv, 0) * 0.6));
 }
 </style>

@@ -2718,34 +2718,19 @@ onBeforeUnmount(() => {
                             <i></i>
                           </label>
                         </div>
+                        <p class="hint">
+                          律动是靠调节亮度表现的：词板静止隐形时看不出来，鼠标移上去、或者开了「背景常显」才看得到。
+                        </p>
                       </Collapse>
 
                       <div class="swrow single">
                         <label class="switch">
-                          <span>声线</span>
+                          <span>音乐响应</span>
                           <input v-model="settings.viz.wave" type="checkbox" />
                           <i></i>
                         </label>
                       </div>
                       <Collapse :show="settings.viz.wave">
-                        <div class="row">
-                          <span class="lbl">形态</span>
-                          <div class="seg grow">
-                            <button
-                              :class="{ on: settings.viz.waveMode === 'wave' }"
-                              @click="settings.viz.waveMode = 'wave'"
-                            >
-                              波形
-                            </button>
-                            <button
-                              :class="{ on: settings.viz.waveMode === 'spectrum' }"
-                              @click="settings.viz.waveMode = 'spectrum'"
-                            >
-                              频谱
-                            </button>
-                          </div>
-                          <span class="val"></span>
-                        </div>
                         <div class="row">
                           <span class="lbl">位置</span>
                           <div class="seg grow four">
@@ -2780,9 +2765,9 @@ onBeforeUnmount(() => {
                           <span class="lbl">上下偏移</span>
                           <RangeNum
                             v-model="settings.viz.waveOffset"
-                            :min="-80"
-                            :max="80"
-                            :step="1"
+                            :min="-160"
+                            :max="160"
+                            :step="2"
                             unit="px"
                           />
                         </div>
@@ -2833,13 +2818,35 @@ onBeforeUnmount(() => {
                         </div>
                         <div class="cols">
                           <div class="row">
-                            <span class="lbl">粗细</span>
+                            <span class="lbl">最高高度</span>
                             <RangeNum
-                              v-model="settings.viz.waveThickness"
-                              :min="1"
-                              :max="4"
+                              v-model="settings.viz.barMaxH"
+                              :min="12"
+                              :max="200"
+                              :step="2"
+                              unit="px"
+                            />
+                          </div>
+                          <div class="row">
+                            <span class="lbl">最低高度</span>
+                            <RangeNum
+                              v-model="settings.viz.barMinH"
+                              :min="0"
+                              :max="60"
                               :step="1"
                               unit="px"
+                            />
+                          </div>
+                        </div>
+                        <div class="cols">
+                          <div class="row">
+                            <span class="lbl">柱宽</span>
+                            <RangeNum
+                              v-model="settings.viz.barWidth"
+                              :min="20"
+                              :max="100"
+                              :step="2"
+                              unit="%"
                             />
                           </div>
                           <div class="row">
@@ -2864,24 +2871,6 @@ onBeforeUnmount(() => {
                             />
                             <em>{{ settings.viz.waveColor }}</em>
                           </label>
-                          <span class="val"></span>
-                        </div>
-                        <div class="row">
-                          <span class="lbl">样式</span>
-                          <div class="seg grow">
-                            <button
-                              :class="{ on: settings.viz.waveCurve === 'line' }"
-                              @click="settings.viz.waveCurve = 'line'"
-                            >
-                              折线
-                            </button>
-                            <button
-                              :class="{ on: settings.viz.waveCurve === 'smooth' }"
-                              @click="settings.viz.waveCurve = 'smooth'"
-                            >
-                              曲线
-                            </button>
-                          </div>
                           <span class="val"></span>
                         </div>
                         <div class="swrow single">

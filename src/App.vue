@@ -48,7 +48,8 @@ function pushViz(): void {
       enabled: v.on && (v.motion || v.wave) && !!runtime.trackTitle,
       pauseInGame: settings.game.pauseViz,
       bands: v.waveBands,
-      spectrum: v.waveMode === 'spectrum',
+      // 柱状图就是频谱柱：低频在左，看着像播放器上的那种电平条
+      spectrum: true,
       soft: v.smooth === 'soft',
     })
   }, 200)

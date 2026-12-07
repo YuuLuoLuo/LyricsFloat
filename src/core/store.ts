@@ -84,10 +84,8 @@ export interface AppSettings {
     motionBg: boolean
     motionText: boolean
     motionMedia: boolean
-    /** 声线：一条跟着声音跳的线 */
+    /** 音乐响应：一排跟着声音跳的柱子 */
     wave: boolean
-    /** wave = 时域包络；spectrum = 频谱（低频在左） */
-    waveMode: 'wave' | 'spectrum'
     /**
      * 基线位置：bar = 贴进度条（进度条关闭回退居中）；
      * center = 当前播放行；top / bottom = 词板上下边缘
@@ -95,19 +93,21 @@ export interface AppSettings {
     wavePos: 'bar' | 'top' | 'center' | 'bottom'
     /** -80~80 px，叠在基线位置上 */
     waveOffset: number
-    /** 能量往哪边伸展 */
+    /** 柱子往哪边跳 */
     waveDir: 'up' | 'down' | 'both'
     /** 宽度百分比 60~100，100 = 跟随词板 */
     waveWidth: number
     /** 段数 16~96 */
     waveBands: number
-    /** 线条粗细 1~4px */
-    waveThickness: number
+    /** 柱宽占每格的比例 20~100（%） */
+    barWidth: number
+    /** 最高高度：能量满格时柱子多高（px） */
+    barMaxH: number
+    /** 最低高度：没声音时柱子还有多高（px） */
+    barMinH: number
     /** 透明度 0~100 */
     waveAlpha: number
     waveColor: string
-    /** 折线 / 平滑曲线 */
-    waveCurve: 'line' | 'smooth'
     /** 峰值残留：峰值缓慢下落，不立刻归零 */
     wavePeak: boolean
     /** 响应：跟手 = 释放快，柔和 = 释放慢 */
@@ -293,16 +293,16 @@ export const DEFAULTS: AppSettings = {
     motionText: true,
     motionMedia: false,
     wave: true,
-    waveMode: 'wave',
     wavePos: 'bar',
     waveOffset: 0,
-    waveDir: 'both',
+    waveDir: 'up',
     waveWidth: 100,
-    waveBands: 48,
-    waveThickness: 2,
+    waveBands: 40,
+    barWidth: 68,
+    barMaxH: 64,
+    barMinH: 4,
     waveAlpha: 85,
     waveColor: '#7fd4ff',
-    waveCurve: 'smooth',
     wavePeak: true,
     smooth: 'soft',
   },
@@ -502,15 +502,16 @@ function tame(s: AppSettings): AppSettings {
   // 音频可视化：数值夹到合法区间，枚举不认识就回默认（导入的 json 可能是手写的）
   const v = s.viz
   v.motionStrength = Math.min(100, Math.max(0, Math.round(Number(v.motionStrength) || 0)))
-  v.waveOffset = Math.min(80, Math.max(-80, Math.round(Number(v.waveOffset) || 0)))
+  v.waveOffset = Math.min(160, Math.max(-160, Math.round(Number(v.waveOffset) || 0)))
   v.waveWidth = Math.min(100, Math.max(60, Math.round(Number(v.waveWidth) || 100)))
-  v.waveBands = Math.min(96, Math.max(16, Math.round(Number(v.waveBands) || 48)))
-  v.waveThickness = Math.min(4, Math.max(1, Math.round(Number(v.waveThickness) || 2)))
+  v.waveBands = Math.min(96, Math.max(16, Math.round(Number(v.waveBands) || 40)))
+  v.barWidth = Math.min(100, Math.max(20, Math.round(Number(v.barWidth) || 68)))
+  v.barMaxH = Math.min(200, Math.max(12, Math.round(Number(v.barMaxH) || 64)))
+  v.barMinH = Math.min(60, Math.max(0, Math.round(Number(v.barMinH) || 4)))
+  if (v.barMinH > v.barMaxH) v.barMinH = v.barMaxH
   v.waveAlpha = Math.min(100, Math.max(0, Math.round(Number(v.waveAlpha ?? 85))))
-  if (v.waveMode !== 'spectrum') v.waveMode = 'wave'
   if (!['bar', 'top', 'center', 'bottom'].includes(v.wavePos)) v.wavePos = 'bar'
-  if (!['up', 'down', 'both'].includes(v.waveDir)) v.waveDir = 'both'
-  if (v.waveCurve !== 'line') v.waveCurve = 'smooth'
+  if (!['up', 'down', 'both'].includes(v.waveDir)) v.waveDir = 'up'
   if (v.smooth !== 'follow') v.smooth = 'soft'
   if (typeof v.waveColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(v.waveColor)) {
     v.waveColor = '#7fd4ff'
@@ -766,6 +767,22 @@ export interface Runtime {
  * 30fps 下白烧 CPU。这里用普通对象，Viz 组件在自己的 rAF 里读它。
  */
 export const vizData: { frame: VizFrame | null; level: number } = { frame: null, level: 0 }
+
+/** 音乐响应画布每边的留白 */
+export const VIZ_PAD = 6
+
+/**
+ * 画布高度：由「最高高度」和跳动方向推出来。
+ *
+ * Board 要用它算基线位置（canvas 顶边 = 基线 ± 半个画布），Viz 要用它设画布尺寸，
+ * 两边必须完全一致，否则柱子会被画布裁掉或者浮在离基线很远的地方。
+ * 上下双向跳动时两侧各要一份最高高度，所以是两倍。
+ */
+export function vizCanvasHeight(v: AppSettings['viz']): number {
+  const maxH = Math.max(12, v.barMaxH)
+  const body = v.waveDir === 'both' ? maxH * 2 : maxH
+  return Math.round(body + VIZ_PAD * 2)
+}
 
 export const runtime = reactive<Runtime>({
   locked: false,

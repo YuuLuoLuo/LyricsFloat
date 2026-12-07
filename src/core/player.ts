@@ -9,7 +9,7 @@
  */
 
 import { clock } from './clock'
-import { runtime, settings, isTauriEnv, pickOf, matchOf, trackKey } from './store'
+import { runtime, settings, isTauriEnv, pickOf, matchOf, trackKey, vizData } from './store'
 import { fetchLyric, getNowPlaying, listenNative, getCover, logLine, currentLabel } from './bridge'
 import type { LyricSourceSpec, Query } from './bridge'
 import { parseLyric, mergeTranslation, synthesizeWords } from './parser'
@@ -562,6 +562,31 @@ function startDemo(): void {
   runtime.playing = true
   clock.reset(0)
   clock.setPlaying(true)
+  startDemoViz()
+}
+
+let demoVizTimer: ReturnType<typeof setInterval> | null = null
+
+/**
+ * 浏览器预览里没有 Rust 那边的 WASAPI 采集，音乐响应/律动会一直是空的。
+ * 这里造一份假的频谱，调样式时能在浏览器里直接看到效果（只在预览里跑）。
+ */
+function startDemoViz(): void {
+  if (demoVizTimer) return
+  demoVizTimer = setInterval(() => {
+    const t = performance.now() / 1000
+    const n = Math.max(16, Math.min(96, settings.viz.waveBands))
+    const b = Array.from({ length: n }, (_, i) => {
+      // 低频高、高频低，再叠一层缓慢的鼓点，看着像真的频谱
+      const tilt = 1 - i / n
+      const wave = 0.45 + 0.45 * Math.sin(t * 2.1 + i * 0.42)
+      const beat = 0.55 + 0.45 * Math.sin(t * 6.2)
+      return Math.round(Math.max(0.04, Math.min(1, tilt * wave * beat + 0.08)) * 255)
+    })
+    const lv = Math.max(0.15, Math.min(1, 0.45 + 0.4 * Math.sin(t * 3.1)))
+    vizData.frame = { b, lv: Math.round(lv * 255) }
+    vizData.level = lv
+  }, 33)
 }
 
 export async function initPlayer(): Promise<() => void> {
