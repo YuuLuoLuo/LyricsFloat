@@ -691,6 +691,9 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
   flex: 1;
   min-height: 0;
   position: relative;
+  /* 压住音乐响应的画布（canvas.viz 是 z-index: 1）：
+     柱状图属于背景装饰，任何时候都不能盖在歌词上面 */
+  z-index: 2;
 }
 
 /* 信息栏在底部时，整块排到舞台后面去（顺序由 inline order 决定，这里不写死） */

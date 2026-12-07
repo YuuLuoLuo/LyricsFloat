@@ -285,14 +285,18 @@ function rowLook(index: number): Look {
     rotate = d * ANGLE * dir
     scale = ad === 0 ? cfg.currentScale : Math.max(0.62, 0.95 - ad * 0.06)
     // 模糊/淡出也吃两个滑块：以默认值（0.7 / 0.12）为 1 倍，保持现在的手感。
-    // 旋转模式本身糊得更深，所以同样的滑块数值在这里的绝对效果更大 —— 这正是
-    // "强度范围整体比关闭时高"的来源，不需要另设一套上限。
+    //
+    // 淡出要**按倍数压在基准透明度上**，不能写成 `1 - (1 - baseOp) * fk`：
+    // 那样 fk > 1（fadeStep 大于默认 0.12）时，0.42 的基准会被放大成
+    // `1 - 0.58*1.67 = 0.03` —— 上下句直接看不见，用户实测"最小也完全不可见"。
+    // 取幂只改衰减的快慢，不会把整行抹掉，并且有 0.12 的下限兜着。
     const bk = Math.max(0, cfg.blurStep) / 0.7
-    const fk = Math.max(0, cfg.fadeStep) / 0.12
-    const baseBlur = ad === 0 ? 0 : Math.min(cfg.blurMax * bk, (1.2 + ad) * bk)
-    blur = Math.min(10, baseBlur)
+    const fk = Math.max(0.15, cfg.fadeStep) / 0.12
+    // 基准比上一版收一点：旋转样式本身字号就小，同样的像素模糊看着更糊
+    const baseBlur = ad === 0 ? 0 : Math.min(cfg.blurMax * bk, (0.8 + ad * 0.7) * bk)
+    blur = Math.min(8, baseBlur)
     const baseOp = ad === 0 ? 1 : Math.max(0.12, 0.52 - ad * 0.1)
-    opacity = ad === 0 ? 1 : Math.max(0.04, 1 - (1 - baseOp) * fk)
+    opacity = ad === 0 ? 1 : Math.max(0.12, Math.pow(baseOp, fk))
     z = Math.max(1, 5 - ad)
   } else {
     scale = ad === 0 ? cfg.currentScale : Math.max(0.72, 1 - ad * 0.05)

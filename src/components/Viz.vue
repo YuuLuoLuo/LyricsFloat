@@ -205,6 +205,8 @@ watch(
 .viz {
   position: absolute;
   pointer-events: none;
-  z-index: 3;
+  /* 压在歌词下面：柱状图是背景层的装饰，不能盖住字。
+     歌词舞台在 Board.vue 里给了更高的层级（.stage-wrap z-index: 2）。 */
+  z-index: 1;
 }
 </style>
