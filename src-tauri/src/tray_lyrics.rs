@@ -67,6 +67,8 @@ pub struct TrayPlacement {
 
 static CFG: Mutex<Option<TrayCfg>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// 置顶守护线程是否已经在跑（只起一次）
+static KEEPER: AtomicBool = AtomicBool::new(false);
 /// 上一次 UIA 算出来的可用区间（物理像素 x 起止），UIA 失败时沿用
 static LAST_GAP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 上一次真正落地的矩形，用来判断"位置有没有变"，避免每句都刷日志
@@ -137,7 +139,65 @@ fn ensure_window(app: &tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     crate::window::effects::strip_caption(&win, false);
     let _ = win.set_always_on_top(true);
+    start_keeper(app.clone());
     Ok(())
+}
+
+/// 置顶守护。
+///
+/// 任务栏自己就是 TOPMOST：用户点它一下，资源管理器会把它抬到最顶层带里、排到我们
+/// 前面，歌词立刻沉下去（透过亚克力只能看到一层模糊的字）。被压到后面的窗口还会
+/// 被 WebView2 判定为"被遮挡"，页面里的定时器跟着停 —— 连歌词都不再走。
+///
+/// 所以每 0.6 秒重贴一次置顶。只在歌词窗口正显示时贴；开始菜单/通知中心/任务视图
+/// 这些系统浮层在前台时让开，否则歌词会盖在开始菜单上面。
+fn start_keeper(app: tauri::AppHandle) {
+    if KEEPER.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        if !is_running() {
+            continue;
+        }
+        if shell_overlay_in_front() {
+            continue;
+        }
+        if let Some(w) = app.get_webview_window("tray") {
+            #[cfg(windows)]
+            crate::window::effects::topmost_only(&w);
+            #[cfg(not(windows))]
+            let _ = &w;
+        }
+    });
+}
+
+/// 前台是不是系统浮层（开始菜单 / 搜索 / 通知中心 / 任务视图 / 小组件）。
+#[cfg(windows)]
+fn shell_overlay_in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(fg, &mut buf);
+        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        matches!(
+            class.as_str(),
+            "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "MultitaskingViewFrame"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "ForegroundStaging"
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_overlay_in_front() -> bool {
+    false
 }
 
 /// 算位置、移动窗口、显示。整个流程都在阻塞线程里跑（UIA 可能几十毫秒）。
@@ -199,30 +259,41 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     let off_x = (c.offset_x * scale).round() as i32;
     let off_y = (c.offset_y * scale).round() as i32;
 
-    // 只在"底部/顶部"的任务栏上做水平避让；竖排任务栏（Win10 老样式）退到固定段
+    // 只在"底部/顶部"的任务栏上做水平分区；竖排任务栏（Win10 老样式）整条就是一段
     let horizontal = tb_w >= tb_h;
-    let (zone_start, zone_end, fallback) = if !horizontal {
-        // 竖向任务栏：整条宽度就是窗口宽度，用固定段
-        (tb.left, tb.right, true)
-    } else if c.auto_avoid {
-        resolve_auto(tb, pad, min_w)
+    // 左 / 中 / 右 = 摆放的区域（各占三分之一）；自动避让 = 在这个区域里找图标空档。
+    // 两件事叠在一起：用户既能让它待在中间那一块，又能让它在那一块里避开图标。
+    let (zone_start, zone_end) = if horizontal {
+        fixed_zone(tb, pad, &c.position)
     } else {
-        let (a, b) = fixed_zone(tb, pad, &c.position);
-        (a, b, false)
+        (tb.left, tb.right)
+    };
+    let (gap_start, gap_end, fallback) = if c.auto_avoid && horizontal {
+        zone_gap(tb, zone_start, zone_end, min_w)
+    } else {
+        (zone_start, zone_end, false)
     };
 
-    let avail = zone_end - zone_start;
+    let avail = gap_end - gap_start;
     if avail < min_w {
         crate::logbuf::info(&format!("任务栏歌词：可用宽度只有 {avail}px，这一句不显示"));
         return hide(&win, "hidden", "可用宽度不足");
     }
 
-    // 宽度：可用宽度与设定上限取小；固定段落时也要留出左右留白
-    let width = max_w.min(avail - pad * 2).max(min_w.min(avail));
-    let x = (zone_start + (avail - width) / 2 + off_x).clamp(tb.left, (tb.right - width).max(tb.left));
+    // 宽度：可用宽度与设定上限取小。以前是 `avail - pad*2`，空档本身就不大时
+    // 结果永远等于空档宽度，调「最大宽度」看着毫无变化。
+    let width = max_w.min(avail).max(min_w.min(avail));
+    let x = (gap_start + (avail - width) / 2 + off_x).clamp(tb.left, (tb.right - width).max(tb.left));
     // 高度严格夹在任务栏里：上下各留 2px，字永远不会被屏幕边缘裁掉
     let height = (tb_h - 4).max(18);
     let y = (tb.top + (tb_h - height) / 2 + off_y).clamp(tb.top, (tb.bottom - height).max(tb.top));
+
+    // 尺寸/位置对齐到整逻辑像素：150% 缩放下 355px 物理 = 236.67 逻辑像素，
+    // WebView2 按 1.5 倍渲染时那条 1px 边框就会一边 1px 一边 2px（"边框粗细不同"）。
+    let snap = |v: f64| -> i32 {
+        ((v / scale).round() * scale).round() as i32
+    };
+    let (x, y, width, height) = (snap(x as f64), snap(y as f64), snap(width as f64), snap(height as f64));
 
     // 一次 SetWindowPos 完成移动 + 尺寸 + 置顶 + 显示。
     // 不能用 tao 的 set_position/set_size/show：它们会整份重写样式位，把置顶抹掉。
@@ -241,11 +312,11 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     };
     if changed {
         crate::logbuf::info(&format!(
-            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 模式={}{}",
+            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 上限={max_w} 空档={avail} 模式={}{}",
             if c.auto_avoid {
-                "自动避让"
+                format!("自动避让/{}", c.position)
             } else {
-                c.position.as_str()
+                c.position.clone()
             },
             if fallback { "（降级）" } else { "" }
         ));
@@ -310,15 +381,17 @@ fn place_blocking(_app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Stri
     Err("仅支持 Windows".into())
 }
 
-/// auto 模式：优先用这次 UIA 算出来的空档，其次上一次的，最后退固定安全区。
+/// 自动避让：在 [zone_start, zone_end] 这一段里找最大的图标空档。
+/// 优先用这次 UIA 算出来的，其次上一次的（且必须还落在这段里），最后退整段。
 /// 返回 (起, 止, 是否降级)。
 #[cfg(windows)]
-fn resolve_auto(
+fn zone_gap(
     tb: windows::Win32::Foundation::RECT,
-    pad: i32,
+    zone_start: i32,
+    zone_end: i32,
     min_w: i32,
 ) -> (i32, i32, bool) {
-    if let Some((a, b)) = scan_gaps(tb, pad) {
+    if let Some((a, b)) = scan_gaps(tb, zone_start, zone_end) {
         if b - a >= min_w {
             if let Ok(mut g) = LAST_GAP.lock() {
                 *g = Some((a, b));
@@ -327,21 +400,22 @@ fn resolve_auto(
         }
     }
     if let Some((a, b)) = last_gap() {
-        return (a, b, true);
+        if a >= zone_start && b <= zone_end {
+            return (a, b, true);
+        }
     }
-    let (a, b) = safe_zone(tb, pad);
-    (a, b, true)
+    (zone_start, zone_end, true)
 }
 
 fn last_gap() -> Option<(i32, i32)> {
     LAST_GAP.lock().ok().and_then(|g| *g)
 }
 
-/// 固定段：左 / 中 / 右，各占任务栏可用宽度的一部分
+/// 固定分区：左 / 中 / 右，各占任务栏可用宽度的三分之一
 #[cfg(windows)]
 fn fixed_zone(tb: windows::Win32::Foundation::RECT, pad: i32, pos: &str) -> (i32, i32) {
     let w = tb.right - tb.left - pad * 2;
-    let seg = (w / 3).max(120);
+    let seg = (w / 3).max(160);
     let start = tb.left + pad;
     match pos {
         "left" => (start, start + seg),
@@ -351,14 +425,6 @@ fn fixed_zone(tb: windows::Win32::Foundation::RECT, pad: i32, pos: &str) -> (i32
             (mid, mid + seg)
         }
     }
-}
-
-/// 兜底安全区：右侧给托盘留 200px，剩下靠中间的一段
-#[cfg(windows)]
-fn safe_zone(tb: windows::Win32::Foundation::RECT, pad: i32) -> (i32, i32) {
-    let start = tb.left + pad;
-    let end = (tb.right - pad - 200).max(start + 200);
-    (start, end)
 }
 
 /// 前台窗口是否铺满了所在显示器（全屏游戏、全屏视频、无边框全屏）。
@@ -417,9 +483,13 @@ fn foreground_covers_screen() -> bool {
     }
 }
 
-/// 用 UI Automation 读出任务栏上所有按钮的矩形，返回最大的连续空白。
+/// 用 UI Automation 读出任务栏上所有按钮的矩形，在 [start, end] 里返回最大的连续空白。
 #[cfg(windows)]
-fn scan_gaps(tb: windows::Win32::Foundation::RECT, pad: i32) -> Option<(i32, i32)> {
+fn scan_gaps(
+    tb: windows::Win32::Foundation::RECT,
+    start: i32,
+    end: i32,
+) -> Option<(i32, i32)> {
     use windows::core::{VARIANT, w};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -468,16 +538,15 @@ fn scan_gaps(tb: windows::Win32::Foundation::RECT, pad: i32) -> Option<(i32, i32
             used.push((a, b));
         }
 
-        // 在 [left+pad, right-pad] 里扣掉占用段，找最大空白
-        let start = tb.left + pad;
-        let end = tb.right - pad;
+        // 在 [start, end] 里扣掉占用段，找最大空白
         let mut best: Option<(i32, i32)> = None;
         let mut cursor = start;
         for (a, b) in used {
             if a > cursor {
-                let w = a.min(end) - cursor;
+                let hi = a.min(end);
+                let w = hi - cursor;
                 if w > 0 && best.map(|(x, y)| w > y - x).unwrap_or(true) {
-                    best = Some((cursor, a.min(end)));
+                    best = Some((cursor, hi));
                 }
             }
             cursor = cursor.max(b);
@@ -496,6 +565,6 @@ fn scan_gaps(tb: windows::Win32::Foundation::RECT, pad: i32) -> Option<(i32, i32
 }
 
 #[cfg(not(windows))]
-fn scan_gaps(_tb: (), _pad: i32) -> Option<(i32, i32)> {
+fn scan_gaps(_tb: (), _start: i32, _end: i32) -> Option<(i32, i32)> {
     None
 }

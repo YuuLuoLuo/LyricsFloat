@@ -198,6 +198,24 @@ pub fn place_topmost(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+/// 只把窗口重新抬到最顶层，不动位置尺寸、不抢焦点。
+///
+/// 任务栏（`Shell_TrayWnd`）自己就是 TOPMOST，用户点它一下，资源管理器会把它
+/// 抬到最顶层带里、排到我们前面 —— 表现就是「一点任务栏，歌词就沉到下面去了」。
+/// 所以要定期重贴一次，让歌词始终压在任务栏上。
+pub fn topmost_only(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::topmost_only(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
 /// 子类化窗口过程，接管 `WM_NCCALCSIZE`：整窗都算客户区，非客户区永远为 0。
 ///
 /// 这是"标题栏帧"的终极解法 —— 不管 WS_CAPTION 被谁（tao 的样式重写、
@@ -261,6 +279,21 @@ mod imp {
                 w.max(1),
                 h.max(1),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    /// 只重贴置顶层，位置尺寸都不动。
+    pub fn topmost_only(hwnd: HWND) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }

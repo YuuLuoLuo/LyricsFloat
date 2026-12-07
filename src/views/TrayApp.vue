@@ -18,7 +18,7 @@ let tickTimer: ReturnType<typeof setInterval> | null = null
 let syncTimer: ReturnType<typeof setInterval> | null = null
 let stopPlayer: (() => void) | null = null
 /** 上一次真正显示的是哪一句（换句才触发重排与滚动重置） */
-const shownIdx = ref(-1)
+const shownIdx = ref(-2)
 
 const doc = computed(() => runtime.doc)
 
@@ -114,14 +114,47 @@ watch(
 
 onMounted(async () => {
   // 每窗口独立跑一遍播放循环：tick 是广播的，歌词命中缓存不会重新联网
-  stopPlayer = await initPlayer()
+  try {
+    stopPlayer = await initPlayer()
+    void logLine('INFO', '任务栏歌词窗口：播放循环已启动')
+  } catch (e) {
+    // 播放循环挂了这个窗口就永远不会换词，得留痕（否则日志里一条都没有）
+    void logLine('ERROR', `任务栏歌词窗口：播放循环启动失败（${String(e)}）`)
+  }
   tickTimer = setInterval(() => {
     now.value = clock.read()
     checkFrozen()
+    heartbeat()
   }, 120)
   syncTimer = setInterval(pullSettings, 900)
   await nextTick(measure)
+  void logLine(
+    'INFO',
+    `任务栏歌词窗口：挂载 doc=${doc.value ? doc.value.lines.length : 0}行 ` +
+      `曲目=${runtime.trackTitle || '无'} 显形=${runtime.revealed ? 1 : 0}`,
+  )
 })
+
+/**
+ * 心跳：每 20 秒一行，记下"这个窗口自己看到的"歌词状态。
+ *
+ * 出问题时能一眼分清三种情况：
+ * - 有心跳、idx 一直是 -1 → 时钟没被推起来（播放器没在播，或 tick 没到）
+ * - 有心跳、idx 在变、任务栏没变 → 文本渲染/窗口位置的问题
+ * - 没有心跳 → 这个窗口的定时器被挂起了（被遮挡）
+ */
+let lastBeat = 0
+function heartbeat(): void {
+  if (!isTauri) return
+  const t = Date.now()
+  if (t - lastBeat < 20000) return
+  lastBeat = t
+  void logLine(
+    'INFO',
+    `任务栏歌词窗口：心跳 idx=${idx.value} now=${(now.value / 1000).toFixed(1)}s ` +
+      `行数=${doc.value ? doc.value.lines.length : 0} 播放=${runtime.playing ? 1 : 0}`,
+  )
+}
 
 /**
  * 自检：在播、有歌词，曲子时间却 5 秒没动 —— 说明这个窗口被冻住了。
@@ -224,12 +257,11 @@ body,
   user-select: none;
 }
 
-/* 显示范围预览：把窗口实际占的那块画出来，调最大宽度 / 微调时一眼能看到边界 */
+/* 显示范围预览：把窗口实际占的那块画出来，调最大宽度 / 微调时一眼能看到边界。
+   用真边框而不是 inset 阴影：阴影在 150% 缩放下会被合成器抹成一边粗一边细。 */
 .tray.dbg {
-  background: rgba(0, 0, 0, 0.62);
-  box-shadow:
-    inset 0 0 0 1px rgba(127, 212, 255, 0.9),
-    inset 0 0 14px rgba(127, 212, 255, 0.16);
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(127, 212, 255, 0.92);
 }
 
 .line {
