@@ -55,7 +55,7 @@ function draw(): void {
   raf = requestAnimationFrame(draw)
   const c = canvas.value
   if (!c) return
-  if (!props.viz.on || !props.viz.wave) return
+  if (!props.viz.on) return
   // 直接读非响应式数据：30fps 的推送不该惊动 Vue 的依赖系统
   const f = vizData.frame
   if (!f || !f.b.length) return
@@ -188,7 +188,7 @@ watch(
 
 <template>
   <canvas
-    v-show="viz.on && viz.wave"
+    v-show="viz.on"
     ref="canvas"
     class="viz"
     :style="{

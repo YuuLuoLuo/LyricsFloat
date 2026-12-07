@@ -45,7 +45,7 @@ function pushViz(): void {
     // 没有曲目时也停掉采集：词板都没歌，一条跟着系统音效跳的线没有意义，
     // 还白白占着音频线程
     void vizConfigure({
-      enabled: v.on && v.wave && !!runtime.trackTitle,
+      enabled: v.on && !!runtime.trackTitle,
       pauseInGame: settings.game.pauseViz,
       bands: v.waveBands,
       // 柱状图就是频谱柱：低频在左，看着像播放器上的那种电平条

@@ -77,7 +77,6 @@ export interface AppSettings {
     /** 总开关：关掉就停掉采集线程 */
     on: boolean
     /** 音乐响应：一排跟着声音跳的柱子 */
-    wave: boolean
     /**
      * 基线位置：bar = 贴进度条（进度条关闭回退居中）；
      * center = 当前播放行；top / bottom = 词板上下边缘
@@ -285,7 +284,6 @@ export const DEFAULTS: AppSettings = {
   view: { rotate: false, translation: false, karaoke: false },
   viz: {
     on: false,
-    wave: true,
     wavePos: 'bar',
     waveOffset: 0,
     waveDir: 'up',

@@ -2679,20 +2679,13 @@ onBeforeUnmount(() => {
                     <h3>音频可视化</h3>
                     <div class="swrow single">
                       <label class="switch">
-                        <span>启用（跟随系统声音）</span>
+                        <span>音乐响应（跟随系统声音）</span>
                         <input v-model="settings.viz.on" type="checkbox" />
                         <i></i>
                       </label>
                     </div>
                     <Collapse :show="settings.viz.on">
-                      <div class="swrow single">
-                        <label class="switch">
-                          <span>音乐响应</span>
-                          <input v-model="settings.viz.wave" type="checkbox" />
-                          <i></i>
-                        </label>
-                      </div>
-                      <Collapse :show="settings.viz.wave">
+                      <Collapse :show="settings.viz.on">
                         <div class="row">
                           <span class="lbl">位置</span>
                           <div class="seg grow four">

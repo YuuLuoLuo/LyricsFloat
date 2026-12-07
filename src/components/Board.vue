@@ -492,7 +492,7 @@ const vizTop = ref(0)
  */
 function calcVizTop(): void {
   const content = contentEl.value
-  if (!content || !settings.viz.on || !settings.viz.wave) return
+  if (!content || !settings.viz.on) return
   const cr = content.getBoundingClientRect()
   if (cr.height < 2) return
   const barEl = content.querySelector('.mprogress') as HTMLElement | null
