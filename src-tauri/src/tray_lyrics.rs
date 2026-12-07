@@ -142,17 +142,30 @@ fn ensure_window(app: &tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("创建任务栏歌词窗口失败：{e}"))?;
 
     // 不抢焦点、点击穿透：任务栏那块地方本该留给用户的图标
-    #[cfg(windows)]
-    crate::window::effects::set_click_through(&win, true);
-    // 顺序很重要：`set_always_on_top` 会用 SetWindowLongW 整份重写样式位，
-    // 把摘掉的 WS_CAPTION 又写回去 —— 任务栏上就会出现一条白底标题栏。
-    // 所以先设置顶、再摘标题栏，最后用 WM_NCCALCSIZE 子类化把非客户区彻底抹平。
-    let _ = win.set_always_on_top(true);
-    #[cfg(windows)]
-    {
-        crate::window::effects::strip_caption(&win, false);
-        crate::window::effects::subclass_frameless(&win);
-    }
+    //
+    // 这几步必须**在主线程**做：`SetWindowSubclass` 只能在窗口所属线程装，
+    // 从异步命令的工作线程调用会直接失败（返回 FALSE、我们又把结果吞了），
+    // 于是 WM_NCCALCSIZE 没人接管，DWM 照旧在窗口顶部画那条白底标题栏。
+    let w2 = win.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(windows)]
+        {
+            crate::window::effects::set_click_through(&w2, true);
+            // 先设置顶（tao 会整份重写样式位，把摘掉的 WS_CAPTION 又写回去）
+            let _ = w2.set_always_on_top(true);
+            crate::window::effects::strip_caption(&w2, false);
+            let ok = crate::window::effects::subclass_frameless(&w2);
+            crate::window::effects::dwm_frameless(&w2);
+            crate::logbuf::info(&format!(
+                "任务栏歌词：窗口样式已清理（无边框子类={}）",
+                if ok { "装上" } else { "失败" }
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &w2;
+        }
+    });
     start_keeper(app.clone());
     Ok(())
 }
@@ -296,15 +309,17 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
 
     // 只在"底部/顶部"的任务栏上做水平分区；竖排任务栏（Win10 老样式）整条就是一段
     let horizontal = tb_w >= tb_h;
-    // 左 / 中 / 右 = 摆放的区域（各占三分之一）；自动避让 = 在这个区域里找图标空档。
-    // 两件事叠在一起：用户既能让它待在中间那一块，又能让它在那一块里避开图标。
+    // 左 / 中 / 右 = 想去哪一带；自动避让 = 在那一带里绕开图标。
     let (zone_start, zone_end) = if horizontal {
         fixed_zone(tb, pad, &c.position)
     } else {
-        (tb.left, tb.right)
+        (tb.left + pad, tb.right - pad)
     };
     let (gap_start, gap_end, fallback) = if c.auto_avoid && horizontal {
-        zone_gap(tb, zone_start, zone_end, min_w)
+        // 空档从**整条任务栏**里找，再挑靠近目标区域的那一块。
+        // 只在区域里找的话，区域边界会把连着的空白切断：右侧时窗口右边被时钟挡、
+        // 左边被区域边界挡住，宽度永远长不上去（表现就是"加最大宽度把右边砍掉了"）。
+        pick_gap(tb, pad, &c.position, min_w)
     } else {
         (zone_start, zone_end, false)
     };
@@ -316,31 +331,35 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     }
 
     // 宽度 = min(最大宽度, 这块地方真正给得出的宽度)。
-    //
-    // 「给得出的宽度」在自动避让命中空档时就是空档本身：以前这里只看区域宽度，
-    // 结果窗口比空档还宽，两侧直接压在图标上（用户实测左/右都压）。宽度调到
-    // 比空档小才有意义，所以上限和空档取小，两者都是"更严"的一方说了算。
+    // 命中空档时「给得出的宽度」就是空档本身，绝不超过 —— 超过了就压图标。
     let gap_len = gap_end - gap_start;
     let span = if c.auto_avoid && !fallback {
         gap_len
     } else {
         zone_len
     };
+    if span < min_w {
+        crate::logbuf::info(&format!("任务栏歌词：空档只有 {span}px，这一句不显示"));
+        return hide(&win, "hidden", "空档不足");
+    }
     let width = max_w.min(span).max(min_w.min(span));
+    // 朝哪边长大：左 = 贴左边界往右长；右 = 贴右边界往左长（加宽度时向左扩展，
+    // 不会因为右边是图标/时钟就被砍掉）；中 = 两边对称。
     let base_x = if c.auto_avoid && !fallback {
-        // 找到图标空档：在空档里居中
-        gap_start + (gap_len - width) / 2
-    } else if c.auto_avoid {
-        // 降级（没读到图标）：贴着远离任务栏边缘的一侧，别一上来就压住开始菜单/时钟
         match c.position.as_str() {
-            "left" => zone_end - width,
-            "right" => zone_start,
-            _ => zone_start + (zone_len - width) / 2,
+            "left" => gap_start,
+            "right" => gap_end - width,
+            _ => gap_start + (gap_len - width) / 2,
         }
     } else {
-        zone_start + (zone_len - width) / 2
+        match c.position.as_str() {
+            "left" => zone_start,
+            "right" => zone_end - width,
+            _ => zone_start + (zone_len - width) / 2,
+        }
     };
-    let x = (base_x + off_x).clamp(zone_start, (zone_end - width).max(zone_start));
+    // 夹在任务栏里（不是夹在区域里：右侧加宽时本来就要往区域外扩）
+    let x = (base_x + off_x).clamp(tb.left + pad, (tb.right - pad - width).max(tb.left + pad));
     // 高度严格夹在任务栏里：上下各留 2px，字永远不会被屏幕边缘裁掉
     let height = (tb_h - 4).max(18);
     let y = (tb.top + (tb_h - height) / 2 + off_y).clamp(tb.top, (tb.bottom - height).max(tb.top));
@@ -445,30 +464,45 @@ fn place_blocking(_app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Stri
     Err("仅支持 Windows".into())
 }
 
-/// 自动避让：在 [zone_start, zone_end] 这一段里找最大的图标空档。
-/// 优先用这次 UIA 算出来的，其次上一次的（且必须还落在这段里），最后退整段。
+/// 自动避让：从整条任务栏的空档里挑一块，位置由「左 / 中 / 右」决定。
+///
+/// 优先用这次 UIA 算出来的；没有合法空档时退上一次的；再不行退整条可用宽度
+/// （标记为降级：调用方会按区域摆，不再假装在避让）。
 /// 返回 (起, 止, 是否降级)。
 #[cfg(windows)]
-fn zone_gap(
+fn pick_gap(
     tb: windows::Win32::Foundation::RECT,
-    zone_start: i32,
-    zone_end: i32,
+    pad: i32,
+    position: &str,
     min_w: i32,
 ) -> (i32, i32, bool) {
-    if let Some((a, b)) = scan_gaps(tb, zone_start, zone_end) {
-        if b - a >= min_w {
-            if let Ok(mut g) = LAST_GAP.lock() {
-                *g = Some((a, b));
-            }
-            return (a, b, false);
+    let left = tb.left + pad;
+    let right = tb.right - pad;
+    let mid = (left + right) / 2;
+    let gaps: Vec<(i32, i32)> = space_gaps(tb, pad)
+        .into_iter()
+        .filter(|(a, b)| b - a >= min_w)
+        .collect();
+    let picked = match position {
+        "left" => gaps.iter().min_by_key(|(a, _)| *a).copied(),
+        "right" => gaps.iter().max_by_key(|(_, b)| *b).copied(),
+        _ => gaps
+            .iter()
+            .min_by_key(|(a, b)| (((a + b) / 2) - mid).abs())
+            .copied(),
+    };
+    if let Some((a, b)) = picked {
+        if let Ok(mut g) = LAST_GAP.lock() {
+            *g = Some((a, b));
         }
+        return (a, b, false);
     }
     if let Some((a, b)) = last_gap() {
-        if a >= zone_start && b <= zone_end {
+        if a >= left && b <= right && b - a >= min_w {
             return (a, b, true);
         }
     }
-    (zone_start, zone_end, true)
+    (left, right, true)
 }
 
 fn last_gap() -> Option<(i32, i32)> {
@@ -549,27 +583,24 @@ fn foreground_covers_screen() -> bool {
 
 /// 用 UI Automation 读出任务栏上所有按钮的矩形，在 [start, end] 里返回最大的连续空白。
 #[cfg(windows)]
-fn scan_gaps(
-    _tb: windows::Win32::Foundation::RECT,
-    start: i32,
-    end: i32,
-) -> Option<(i32, i32)> {
+fn space_gaps(tb: windows::Win32::Foundation::RECT, pad: i32) -> Vec<(i32, i32)> {
     use windows::core::{VARIANT, w};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants,
+        CUIAutomation, IUIAutomation, TreeScope_Descendants,
     };
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
-        let root: IUIAutomationElement = uia.ElementFromHandle(hwnd).ok()?;
-        let all = root.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition().ok()?).ok()?;
-        let n = all.Length().ok()?;
+        let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) else { return Vec::new() };
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) else { return Vec::new() };
+        let Ok(root) = uia.ElementFromHandle(hwnd) else { return Vec::new() };
+        let Ok(cond) = uia.CreateTrueCondition() else { return Vec::new() };
+        let Ok(all) = root.FindAll(TreeScope_Descendants, &cond) else { return Vec::new() };
+        let Ok(n) = all.Length() else { return Vec::new() };
 
         // 收集所有"像按钮"的矩形
         let mut rects: Vec<(i32, i32)> = Vec::new();
@@ -607,15 +638,16 @@ fn scan_gaps(
             used.push((a, b));
         }
 
-        // 在 [start, end] 里扣掉占用段，找最大空白
-        let mut best: Option<(i32, i32)> = None;
+        // 在整条任务栏里扣掉占用段，收集所有空白区间（从左到右）
+        let start = tb.left + pad;
+        let end = tb.right - pad;
+        let mut gaps: Vec<(i32, i32)> = Vec::new();
         let mut cursor = start;
         for (a, b) in used {
             if a > cursor {
                 let hi = a.min(end);
-                let w = hi - cursor;
-                if w > 0 && best.map(|(x, y)| w > y - x).unwrap_or(true) {
-                    best = Some((cursor, hi));
+                if hi > cursor {
+                    gaps.push((cursor, hi));
                 }
             }
             cursor = cursor.max(b);
@@ -624,21 +656,17 @@ fn scan_gaps(
             }
         }
         if cursor < end {
-            let w = end - cursor;
-            if w > 0 && best.map(|(x, y)| w > y - x).unwrap_or(true) {
-                best = Some((cursor, end));
-            }
+            gaps.push((cursor, end));
         }
         // 每次识别记一行：读不到按钮（used_n=0）和"读到了但没有空档"要能分开
         log_once(&format!(
-            "任务栏歌词：识别到 {used_n} 个图标，区间 [{start},{end}] 最大空档 {}",
-            best.map(|(a, b)| b - a).unwrap_or(0)
+            "任务栏歌词：识别到 {used_n} 个图标，空白区间 {gaps:?}"
         ));
-        best
+        gaps
     }
 }
 
 #[cfg(not(windows))]
-fn scan_gaps(_tb: (), _start: i32, _end: i32) -> Option<(i32, i32)> {
-    None
+fn space_gaps(_tb: (), _pad: i32) -> Vec<(i32, i32)> {
+    Vec::new()
 }

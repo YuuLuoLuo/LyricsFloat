@@ -222,11 +222,32 @@ pub fn topmost_only(win: &WebviewWindow) {
 /// DWM 的帧缓存）塞回来，非客户区不存在，DWM 就没有地方画标题栏/边框。
 /// 光靠 strip_caption 摘样式位不够：帧画出来之后样式位是干净的，
 /// 轮询没有变化可清、不触发框架重算，帧就一直留到下次 resize。
-pub fn subclass_frameless(win: &WebviewWindow) {
+pub fn subclass_frameless(win: &WebviewWindow) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return hwnd_of(win)
+            .map(|h| imp::subclass_frameless(h))
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        false
+    }
+}
+
+/// 把整窗交给 DWM 当客户区（`MARGINS { -1 }`）。
+///
+/// 样式位摘干净 + `WM_NCCALCSIZE` 归零之后，正常不会有标题栏；但**窗口创建那一
+/// 刻的帧**是 DWM 按当时的样式画的（那时 tao 还带着 WS_CAPTION、非客户区也还没
+/// 归零），帧一旦缓存下来，之后样式位再干净也不会自动重画 —— 任务栏上就留着一条
+/// 白底标题栏，PrintWindow 抓不到它、样式位查出来也是干净的，特别难查。
+/// 明确告诉 DWM"整窗都是客户区"，它的标题栏渲染路径就彻底关掉了。
+pub fn dwm_frameless(win: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         if let Some(hwnd) = hwnd_of(win) {
-            imp::subclass_frameless(hwnd);
+            imp::dwm_frameless(hwnd);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -575,10 +596,22 @@ mod imp {
 
     /// 安装子类化。同一个窗口重复调用只替换一次（SetWindowSubclass 本身对
     /// 同一 (hwnd, proc, id) 幂等）。
-    pub fn subclass_frameless(hwnd: HWND) {
+    pub fn subclass_frameless(hwnd: HWND) -> bool {
         use windows::Win32::UI::Shell::SetWindowSubclass;
+        unsafe { SetWindowSubclass(hwnd, Some(frameless_proc), SUBCLASS_ID, 0).as_bool() }
+    }
+
+    pub fn dwm_frameless(hwnd: HWND) {
+        use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+        use windows::Win32::UI::Controls::MARGINS;
+        let m = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
         unsafe {
-            let _ = SetWindowSubclass(hwnd, Some(frameless_proc), SUBCLASS_ID, 0);
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
         }
     }
 }

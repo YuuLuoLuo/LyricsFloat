@@ -17,6 +17,7 @@ const now = ref(clock.read())
 let tickTimer: ReturnType<typeof setInterval> | null = null
 let syncTimer: ReturnType<typeof setInterval> | null = null
 let stopPlayer: (() => void) | null = null
+let ro: ResizeObserver | null = null
 /** 上一次真正显示的是哪一句（换句才触发重排与滚动重置） */
 const shownIdx = ref(-2)
 
@@ -74,6 +75,9 @@ const idle = computed(() => {
   return now.value - l.start > 12000
 })
 
+/** 缩到极限还放不下时改用省略号兜底（缩成 0.5 倍以下就看不清了） */
+const shrinkClip = ref(false)
+
 function measure(): void {
   const el = inner.value
   if (!el) return
@@ -82,10 +86,13 @@ function measure(): void {
   // 缩小模式：按"内容宽 / 容器宽"等比缩，字号本身不变（避免换句时字号跳）
   if (mode === 'shrink') {
     const ratio = el.clientWidth / Math.max(1, el.scrollWidth)
-    el.style.setProperty('--fit', String(Math.min(1, ratio)))
+    // 最低只缩到 0.55：再小就成一条糊线了，不如换成省略号
+    el.style.setProperty('--fit', String(Math.max(0.55, Math.min(1, ratio))))
+    shrinkClip.value = ratio < 0.55
     needScroll.value = false
     return
   }
+  shrinkClip.value = false
   el.style.setProperty('--fit', '1')
   if (mode !== 'scroll') {
     needScroll.value = false
@@ -136,6 +143,14 @@ onMounted(async () => {
     void pumpIfStale()
   }, 120)
   syncTimer = setInterval(pullSettings, 900)
+  // 窗口宽度会变（最大宽度、避让空档变化），字号却没变 —— 只靠换句时的
+  // measure() 会漏掉"宽度变了"这种情况，字就一直是按旧宽度缩的。
+  // 直接盯容器尺寸，变了就重量一次。
+  if (typeof ResizeObserver !== 'undefined') {
+    ro = new ResizeObserver(() => void nextTick(measure))
+    const root = document.querySelector('.tray')
+    if (root) ro.observe(root)
+  }
   await nextTick(measure)
   void logLine(
     'INFO',
@@ -199,6 +214,8 @@ function checkFrozen(): void {
 }
 
 onBeforeUnmount(() => {
+  ro?.disconnect()
+  ro = null
   if (tickTimer) clearInterval(tickTimer)
   if (syncTimer) clearInterval(syncTimer)
   stopPlayer?.()
@@ -232,7 +249,7 @@ onBeforeUnmount(() => {
         class="line"
         :class="{
           scroll: needScroll,
-          ellipsis: settings.tray.scroll === 'ellipsis',
+          ellipsis: settings.tray.scroll === 'ellipsis' || shrinkClip,
           shrink: settings.tray.scroll === 'shrink',
           idle,
         }"
