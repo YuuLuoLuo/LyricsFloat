@@ -155,49 +155,70 @@ fn start_keeper(app: tauri::AppHandle) {
     if KEEPER.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        if !is_running() {
-            continue;
-        }
-        if shell_overlay_in_front() {
-            continue;
-        }
-        if let Some(w) = app.get_webview_window("tray") {
-            #[cfg(windows)]
-            crate::window::effects::topmost_only(&w);
-            #[cfg(not(windows))]
-            let _ = &w;
+    std::thread::spawn(move || {
+        let mut tick: u32 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if !is_running() {
+                continue;
+            }
+            let class = foreground_class();
+            // 开始菜单/搜索/通知中心/任务视图在前台时让开，盖上去很难看
+            if is_shell_overlay(&class) {
+                continue;
+            }
+            tick = tick.wrapping_add(1);
+            // 前台是任务栏时每 150ms 贴一次：用户点任务栏的瞬间就抢回来，不会先消失半秒；
+            // 其余时候 1.2 秒一次就够，别每拍都动 z-order
+            let hot = is_taskbar(&class);
+            if !(hot || tick % 8 == 0) {
+                continue;
+            }
+            if let Some(w) = app.get_webview_window("tray") {
+                #[cfg(windows)]
+                crate::window::effects::topmost_only(&w);
+                #[cfg(not(windows))]
+                let _ = &w;
+            }
         }
     });
 }
 
-/// 前台是不是系统浮层（开始菜单 / 搜索 / 通知中心 / 任务视图 / 小组件）。
+/// 前台窗口的类名
 #[cfg(windows)]
-fn shell_overlay_in_front() -> bool {
+fn foreground_class() -> String {
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
-            return false;
+            return String::new();
         }
         let mut buf = [0u16; 128];
         let n = GetClassNameW(fg, &mut buf);
-        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-        matches!(
-            class.as_str(),
-            "Windows.UI.Core.CoreWindow"
-                | "XamlExplorerHostIslandWindow"
-                | "MultitaskingViewFrame"
-                | "TopLevelWindowForOverflowXamlIsland"
-                | "ForegroundStaging"
-        )
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 }
 
 #[cfg(not(windows))]
-fn shell_overlay_in_front() -> bool {
-    false
+fn foreground_class() -> String {
+    String::new()
+}
+
+/// 系统浮层（开始菜单 / 搜索 / 通知中心 / 任务视图 / 小组件）
+fn is_shell_overlay(class: &str) -> bool {
+    matches!(
+        class,
+        "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "ForegroundStaging"
+    )
+}
+
+/// 任务栏本体
+fn is_taskbar(class: &str) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
 /// 算位置、移动窗口、显示。整个流程都在阻塞线程里跑（UIA 可能几十毫秒）。
