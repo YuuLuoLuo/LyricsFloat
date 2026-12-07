@@ -2167,6 +2167,11 @@ onBeforeUnmount(() => {
                   <input v-model="settings.game.disableMedia" type="checkbox" :disabled="mediaLocked" />
                   <i></i>
                 </label>
+                <label class="switch">
+                  <span>暂停音频可视化</span>
+                  <input v-model="settings.game.pauseViz" type="checkbox" />
+                  <i></i>
+                </label>
               </div>
               <Collapse :show="settings.game.hideInfo && settings.info.show">
                 <div class="swrow">
@@ -2667,6 +2672,244 @@ onBeforeUnmount(() => {
                           :step="0.01"
                           :decimals="2"
                         />
+                      </div>
+                    </Collapse>
+
+                    <h3>音频可视化</h3>
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>启用（跟随系统声音）</span>
+                        <input v-model="settings.viz.on" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <Collapse :show="settings.viz.on">
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>音乐律动</span>
+                          <input v-model="settings.viz.motion" type="checkbox" />
+                          <i></i>
+                        </label>
+                      </div>
+                      <Collapse :show="settings.viz.motion">
+                        <div class="row">
+                          <span class="lbl">强度</span>
+                          <RangeNum
+                            v-model="settings.viz.motionStrength"
+                            :min="0"
+                            :max="100"
+                            :step="1"
+                          />
+                        </div>
+                        <div class="swrow three">
+                          <label class="switch">
+                            <span>背景</span>
+                            <input v-model="settings.viz.motionBg" type="checkbox" />
+                            <i></i>
+                          </label>
+                          <label class="switch">
+                            <span>歌词</span>
+                            <input v-model="settings.viz.motionText" type="checkbox" />
+                            <i></i>
+                          </label>
+                          <label class="switch">
+                            <span>信息与控件</span>
+                            <input v-model="settings.viz.motionMedia" type="checkbox" />
+                            <i></i>
+                          </label>
+                        </div>
+                      </Collapse>
+
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>声线</span>
+                          <input v-model="settings.viz.wave" type="checkbox" />
+                          <i></i>
+                        </label>
+                      </div>
+                      <Collapse :show="settings.viz.wave">
+                        <div class="row">
+                          <span class="lbl">形态</span>
+                          <div class="seg grow">
+                            <button
+                              :class="{ on: settings.viz.waveMode === 'wave' }"
+                              @click="settings.viz.waveMode = 'wave'"
+                            >
+                              波形
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.waveMode === 'spectrum' }"
+                              @click="settings.viz.waveMode = 'spectrum'"
+                            >
+                              频谱
+                            </button>
+                          </div>
+                          <span class="val"></span>
+                        </div>
+                        <div class="row">
+                          <span class="lbl">位置</span>
+                          <div class="seg grow four">
+                            <button
+                              :class="{ on: settings.viz.wavePos === 'bar' }"
+                              @click="settings.viz.wavePos = 'bar'"
+                            >
+                              进度条
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.wavePos === 'top' }"
+                              @click="settings.viz.wavePos = 'top'"
+                            >
+                              上
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.wavePos === 'center' }"
+                              @click="settings.viz.wavePos = 'center'"
+                            >
+                              居中
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.wavePos === 'bottom' }"
+                              @click="settings.viz.wavePos = 'bottom'"
+                            >
+                              下
+                            </button>
+                          </div>
+                          <span class="val"></span>
+                        </div>
+                        <div class="row">
+                          <span class="lbl">上下偏移</span>
+                          <RangeNum
+                            v-model="settings.viz.waveOffset"
+                            :min="-80"
+                            :max="80"
+                            :step="1"
+                            unit="px"
+                          />
+                        </div>
+                        <div class="row">
+                          <span class="lbl">跳动方向</span>
+                          <div class="seg grow">
+                            <button
+                              :class="{ on: settings.viz.waveDir === 'up' }"
+                              @click="settings.viz.waveDir = 'up'"
+                            >
+                              上
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.waveDir === 'down' }"
+                              @click="settings.viz.waveDir = 'down'"
+                            >
+                              下
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.waveDir === 'both' }"
+                              @click="settings.viz.waveDir = 'both'"
+                            >
+                              上下
+                            </button>
+                          </div>
+                          <span class="val"></span>
+                        </div>
+                        <div class="cols">
+                          <div class="row">
+                            <span class="lbl">宽度</span>
+                            <RangeNum
+                              v-model="settings.viz.waveWidth"
+                              :min="60"
+                              :max="100"
+                              :step="5"
+                              unit="%"
+                            />
+                          </div>
+                          <div class="row">
+                            <span class="lbl">段数</span>
+                            <RangeNum
+                              v-model="settings.viz.waveBands"
+                              :min="16"
+                              :max="96"
+                              :step="8"
+                            />
+                          </div>
+                        </div>
+                        <div class="cols">
+                          <div class="row">
+                            <span class="lbl">粗细</span>
+                            <RangeNum
+                              v-model="settings.viz.waveThickness"
+                              :min="1"
+                              :max="4"
+                              :step="1"
+                              unit="px"
+                            />
+                          </div>
+                          <div class="row">
+                            <span class="lbl">透明度</span>
+                            <RangeNum
+                              v-model="settings.viz.waveAlpha"
+                              :min="0"
+                              :max="100"
+                              :step="5"
+                            />
+                          </div>
+                        </div>
+                        <div class="row">
+                          <span class="lbl">颜色</span>
+                          <label class="color">
+                            <input
+                              type="color"
+                              :value="settings.viz.waveColor"
+                              @input="
+                                settings.viz.waveColor = ($event.target as HTMLInputElement).value
+                              "
+                            />
+                            <em>{{ settings.viz.waveColor }}</em>
+                          </label>
+                          <span class="val"></span>
+                        </div>
+                        <div class="row">
+                          <span class="lbl">样式</span>
+                          <div class="seg grow">
+                            <button
+                              :class="{ on: settings.viz.waveCurve === 'line' }"
+                              @click="settings.viz.waveCurve = 'line'"
+                            >
+                              折线
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.waveCurve === 'smooth' }"
+                              @click="settings.viz.waveCurve = 'smooth'"
+                            >
+                              曲线
+                            </button>
+                          </div>
+                          <span class="val"></span>
+                        </div>
+                        <div class="swrow single">
+                          <label class="switch">
+                            <span>峰值残留</span>
+                            <input v-model="settings.viz.wavePeak" type="checkbox" />
+                            <i></i>
+                          </label>
+                        </div>
+                      </Collapse>
+
+                      <div class="row">
+                        <span class="lbl">响应</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.viz.smooth === 'follow' }"
+                            @click="settings.viz.smooth = 'follow'"
+                          >
+                            跟手
+                          </button>
+                          <button
+                            :class="{ on: settings.viz.smooth === 'soft' }"
+                            @click="settings.viz.smooth = 'soft'"
+                          >
+                            柔和
+                          </button>
+                        </div>
+                        <span class="val"></span>
                       </div>
                     </Collapse>
                   </template>

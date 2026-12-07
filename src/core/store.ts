@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import type { LyricDoc } from './types'
+import type { VizFrame } from './bridge'
 
 /** 一个词源。内置三源 + 用户导入的本地文件夹 */
 export interface LyricSource {
@@ -65,6 +66,52 @@ export interface AppSettings {
     translation: boolean
     /** 逐字高亮：拿到逐字时间轴时按字点亮 */
     karaoke: boolean
+  }
+  /**
+   * 音频可视化（BETA）。数据来自 WASAPI loopback 采集系统输出，
+   * 不是为了"精确分析"，是为了让词板跟着音乐动。
+   *
+   * 没开任何一项时 Rust 侧完全不建采集流，等于这个功能不存在。
+   */
+  viz: {
+    /** 总开关：关掉就停掉采集线程 */
+    on: boolean
+    /** 音乐律动：背景/歌词/控件跟着电平起伏 */
+    motion: boolean
+    /** 0~100 */
+    motionStrength: number
+    /** 律动作用对象（可多选） */
+    motionBg: boolean
+    motionText: boolean
+    motionMedia: boolean
+    /** 声线：一条跟着声音跳的线 */
+    wave: boolean
+    /** wave = 时域包络；spectrum = 频谱（低频在左） */
+    waveMode: 'wave' | 'spectrum'
+    /**
+     * 基线位置：bar = 贴进度条（进度条关闭回退居中）；
+     * center = 当前播放行；top / bottom = 词板上下边缘
+     */
+    wavePos: 'bar' | 'top' | 'center' | 'bottom'
+    /** -80~80 px，叠在基线位置上 */
+    waveOffset: number
+    /** 能量往哪边伸展 */
+    waveDir: 'up' | 'down' | 'both'
+    /** 宽度百分比 60~100，100 = 跟随词板 */
+    waveWidth: number
+    /** 段数 16~96 */
+    waveBands: number
+    /** 线条粗细 1~4px */
+    waveThickness: number
+    /** 透明度 0~100 */
+    waveAlpha: number
+    waveColor: string
+    /** 折线 / 平滑曲线 */
+    waveCurve: 'line' | 'smooth'
+    /** 峰值残留：峰值缓慢下落，不立刻归零 */
+    wavePeak: boolean
+    /** 响应：跟手 = 释放快，柔和 = 释放慢 */
+    smooth: 'follow' | 'soft'
   }
   glass: {
     tint: string
@@ -195,6 +242,8 @@ export interface AppSettings {
     hideCover: boolean
     /** hideInfo 打开时生效：只藏文本 */
     hideText: boolean
+    /** 命中时暂停音频可视化（默认关，由用户自己决定要不要降载） */
+    pauseViz: boolean
     /** 命中时把整个词板调成半透明 */
     opacityOn: boolean
     /** 1~255，直接对窗口 alpha 用（整窗，含亚克力底） */
@@ -236,6 +285,27 @@ export const DEFAULTS: AppSettings = {
     colorHighlight: '#7fd4ff',
   },
   view: { rotate: false, translation: false, karaoke: false },
+  viz: {
+    on: false,
+    motion: true,
+    motionStrength: 60,
+    motionBg: true,
+    motionText: true,
+    motionMedia: false,
+    wave: true,
+    waveMode: 'wave',
+    wavePos: 'bar',
+    waveOffset: 0,
+    waveDir: 'both',
+    waveWidth: 100,
+    waveBands: 48,
+    waveThickness: 2,
+    waveAlpha: 85,
+    waveColor: '#7fd4ff',
+    waveCurve: 'smooth',
+    wavePeak: true,
+    smooth: 'soft',
+  },
   glass: { tint: '#14141a', alpha: 0.42, always: false, autoColor: false },
   behavior: {
     autostart: false,
@@ -272,6 +342,7 @@ export const DEFAULTS: AppSettings = {
     autoLock: false,
     hideBg: false,
     disableMedia: false,
+    pauseViz: false,
     hideInfo: false,
     hideCover: true,
     hideText: true,
@@ -427,6 +498,23 @@ function tame(s: AppSettings): AppSettings {
   }
   s.game.marked = marked
   s.game.opacity = Math.min(255, Math.max(1, Math.round(s.game.opacity || 200)))
+
+  // 音频可视化：数值夹到合法区间，枚举不认识就回默认（导入的 json 可能是手写的）
+  const v = s.viz
+  v.motionStrength = Math.min(100, Math.max(0, Math.round(Number(v.motionStrength) || 0)))
+  v.waveOffset = Math.min(80, Math.max(-80, Math.round(Number(v.waveOffset) || 0)))
+  v.waveWidth = Math.min(100, Math.max(60, Math.round(Number(v.waveWidth) || 100)))
+  v.waveBands = Math.min(96, Math.max(16, Math.round(Number(v.waveBands) || 48)))
+  v.waveThickness = Math.min(4, Math.max(1, Math.round(Number(v.waveThickness) || 2)))
+  v.waveAlpha = Math.min(100, Math.max(0, Math.round(Number(v.waveAlpha ?? 85))))
+  if (v.waveMode !== 'spectrum') v.waveMode = 'wave'
+  if (!['bar', 'top', 'center', 'bottom'].includes(v.wavePos)) v.wavePos = 'bar'
+  if (!['up', 'down', 'both'].includes(v.waveDir)) v.waveDir = 'both'
+  if (v.waveCurve !== 'line') v.waveCurve = 'smooth'
+  if (v.smooth !== 'follow') v.smooth = 'soft'
+  if (typeof v.waveColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(v.waveColor)) {
+    v.waveColor = '#7fd4ff'
+  }
 
   // 词源：丢掉形状不对的条目，内置源缺了就补回末尾 —— 内置源不可删，
   // 导入的 json 里少一个也不该让歌词搜索直接失效
@@ -670,6 +758,14 @@ export interface Runtime {
   /** 命中的程序是否要求"开启时关闭词板" */
   gameHide: boolean
 }
+
+/**
+ * 音频可视化数据（每帧 30 次）。
+ *
+ * 故意**不放进 `runtime`**：reactive 对象每帧赋值会让整棵组件树重新求值，
+ * 30fps 下白烧 CPU。这里用普通对象，Viz 组件在自己的 rAF 里读它。
+ */
+export const vizData: { frame: VizFrame | null; level: number } = { frame: null, level: 0 }
 
 export const runtime = reactive<Runtime>({
   locked: false,

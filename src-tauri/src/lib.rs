@@ -20,6 +20,7 @@ mod settings_io;
 mod startup;
 mod tray;
 mod updater;
+mod viz;
 mod window;
 
 use tauri::{Manager, WindowEvent};
@@ -139,6 +140,7 @@ pub fn run() {
             player::media_next,
             player::media_prev,
             player::media_seek,
+            viz::viz_configure,
             player::set_player_pin,
             fonts::list_fonts,
             settings_io::settings_path_cmd,

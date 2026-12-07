@@ -682,6 +682,7 @@ export interface NativeHandlers {
   onTick?: (p: unknown) => void
   onStopped?: () => void
   onGameMode?: (p: GamePayload) => void
+  onViz?: (p: VizFrame) => void
   onUpdateProgress?: (p: UpdateProgress) => void
 }
 
@@ -697,6 +698,7 @@ export async function listenNative(h: NativeHandlers): Promise<() => void> {
       await listen('player-tick', (e) => h.onTick?.(e.payload)),
       await listen('player-stopped', () => h.onStopped?.()),
       await listen<GamePayload>('game-mode', (e) => h.onGameMode?.(e.payload)),
+      await listen<VizFrame>('viz', (e) => h.onViz?.(e.payload)),
       await listen<UpdateProgress>('update-progress', (e) => h.onUpdateProgress?.(e.payload)),
     ]
     return () => offs.forEach((fn) => fn())
@@ -704,6 +706,23 @@ export async function listenNative(h: NativeHandlers): Promise<() => void> {
     console.warn('[bridge] listenNative failed', err)
     return () => {}
   }
+}
+
+/** 音频可视化的一帧：`b` 是各段能量（0~255），`lv` 是总电平 */
+export interface VizFrame {
+  b: number[]
+  lv: number
+}
+
+/** 把可视化配置下发给 Rust。关掉时 enabled=false，采集线程会自己退出并释放设备。 */
+export function vizConfigure(cfg: {
+  enabled: boolean
+  pauseInGame: boolean
+  bands: number
+  spectrum: boolean
+  soft: boolean
+}) {
+  return call<void>('viz_configure', { cfg })
 }
 
 /** 订阅更新下载进度（设置页单独用，不走 listenNative） */

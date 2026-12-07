@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import LyricStage from './LyricStage.vue'
 import MediaBar from './MediaBar.vue'
 import MediaProgress from './MediaProgress.vue'
-import { settings, runtime, glassVisible } from '../core/store'
+import Viz from './Viz.vue'
+import { settings, runtime, glassVisible, vizData } from '../core/store'
 import {
   applyBoard,
   isTauri,
@@ -475,15 +476,102 @@ const coverStyle = computed(() =>
 )
 
 
+/* --------------------------------------------------------- 音频可视化 */
+
+const boardEl = ref<HTMLElement | null>(null)
+const contentEl = ref<HTMLElement | null>(null)
+/** 声线基线在内容区里的 y —— Canvas 顶边由它和伸展方向推出来 */
+const vizTop = ref(0)
+const VIZ_H = 140
+const VIZ_PAD = 6
+
+const vizMotionOn = computed(() => settings.viz.on && settings.viz.motion)
+
+/**
+ * 算声线基线。位置规则（用户定的）：
+ * - bar：贴进度条；进度条被关掉/藏起来时回退到"当前播放行"
+ * - center：当前播放行
+ * - top / bottom：内容区上下边缘
+ * 之后统一叠加 waveOffset。
+ */
+function calcVizTop(): void {
+  const content = contentEl.value
+  if (!content || !settings.viz.on || !settings.viz.wave) return
+  const cr = content.getBoundingClientRect()
+  if (cr.height < 2) return
+  const barEl = content.querySelector('.mprogress') as HTMLElement | null
+  const curEl = content.querySelector('.line.is-current') as HTMLElement | null
+
+  const midOf = (el: HTMLElement | null, fallback: number): number => {
+    if (!el) return fallback
+    const r = el.getBoundingClientRect()
+    if (r.width < 1 && r.height < 1) return fallback
+    return r.top + r.height / 2 - cr.top
+  }
+
+  let y: number
+  switch (settings.viz.wavePos) {
+    case 'top':
+      y = 0
+      break
+    case 'bottom':
+      y = cr.height
+      break
+    case 'center':
+      y = midOf(curEl, cr.height / 2)
+      break
+    default: {
+      const barVisible = !!barEl && barEl.offsetParent !== null
+      y = barVisible ? midOf(barEl, cr.height / 2) : midOf(curEl, cr.height / 2)
+    }
+  }
+  y += settings.viz.waveOffset
+  const dir = settings.viz.waveDir
+  const top = dir === 'up' ? y - VIZ_H : dir === 'down' ? y - VIZ_PAD : y - VIZ_H / 2
+  const next = Math.round(top)
+  if (next !== vizTop.value) vizTop.value = next
+}
+
+let vizPosTimer: ReturnType<typeof setInterval> | null = null
+let motionRaf = 0
+let lvSmooth = 0
+
+/** 律动只用 CSS 变量驱动：每帧只改一个自定义属性，不碰布局 */
+function motionLoop(): void {
+  motionRaf = requestAnimationFrame(motionLoop)
+  const el = boardEl.value
+  if (!el) return
+  const strength = vizMotionOn.value ? settings.viz.motionStrength / 100 : 0
+  const target = Math.min(1, vizData.level * 1.6) * strength
+  // 起得快、落得慢，鼓点才"跳"得出来
+  lvSmooth += (target - lvSmooth) * (target > lvSmooth ? 0.45 : 0.12)
+  el.style.setProperty('--lv', lvSmooth.toFixed(3))
+}
+
+onMounted(() => {
+  vizPosTimer = setInterval(calcVizTop, 120)
+  motionRaf = requestAnimationFrame(motionLoop)
+})
+
+onBeforeUnmount(() => {
+  if (vizPosTimer) clearInterval(vizPosTimer)
+  cancelAnimationFrame(motionRaf)
+})
+
 /** 信息栏挪到底部时，锁定按钮也换到右上角，别和底部那行挤在一起 */
 const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
 </script>
 
 <template>
   <div
+    ref="boardEl"
     class="board"
     :class="{
       revealed,
+      'viz-motion': settings.viz.on && settings.viz.motion,
+      'viz-m-bg': settings.viz.motionBg,
+      'viz-m-text': settings.viz.motionText,
+      'viz-m-media': settings.viz.motionMedia,
       locked: runtime.locked,
       'glass-always': glassAlways,
       'pause-hidden': pausedLyricsHidden,
@@ -494,7 +582,11 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
   >
     <div class="glass" :style="glassStyle"></div>
 
-    <div class="content" :class="{ 'card-mode': infoOn, 'media-hover': mediaHoverOnly }">
+    <div
+      ref="contentEl"
+      class="content"
+      :class="{ 'card-mode': infoOn, 'media-hover': mediaHoverOnly }"
+    >
       <div
         v-if="cardHead"
         class="card-head"
@@ -530,6 +622,8 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
         :style="{ order: barOrder }"
         :color="progressColor"
       />
+
+      <Viz :viz="settings.viz" :top="vizTop" />
     </div>
 
     <button
@@ -829,5 +923,30 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
 .pop-leave-to {
   opacity: 0;
   transform: translateY(4px) scale(0.98);
+}
+
+/* 声线跟着词板一起显隐：静止时不该有一条亮线杵在那儿 */
+:deep(canvas.viz) {
+  opacity: 0;
+  transition: opacity 240ms ease;
+}
+.board.revealed :deep(canvas.viz),
+.board.glass-always :deep(canvas.viz) {
+  opacity: 1;
+}
+/* 暂停自动隐藏时连声线一起收（它属于歌词的一部分） */
+.board.pause-hidden :deep(canvas.viz) {
+  opacity: 0;
+}
+
+/* 音频律动：只改 filter，不碰布局 */
+.board.viz-motion.viz-m-bg .glass {
+  filter: brightness(calc(1 + var(--lv, 0) * 0.22));
+}
+.board.viz-motion.viz-m-text .stage-wrap {
+  filter: brightness(calc(1 + var(--lv, 0) * 0.16));
+}
+.board.viz-motion.viz-m-media .mprogress {
+  filter: brightness(calc(1 + var(--lv, 0) * 0.3));
 }
 </style>

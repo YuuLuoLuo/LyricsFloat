@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, watch } from 'vue'
 import Board from './components/Board.vue'
 import { clock } from './core/clock'
-import { runtime, settings, pullSettings, saveSettings } from './core/store'
+import { runtime, settings, pullSettings, saveSettings, vizData } from './core/store'
 import { initPlayer, reapplyOffset } from './core/player'
 import { initSettingsFile } from './core/persist'
 import {
@@ -18,16 +18,41 @@ import {
   applyBoard,
   setLocked,
   setAlwaysOnTop,
+  vizConfigure,
 } from './core/bridge'
 
 /**
  * 调试出口：`--remote-debugging-port` 起来后可以在 CDP 里直接读状态。
  * 只暴露只读引用，不改任何行为；线上留着也无害（词板本来就是个本地浮层）。
  */
-;(window as unknown as Record<string, unknown>).__lf = { runtime, settings, clock }
+;(window as unknown as Record<string, unknown>).__lf = { runtime, settings, clock, vizData }
 
 let raf = 0
+let vizTimer: ReturnType<typeof setTimeout> | null = null
 let offNative: (() => void) | null = null
+
+/**
+ * 把可视化开关下发给 Rust。
+ *
+ * 只在词板窗口做：它是长驻的那个，设置页改完靠 900ms 的 pullSettings 同步过来，
+ * 这里再统一推给后端，两边各推一次反而会出现"开关刚开又被另一个窗口关掉"。
+ */
+function pushViz(): void {
+  if (!isTauri) return
+  if (vizTimer) clearTimeout(vizTimer)
+  vizTimer = setTimeout(() => {
+    const v = settings.viz
+    // 没有曲目时也停掉采集：词板都没歌，一条跟着系统音效跳的线没有意义，
+    // 还白白占着音频线程
+    void vizConfigure({
+      enabled: v.on && (v.motion || v.wave) && !!runtime.trackTitle,
+      pauseInGame: settings.game.pauseViz,
+      bands: v.waveBands,
+      spectrum: v.waveMode === 'spectrum',
+      soft: v.smooth === 'soft',
+    })
+  }, 200)
+}
 let poll: ReturnType<typeof setInterval> | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let parkTimer: ReturnType<typeof setTimeout> | null = null
@@ -160,6 +185,11 @@ onMounted(async () => {
         runtime.gameName = g.name
         runtime.gameHide = g.hide
       },
+      onViz: (f) => {
+        // 写普通对象，不经过 reactive（30fps 会拖垮整棵组件树）
+        vizData.frame = f
+        vizData.level = f.lv / 255
+      },
     })
     offNative = () => {
       stopPlayer()
@@ -180,6 +210,14 @@ onMounted(async () => {
     // 跨窗口同步：storage 事件即时，轮询兜住极端情况
     window.addEventListener('storage', pullSettings)
     poll = setInterval(pullSettings, 900)
+
+    // 可视化配置：任一相关设置变了就下发给 Rust（防抖 200ms）
+    watch(
+      () => [settings.viz, settings.game.pauseViz, runtime.trackTitle],
+      () => pushViz(),
+      { deep: true },
+    )
+    pushViz()
   } else {
     runtime.revealed = true
   }
@@ -195,6 +233,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
   offNative?.()
   if (poll) clearInterval(poll)
+  if (vizTimer) clearTimeout(vizTimer)
   if (resizeTimer) clearTimeout(resizeTimer)
   window.removeEventListener('storage', pullSettings)
   window.removeEventListener('keydown', onKey)
