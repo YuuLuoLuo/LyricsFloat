@@ -2,11 +2,14 @@
 //!
 //! 不嵌进任务栏（Win11 的 deskband 已经废弃，子窗口方案扛不住 explorer 重绘），
 //! 而是自己算位置、自己摆：
-//! - 任务栏在哪边、多高、是否自动隐藏 —— 用 `SHAppBarMessage` + 窗口矩形，很便宜，可以常查
+//! - 任务栏在哪边、多高、是否自动隐藏 —— 用窗口矩形，很便宜，可以常查
 //! - 任务栏上哪些位置被图标占着 —— 用 UI Automation 读按钮矩形，贵，只在"换一句歌词"时算一次
 //!
-//! 避让失败有三级降级：沿用上一次的结果 → 退到固定安全区（右侧给托盘留位置）→ 这一句不显示。
-//! 全屏程序（游戏/全屏视频）在前台时整个窗口不显示。
+//! 自动避让是一个**独立开关**：开着才去识别空档，关掉就按「左 / 中 / 右」固定段落摆，
+//! 两者互不影响。避让失败有三级降级：沿用上一次的结果 → 退到固定安全区 → 这一句不显示。
+//!
+//! 全屏程序（游戏 / 全屏视频 / 无边框全屏）在前台时整个窗口隐藏 —— 判定看
+//! 前台窗口是否盖住了所在显示器的整块画面，不依赖用户有没有在游戏模式里标记它。
 
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -24,7 +27,9 @@ pub struct TrayCfg {
     pub pad: f64,
     /// 空档小于这个宽度就不显示
     pub min_width: f64,
-    /// auto = 自动避让；left / center / right = 固定段落
+    /// 自动避让：开 = 找图标空档；关 = 按 position 固定段落
+    pub auto_avoid: bool,
+    /// left / center / right（auto_avoid 关掉时生效）
     pub position: String,
     /// 用户微调
     pub offset_x: f64,
@@ -38,7 +43,8 @@ impl Default for TrayCfg {
             max_width: 480.0,
             pad: 12.0,
             min_width: 160.0,
-            position: "auto".into(),
+            auto_avoid: true,
+            position: "center".into(),
             offset_x: 0.0,
             offset_y: 0.0,
         }
@@ -63,6 +69,8 @@ static CFG: Mutex<Option<TrayCfg>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// 上一次 UIA 算出来的可用区间（物理像素 x 起止），UIA 失败时沿用
 static LAST_GAP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// 上一次真正落地的矩形，用来判断"位置有没有变"，避免每句都刷日志
+static LAST_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
 fn cfg() -> TrayCfg {
     CFG.lock()
@@ -153,16 +161,22 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     let c = cfg();
 
     // 任务栏矩形（物理像素）
-    let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
-        .map_err(|e| format!("找不到任务栏：{e}"))?;
-    let mut tb = RECT::default();
-    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut tb) }
-        .map_err(|e| format!("读不到任务栏位置：{e}"))?;
-
-    // 全屏程序在前台时不显示（游戏、全屏视频）
-    if crate::game::game_is_on() {
-        let _ = win.hide();
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else {
+        log_once("任务栏歌词：找不到任务栏窗口，这一句不更新位置");
         return Ok(None);
+    };
+    let mut tb = RECT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut tb) }.is_err() {
+        log_once("任务栏歌词：读不到任务栏矩形");
+        return Ok(None);
+    }
+
+    // 全屏程序在前台时不显示（游戏、全屏视频、无边框全屏）
+    if crate::game::game_is_on() {
+        return hide(&win, "hidden", "前台是标记过的游戏");
+    }
+    if foreground_covers_screen() {
+        return hide(&win, "hidden", "前台窗口铺满整屏（全屏程序）");
     }
 
     let tb_w = tb.right - tb.left;
@@ -173,72 +187,122 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     // 自动隐藏把任务栏收到屏幕外时，高度会变得很小
     let auto_hidden = tb_h < 8 || tb.top < -8;
     if auto_hidden {
-        let _ = win.hide();
-        return Ok(Some(TrayPlacement {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            mode: "hidden".into(),
-            fallback: false,
-        }));
+        return hide(&win, "hidden", "任务栏自动隐藏");
     }
+
+    // 设置里是逻辑像素，SetWindowPos 要物理像素 —— 按窗口所在屏的缩放比换算，
+    // 否则 125% / 150% 缩放下"最大宽度"会明显偏小。
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let pad = (c.pad.max(0.0) * scale).round() as i32;
+    let min_w = (c.min_width.max(60.0) * scale).round() as i32;
+    let max_w = (c.max_width.clamp(120.0, 1600.0) * scale).round() as i32;
+    let off_x = (c.offset_x * scale).round() as i32;
+    let off_y = (c.offset_y * scale).round() as i32;
 
     // 只在"底部/顶部"的任务栏上做水平避让；竖排任务栏（Win10 老样式）退到固定段
     let horizontal = tb_w >= tb_h;
-    let pad = c.pad.max(0.0) as i32;
-    let min_w = c.min_width.max(60.0) as i32;
-    let max_w = c.max_width.clamp(120.0, 1200.0) as i32;
-
-    // 可用区间（物理像素）
-    let (gap_start, gap_end, fallback) = if !horizontal {
+    let (zone_start, zone_end, fallback) = if !horizontal {
         // 竖向任务栏：整条宽度就是窗口宽度，用固定段
         (tb.left, tb.right, true)
-    } else if c.position == "auto" {
+    } else if c.auto_avoid {
         resolve_auto(tb, pad, min_w)
     } else {
         let (a, b) = fixed_zone(tb, pad, &c.position);
         (a, b, false)
     };
 
-    let avail = gap_end - gap_start;
+    let avail = zone_end - zone_start;
     if avail < min_w {
-        let _ = win.hide();
         crate::logbuf::info(&format!("任务栏歌词：可用宽度只有 {avail}px，这一句不显示"));
-        return Ok(Some(TrayPlacement {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            mode: "hidden".into(),
-            fallback,
-        }));
+        return hide(&win, "hidden", "可用宽度不足");
     }
 
-    // 宽度：取可用宽度与设定上限的较小值；auto 模式下默认铺满可用空档
-    let width = if c.position == "auto" {
-        avail.min(max_w).max(min_w.min(avail))
-    } else {
-        max_w.min(avail - pad * 2)
-    };
-    let x = gap_start + (avail - width) / 2 + c.offset_x as i32;
-    // 高度留一点上下呼吸：任务栏 48px 时给 36px，字才不至于贴边
-    let height = (tb_h - 8).max(20);
-    let y = tb.top + (tb_h - height) / 2 + c.offset_y as i32;
+    // 宽度：可用宽度与设定上限取小；固定段落时也要留出左右留白
+    let width = max_w.min(avail - pad * 2).max(min_w.min(avail));
+    let x = (zone_start + (avail - width) / 2 + off_x).clamp(tb.left, (tb.right - width).max(tb.left));
+    // 高度严格夹在任务栏里：上下各留 2px，字永远不会被屏幕边缘裁掉
+    let height = (tb_h - 4).max(18);
+    let y = (tb.top + (tb_h - height) / 2 + off_y).clamp(tb.top, (tb.bottom - height).max(tb.top));
 
-    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-    let _ = win.set_size(tauri::PhysicalSize::new(width.max(80), height));
-    let _ = win.show();
+    // 一次 SetWindowPos 完成移动 + 尺寸 + 置顶 + 显示。
+    // 不能用 tao 的 set_position/set_size/show：它们会整份重写样式位，把置顶抹掉。
+    #[cfg(windows)]
+    crate::window::effects::place_topmost(&win, x, y, width, height);
+    #[cfg(windows)]
+    crate::window::effects::set_click_through(&win, true);
     RUNNING.store(true, Ordering::Relaxed);
+
+    // 位置真的变了才记日志：换句时位置通常一样，别把日志刷满
+    let changed = {
+        let mut g = LAST_RECT.lock().unwrap_or_else(|e| e.into_inner());
+        let diff = g.map(|(a, b, c2, d)| (a, b, c2, d) != (x, y, width, height)).unwrap_or(true);
+        *g = Some((x, y, width, height));
+        diff
+    };
+    if changed {
+        crate::logbuf::info(&format!(
+            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 模式={}{}",
+            if c.auto_avoid {
+                "自动避让"
+            } else {
+                c.position.as_str()
+            },
+            if fallback { "（降级）" } else { "" }
+        ));
+    }
 
     Ok(Some(TrayPlacement {
         x,
         y,
         width,
         height,
-        mode: c.position.clone(),
+        mode: if c.auto_avoid {
+            "auto".into()
+        } else {
+            c.position.clone()
+        },
         fallback,
     }))
+}
+
+/// 隐藏窗口并记一次原因（同样的原因连续出现时只记一次，免得刷屏）。
+#[cfg(windows)]
+fn hide(
+    win: &tauri::WebviewWindow,
+    mode: &str,
+    reason: &str,
+) -> Result<Option<TrayPlacement>, String> {
+    let _ = win.hide();
+    log_once(&format!("任务栏歌词：隐藏（{reason}）"));
+    Ok(Some(TrayPlacement {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        mode: mode.into(),
+        fallback: false,
+    }))
+}
+
+/// 同一条原因的日志 10 秒内只写一次
+#[cfg(windows)]
+fn log_once(msg: &str) {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    static SEEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(t) = g.get(msg) {
+        if now.duration_since(*t) < Duration::from_secs(10) {
+            return;
+        }
+    }
+    g.insert(msg.to_string(), now);
+    drop(g);
+    crate::logbuf::info(msg);
 }
 
 #[cfg(not(windows))]
@@ -295,6 +359,62 @@ fn safe_zone(tb: windows::Win32::Foundation::RECT, pad: i32) -> (i32, i32) {
     let start = tb.left + pad;
     let end = (tb.right - pad - 200).max(start + 200);
     (start, end)
+}
+
+/// 前台窗口是否铺满了所在显示器（全屏游戏、全屏视频、无边框全屏）。
+///
+/// 只看"几何覆盖"，不看程序有没有被标记成游戏 —— 用户要的是"全屏时不显示"，
+/// 而不只是"我标记过的那个游戏不显示"。浏览器窗口最大化时会避开任务栏，
+/// 盖不满整屏，所以不会被误判。
+#[cfg(windows)]
+fn foreground_covers_screen() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        // 桌面/任务栏本身不算全屏程序
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(fg, &mut buf);
+        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if matches!(
+            class.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(fg, &mut wr).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        let cover_w = (wr.right.min(m.right) - wr.left.max(m.left)).max(0);
+        let cover_h = (wr.bottom.min(m.bottom) - wr.top.max(m.top)).max(0);
+        let mon_w = (m.right - m.left).max(1);
+        let mon_h = (m.bottom - m.top).max(1);
+        // 宽高都覆盖到 96% 以上才认：最大化窗口底部会让出任务栏，达不到
+        cover_w * 100 / mon_w >= 96 && cover_h * 100 / mon_h >= 96
+    }
 }
 
 /// 用 UI Automation 读出任务栏上所有按钮的矩形，返回最大的连续空白。

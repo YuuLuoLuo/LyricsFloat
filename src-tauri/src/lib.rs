@@ -35,6 +35,24 @@ fn splash_done() {
 }
 
 pub fn run() {
+    // WebView2 的「窗口被遮挡就降频 / 挂起」要关掉。
+    //
+    // 任务栏歌词是一个贴在任务栏上的无边框小窗，只要它被判定成"被遮挡"
+    // （置顶丢了、或者压在别的窗口下面），Chromium 就会把那个渲染进程的
+    // 定时器降频甚至挂起 —— 表现就是"歌词永远停在那一句、位置也不再更新"，
+    // 而且日志里看不出任何异常。关掉遮挡计算，"可见就按可见跑"。
+    //
+    // 必须走环境变量：它作用在 WebView2 环境创建时，所有窗口共用一份。
+    // 用 `additional_browser_args` 反而要单独的数据目录（多一个浏览器进程）。
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        // 这几个是 wry 默认会传的，自己设参数时要把它们带上
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+             --disable-background-timer-throttling",
+        );
+    }
 
     // 更新相关的两个特殊模式必须在所有闸门之前处理：
     // - `--probe-version`：刚下好的 exe 被叫起来报一次自己的版本号

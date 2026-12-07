@@ -725,6 +725,7 @@ export function trayApply(cfg: {
   maxWidth: number
   pad: number
   minWidth: number
+  autoAvoid: boolean
   position: string
   offsetX: number
   offsetY: number

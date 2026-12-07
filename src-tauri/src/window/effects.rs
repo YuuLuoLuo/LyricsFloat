@@ -174,6 +174,30 @@ pub fn set_click_through(win: &WebviewWindow, on: bool) {
     }
 }
 
+/// 一次性「移动 + 改尺寸 + 抬到最顶层 + 显示」。
+///
+/// 任务栏歌词窗口必须走这条路，不能用 tao 的 `set_position` / `set_size` / `show`：
+/// 那三个每次都会用 `SetWindowLongW` 整份重写样式位，diff 里没有 `WS_EX_TOPMOST`
+/// 时就把置顶抹掉 —— 窗口于是沉到任务栏下面，透过亚克力只能看到一层模糊的字；
+/// 而且 WebView2 判定窗口被遮挡后会停掉页面里的定时器，歌词就永远停在那一句。
+///
+/// `WS_EX_TOPMOST` 只有 `SetWindowPos(HWND_TOPMOST)` 能可靠设置，所以位置、尺寸、
+/// 层级一次做完，顺便 `SWP_NOACTIVATE` 保证不抢焦点。
+///
+/// 坐标一律是**物理像素**（调用方自己按 scale_factor 换算）。
+pub fn place_topmost(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::place_topmost(hwnd, x, y, w, h);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (win, x, y, w, h);
+    }
+}
+
 /// 子类化窗口过程，接管 `WM_NCCALCSIZE`：整窗都算客户区，非客户区永远为 0。
 ///
 /// 这是"标题栏帧"的终极解法 —— 不管 WS_CAPTION 被谁（tao 的样式重写、
@@ -216,7 +240,8 @@ mod imp {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, WS_BORDER,
         WS_CAPTION, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
         WS_EX_STATICEDGE, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
         WS_SYSMENU, WS_THICKFRAME,
@@ -224,6 +249,21 @@ mod imp {
 
     pub const ACCENT_NONE: u32 = 0;
     pub const ACCENT_ACRYLIC: u32 = 4;
+
+    /// 移动 + 改尺寸 + 置顶 + 显示，一次 SetWindowPos 做完。
+    pub fn place_topmost(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
 
     #[repr(C)]
     struct AccentPolicy {

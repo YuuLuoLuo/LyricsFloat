@@ -9,7 +9,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { pullSettings, runtime, settings } from '../core/store'
 import { clock } from '../core/clock'
 import { initPlayer } from '../core/player'
-import { isTauri, trayReposition } from '../core/bridge'
+import { isTauri, logLine, trayReposition } from '../core/bridge'
 
 const inner = ref<HTMLElement | null>(null)
 const needScroll = ref(false)
@@ -54,6 +54,19 @@ const text = computed(() => {
   return ''
 })
 
+/**
+ * 实际画出来的那一行。
+ *
+ * 「显示范围预览」打开时即使没歌也要画一条底色出来 —— 用户就是要看这条多宽、
+ * 摆在哪儿，空着就看不见了。
+ */
+const shown = computed(() => {
+  if (text.value) return text.value
+  if (!settings.tray.debug) return ''
+  const where = settings.tray.autoAvoid ? '自动避让' : `固定${settings.tray.position === 'left' ? '左' : settings.tray.position === 'right' ? '右' : '中'}`
+  return `最宽 ${settings.tray.maxWidth}px · ${where}`
+})
+
 function measure(): void {
   const el = inner.value
   if (!el) return
@@ -82,7 +95,15 @@ watch(
     if (v === shownIdx.value) return
     shownIdx.value = v
     void nextTick(measure)
-    if (isTauri) void trayReposition()
+    if (isTauri) {
+      // 一句一行：既方便复盘"歌词有没有在走"，也能看出是不是整个窗口冻住了
+      // （后面一句都没有 = 前端的定时器没跑，不是歌词没拿到）
+      void logLine(
+        'INFO',
+        `任务栏歌词：第 ${v + 1} 句「${(text.value || '（空）').slice(0, 24)}」`,
+      )
+      void trayReposition()
+    }
   },
 )
 
@@ -96,10 +117,44 @@ onMounted(async () => {
   stopPlayer = await initPlayer()
   tickTimer = setInterval(() => {
     now.value = clock.read()
+    checkFrozen()
   }, 120)
   syncTimer = setInterval(pullSettings, 900)
   await nextTick(measure)
 })
+
+/**
+ * 自检：在播、有歌词，曲子时间却 5 秒没动 —— 说明这个窗口被冻住了。
+ *
+ * 定时器真被挂起时这条日志本身也写不出来，但只要能写出来，就说明是
+ * 「时钟没被 tick 推起来」而不是「窗口被挂起」，两种原因的排查方向完全不同。
+ */
+let lastNow = -1
+let lastMoveAt = 0
+let frozenReported = false
+function checkFrozen(): void {
+  if (!isTauri) return
+  if (!runtime.playing || !runtime.doc) {
+    lastNow = -1
+    frozenReported = false
+    return
+  }
+  const v = now.value
+  if (v !== lastNow) {
+    if (lastNow < 0) lastMoveAt = Date.now()
+    lastNow = v
+    frozenReported = false
+    return
+  }
+  if (lastMoveAt === 0) {
+    lastMoveAt = Date.now()
+    return
+  }
+  if (!frozenReported && Date.now() - lastMoveAt > 5000) {
+    frozenReported = true
+    void logLine('WARN', '任务栏歌词：时间 5 秒没前进（时钟没被 tick 推起来）')
+  }
+}
 
 onBeforeUnmount(() => {
   if (tickTimer) clearInterval(tickTimer)
@@ -111,6 +166,7 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="tray"
+    :class="{ dbg: settings.tray.debug }"
     :style="{
       fontSize: `${settings.tray.fontSize}px`,
       fontWeight: String(settings.tray.fontWeight),
@@ -128,7 +184,7 @@ onBeforeUnmount(() => {
   >
     <transition :name="settings.tray.anim === 'none' ? '' : `t-${settings.tray.anim}`" mode="out-in">
       <div
-        v-if="text"
+        v-if="shown"
         :key="idx"
         ref="inner"
         class="line"
@@ -138,7 +194,7 @@ onBeforeUnmount(() => {
           shrink: settings.tray.scroll === 'shrink',
         }"
       >
-        {{ text }}
+        {{ shown }}
       </div>
     </transition>
   </div>
@@ -166,6 +222,14 @@ body,
   /* 任务栏底色不确定：一层淡阴影保证任何底色上都读得清 */
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
   user-select: none;
+}
+
+/* 显示范围预览：把窗口实际占的那块画出来，调最大宽度 / 微调时一眼能看到边界 */
+.tray.dbg {
+  background: rgba(0, 0, 0, 0.62);
+  box-shadow:
+    inset 0 0 0 1px rgba(127, 212, 255, 0.9),
+    inset 0 0 14px rgba(127, 212, 255, 0.16);
 }
 
 .line {

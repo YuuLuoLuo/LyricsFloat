@@ -144,8 +144,12 @@ export interface AppSettings {
     on: boolean
     /** 跟随哪块屏：主屏 / 词板所在屏（第一版只支持这两种） */
     monitor: 'primary' | 'board'
-    /** auto = 自动避让任务栏图标；其余是固定段落 */
-    position: 'auto' | 'left' | 'center' | 'right'
+    /** 自动避让任务栏图标：开着就自己找空档，关掉按 position 摆固定段落 */
+    autoAvoid: boolean
+    /** 固定段落（autoAvoid 关掉时生效） */
+    position: 'left' | 'center' | 'right'
+    /** 显示范围预览：给词条画底色和边框，方便确认实际宽度 / 位置 */
+    debug: boolean
     /** 最大宽度（逻辑像素） */
     maxWidth: number
     /** 水平微调 */
@@ -294,7 +298,9 @@ export const DEFAULTS: AppSettings = {
   tray: {
     on: false,
     monitor: 'primary',
-    position: 'auto',
+    autoAvoid: true,
+    position: 'center',
+    debug: false,
     maxWidth: 480,
     offsetX: 0,
     showTitle: false,
@@ -532,7 +538,12 @@ function tame(s: AppSettings): AppSettings {
   tr.padX = Math.min(80, Math.max(0, Math.round(Number(tr.padX) || 12)))
   tr.minWidth = Math.min(400, Math.max(60, Math.round(Number(tr.minWidth) || 160)))
   if (tr.monitor !== 'board') tr.monitor = 'primary'
-  if (!['auto', 'left', 'center', 'right'].includes(tr.position)) tr.position = 'auto'
+  // 老版本 position 里的 'auto' 是"自动避让"本身，拆成独立开关后迁移过去
+  const legacyAuto = (tr.position as string) === 'auto'
+  if (legacyAuto) tr.position = 'center'
+  if (!['left', 'center', 'right'].includes(tr.position)) tr.position = 'center'
+  tr.autoAvoid = legacyAuto ? true : tr.autoAvoid !== false
+  tr.debug = tr.debug === true
   if (!['left', 'center', 'right'].includes(tr.align)) tr.align = 'left'
   if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
   if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'

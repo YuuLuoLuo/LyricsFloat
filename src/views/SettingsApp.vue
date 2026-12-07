@@ -156,6 +156,13 @@ const TRAY_TABS = [
 ] as const
 const trayTab = ref<(typeof TRAY_TABS)[number]['k']>('general')
 
+/** 固定摆放的三个段落（自动避让关掉时才可选） */
+const TRAY_POS = [
+  { k: 'left', label: '左' },
+  { k: 'center', label: '中' },
+  { k: 'right', label: '右' },
+] as const
+
 /** 手动重新识别一次任务栏空档 */
 async function retryTray(): Promise<void> {
   if (!isTauri) {
@@ -3014,32 +3021,28 @@ onBeforeUnmount(() => {
                         </div>
                         <span class="val"></span>
                       </div>
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>自动避让任务栏图标</span>
+                          <input v-model="settings.tray.autoAvoid" type="checkbox" />
+                          <i></i>
+                        </label>
+                      </div>
+                      <p class="hint">
+                        开着时自己在图标之间找空档摆放，每换一句重新识别一次；
+                        关掉就按下面的左 / 中 / 右固定摆。
+                      </p>
                       <div class="row">
-                        <span class="lbl">摆放方式</span>
+                        <span class="lbl">摆放位置</span>
                         <div class="seg grow">
                           <button
-                            :class="{ on: settings.tray.position === 'auto' }"
-                            @click="settings.tray.position = 'auto'"
+                            v-for="p in TRAY_POS"
+                            :key="p.k"
+                            :class="{ on: !settings.tray.autoAvoid && settings.tray.position === p.k }"
+                            :disabled="settings.tray.autoAvoid"
+                            @click="settings.tray.position = p.k"
                           >
-                            自动避让
-                          </button>
-                          <button
-                            :class="{ on: settings.tray.position === 'left' }"
-                            @click="settings.tray.position = 'left'"
-                          >
-                            左
-                          </button>
-                          <button
-                            :class="{ on: settings.tray.position === 'center' }"
-                            @click="settings.tray.position = 'center'"
-                          >
-                            中
-                          </button>
-                          <button
-                            :class="{ on: settings.tray.position === 'right' }"
-                            @click="settings.tray.position = 'right'"
-                          >
-                            右
+                            {{ p.label }}
                           </button>
                         </div>
                         <span class="val"></span>
@@ -3066,7 +3069,17 @@ onBeforeUnmount(() => {
                           />
                         </div>
                       </div>
-                      <p class="hint">自动避让时按「每换一句识别一次」摆放，句内不会跳动。</p>
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>显示范围预览</span>
+                          <input v-model="settings.tray.debug" type="checkbox" />
+                          <i></i>
+                        </label>
+                      </div>
+                      <p class="hint">
+                        开启后词条会画出半透明底色和边框，调最大宽度、微调时能直接看到实际范围；
+                        没有播放时也会留着这条底色。
+                      </p>
                     </Collapse>
                   </template>
 

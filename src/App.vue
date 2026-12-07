@@ -43,11 +43,13 @@ function pushTray(): void {
   trayTimer = setTimeout(() => {
     const t = settings.tray
     void trayApply({
-      // 没歌的时候窗口直接关掉：一个空白的小条没有意义
-      enabled: t.on && !!runtime.trackTitle,
+      // 没歌的时候窗口直接关掉：一个空白的小条没有意义。
+      // 「显示范围预览」开着时保留窗口 —— 那时候用户就是要看这个条有多宽、摆在哪。
+      enabled: t.on && (t.debug || !!runtime.trackTitle),
       maxWidth: t.maxWidth,
       pad: t.padX,
       minWidth: t.minWidth,
+      autoAvoid: t.autoAvoid,
       position: t.position,
       offsetX: t.offsetX,
       offsetY: 0,
