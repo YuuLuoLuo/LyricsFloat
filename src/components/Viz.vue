@@ -13,13 +13,15 @@
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { VizFrame } from '../core/bridge'
-import { VIZ_PAD, vizCanvasHeight, vizData } from '../core/store'
+import { VIZ_PAD, runtime, vizCanvasHeight, vizData } from '../core/store'
 import type { AppSettings } from '../core/store'
 
 const props = defineProps<{
   viz: AppSettings['viz']
   /** Canvas 顶边相对内容区的 y（px） */
   top: number
+  /** 词板是否显示背景：不显示（静止隐形）时整块不渲染，别在桌面上留一排悬空的柱子 */
+  visible: boolean
 }>()
 
 const canvas = ref<HTMLCanvasElement | null>(null)
@@ -27,6 +29,8 @@ const canvas = ref<HTMLCanvasElement | null>(null)
 let raf = 0
 let peaks: number[] = []
 let lastDrawn: VizFrame | null = null
+/** 上一次画完时是不是可见的（用来判断"从可见变不可见"要不要清一次画布） */
+let wasVisible = false
 
 function hexToRgb(hex: string): [number, number, number] {
   const m = /^#?([0-9a-fA-F]{6})$/.exec(hex.trim())
@@ -35,16 +39,34 @@ function hexToRgb(hex: string): [number, number, number] {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
 }
 
+/** 加深：从封面取主色时用，免得柱子和玻璃背景撞成一片 */
+function darken([r, g, b]: [number, number, number], f = 0.62): [number, number, number] {
+  const k = (v: number) => Math.round(Math.max(0, Math.min(255, v * f)))
+  return [k(r), k(g), k(b)]
+}
+
 function draw(): void {
   raf = requestAnimationFrame(draw)
   const c = canvas.value
-  if (!c || !props.viz.on || !props.viz.wave) return
+  if (!c) return
+  if (!props.visible) {
+    // 不显示背景就别画：整窗透明时这排柱子会悬在桌面上，很难看，也白烧 GPU
+    if (wasVisible) {
+      wasVisible = false
+      const ctx = c.getContext('2d')
+      if (ctx) ctx.clearRect(0, 0, c.width, c.height)
+      lastDrawn = null
+    }
+    return
+  }
+  if (!props.viz.on || !props.viz.wave) return
   // 直接读非响应式数据：30fps 的推送不该惊动 Vue 的依赖系统
   const f = vizData.frame
   if (!f || !f.b.length) return
   // 数据没变就不重画（rAF 比推送快，避免白跑一半帧）
   if (f === lastDrawn) return
   lastDrawn = f
+  wasVisible = true
 
   const H = vizCanvasHeight(props.viz)
   const dpr = window.devicePixelRatio || 1
@@ -67,7 +89,6 @@ function draw(): void {
   /**
    * 基线：柱子从这里往外长。
    * up = 底边往上长；down = 顶边往下长；both = 中线往两边同时长。
-   * 以前 down 方向算成了"从顶边往上长"，柱子全画在画布外面，看着就是一条直线。
    */
   const baseY = dir === 'down' ? VIZ_PAD : dir === 'up' ? H - VIZ_PAD : H / 2
 
@@ -90,9 +111,20 @@ function draw(): void {
   const barW = Math.max(1, slot * (props.viz.barWidth / 100))
   const radius = Math.min(barW / 2, 3)
 
-  const [r, g, b] = hexToRgb(props.viz.waveColor)
+  // 取色：单色 / 彩色（从左到右的彩虹渐变）/ 从封面取色（自动加深）
   ctx.globalAlpha = Math.max(0, Math.min(1, props.viz.waveAlpha / 100))
-  ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
+  const mode = props.viz.waveColorMode
+  if (mode === 'rainbow') {
+    const grad = ctx.createLinearGradient(0, 0, w, 0)
+    for (let k = 0; k <= 6; k++) grad.addColorStop(k / 6, `hsl(${k * 50}, 88%, 62%)`)
+    ctx.fillStyle = grad
+  } else if (mode === 'cover') {
+    const [r, g, b] = darken(hexToRgb(runtime.coverColor || props.viz.waveColor))
+    ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
+  } else {
+    const [r, g, b] = hexToRgb(props.viz.waveColor)
+    ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
+  }
 
   // 圆角矩形：柱子短的时候半径要跟着收，否则会画成一个胶囊
   const bar = (x: number, y: number, bw: number, bh: number): void => {
@@ -119,10 +151,8 @@ function draw(): void {
     const h = minH + vals[i] * span
     const x = i * slot + (slot - barW) / 2
     if (dir === 'both') {
-      // 中线两侧各伸一半（至少各留 minH/2，太矮时按一半画）
-      const half = Math.max(h / 2, minH / 2)
-      bar(x, baseY - half, barW, half)
-      bar(x, baseY, barW, half)
+      // 上下各伸一半，但**一根柱子整体画**：分成两段画会在中线留下一道缝，看着是断开的
+      bar(x, baseY - h, barW, h * 2)
     } else if (dir === 'down') {
       bar(x, baseY, barW, h)
     } else {
@@ -138,7 +168,14 @@ onMounted(() => {
 onBeforeUnmount(() => cancelAnimationFrame(raf))
 // 形状类参数变了要立刻重画一帧，别等下一份数据
 watch(
-  () => [props.viz.waveDir, props.viz.barMaxH, props.viz.barMinH, props.viz.barWidth],
+  () => [
+    props.viz.waveDir,
+    props.viz.barMaxH,
+    props.viz.barMinH,
+    props.viz.barWidth,
+    props.viz.waveColorMode,
+    props.viz.waveColor,
+  ],
   () => {
     lastDrawn = null
   },
@@ -147,7 +184,7 @@ watch(
 
 <template>
   <canvas
-    v-show="viz.on && viz.wave"
+    v-show="viz.on && viz.wave && visible"
     ref="canvas"
     class="viz"
     :style="{

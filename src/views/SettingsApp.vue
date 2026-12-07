@@ -2860,6 +2860,30 @@ onBeforeUnmount(() => {
                           </div>
                         </div>
                         <div class="row">
+                          <span class="lbl">取色</span>
+                          <div class="seg grow">
+                            <button
+                              :class="{ on: settings.viz.waveColorMode === 'fixed' }"
+                              @click="settings.viz.waveColorMode = 'fixed'"
+                            >
+                              单色
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.waveColorMode === 'rainbow' }"
+                              @click="settings.viz.waveColorMode = 'rainbow'"
+                            >
+                              彩色
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.waveColorMode === 'cover' }"
+                              @click="settings.viz.waveColorMode = 'cover'"
+                            >
+                              从封面
+                            </button>
+                          </div>
+                          <span class="val"></span>
+                        </div>
+                        <div v-if="settings.viz.waveColorMode === 'fixed'" class="row">
                           <span class="lbl">颜色</span>
                           <label class="color">
                             <input
@@ -2873,6 +2897,13 @@ onBeforeUnmount(() => {
                           </label>
                           <span class="val"></span>
                         </div>
+                        <p v-else class="hint">
+                          {{
+                            settings.viz.waveColorMode === 'rainbow'
+                              ? '从左到右的彩虹渐变，跟着每一段频率换颜色。'
+                              : '取当前封面主色并自动加深，不会和玻璃背景撞成一片。'
+                          }}
+                        </p>
                         <div class="swrow single">
                           <label class="switch">
                             <span>峰值残留</span>

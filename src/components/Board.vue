@@ -516,7 +516,8 @@ function calcVizTop(): void {
       y = cr.height
       break
     case 'center':
-      y = midOf(curEl, cr.height / 2)
+      // 固定在词板正中：跟着"当前播放行"走的话，歌词一上滑整排柱子就跟着爬
+      y = cr.height / 2
       break
     default: {
       const barVisible = !!barEl && barEl.offsetParent !== null
@@ -548,7 +549,8 @@ function motionLoop(): void {
   const el = boardEl.value
   if (!el) return
   const strength = vizMotionOn.value ? settings.viz.motionStrength / 100 : 0
-  const lv = vizData.level > 0 ? Math.pow(Math.min(1, vizData.level * 1.6), 0.7) : 0
+  // 开根号再压缩一次：音乐大部分时间电平只有满值三四成，线性映射几乎看不出来
+  const lv = vizData.level > 0 ? Math.pow(Math.min(1, vizData.level * 1.6), 0.5) : 0
   const target = lv * strength
   // 起得快、落得慢，鼓点才"跳"得出来
   lvSmooth += (target - lvSmooth) * (target > lvSmooth ? 0.5 : 0.1)
@@ -630,7 +632,7 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
         :color="progressColor"
       />
 
-      <Viz :viz="settings.viz" :top="vizTop" />
+      <Viz :viz="settings.viz" :top="vizTop" :visible="revealed || glassAlways" />
     </div>
 
     <button
@@ -949,16 +951,16 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
 /*
  * 音乐律动：只改 filter，不碰布局。
  *
- * 系数是"看得见"和"晃眼"之间的折中：0.45 倍亮度差在深色玻璃上一眼能看出来，
- * 再大就开始闪了。叠了软膝压缩后的 --lv 上限是 1，所以最亮就是 1.45 倍。
+ * 系数是"看得见"和"晃眼"之间的折中：亮度差太小等于没开（0.2 那档几乎看不出来），
+ * 太大就闪。亮度之外再叠一点饱和度，鼓点落下来的时候更有"跟着跳"的感觉。
  */
 .board.viz-motion.viz-m-bg .glass {
-  filter: brightness(calc(1 + var(--lv, 0) * 0.45));
+  filter: brightness(calc(1 + var(--lv, 0) * 0.9)) saturate(calc(1 + var(--lv, 0) * 0.4));
 }
 .board.viz-motion.viz-m-text .stage-wrap {
-  filter: brightness(calc(1 + var(--lv, 0) * 0.3));
+  filter: brightness(calc(1 + var(--lv, 0) * 0.6));
 }
 .board.viz-motion.viz-m-media .mprogress {
-  filter: brightness(calc(1 + var(--lv, 0) * 0.6));
+  filter: brightness(calc(1 + var(--lv, 0) * 1.1));
 }
 </style>

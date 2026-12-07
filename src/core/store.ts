@@ -107,6 +107,8 @@ export interface AppSettings {
     barMinH: number
     /** 透明度 0~100 */
     waveAlpha: number
+    /** 取色：单色 / 彩色（从左到右彩虹渐变）/ 从封面取色（自动加深） */
+    waveColorMode: 'fixed' | 'rainbow' | 'cover'
     waveColor: string
     /** 峰值残留：峰值缓慢下落，不立刻归零 */
     wavePeak: boolean
@@ -297,13 +299,14 @@ export const DEFAULTS: AppSettings = {
     waveOffset: 0,
     waveDir: 'up',
     waveWidth: 100,
-    waveBands: 40,
-    barWidth: 68,
+    waveBands: 96,
+    barWidth: 30,
     barMaxH: 64,
     barMinH: 4,
-    waveAlpha: 85,
+    waveAlpha: 30,
+    waveColorMode: 'fixed',
     waveColor: '#7fd4ff',
-    wavePeak: true,
+    wavePeak: false,
     smooth: 'soft',
   },
   glass: { tint: '#14141a', alpha: 0.42, always: false, autoColor: false },
@@ -509,7 +512,8 @@ function tame(s: AppSettings): AppSettings {
   v.barMaxH = Math.min(200, Math.max(12, Math.round(Number(v.barMaxH) || 64)))
   v.barMinH = Math.min(60, Math.max(0, Math.round(Number(v.barMinH) || 4)))
   if (v.barMinH > v.barMaxH) v.barMinH = v.barMaxH
-  v.waveAlpha = Math.min(100, Math.max(0, Math.round(Number(v.waveAlpha ?? 85))))
+  v.waveAlpha = Math.min(100, Math.max(0, Math.round(Number(v.waveAlpha ?? 30))))
+  if (!['fixed', 'rainbow', 'cover'].includes(v.waveColorMode)) v.waveColorMode = 'fixed'
   if (!['bar', 'top', 'center', 'bottom'].includes(v.wavePos)) v.wavePos = 'bar'
   if (!['up', 'down', 'both'].includes(v.waveDir)) v.waveDir = 'up'
   if (v.smooth !== 'follow') v.smooth = 'soft'

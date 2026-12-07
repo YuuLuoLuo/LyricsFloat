@@ -119,7 +119,6 @@ fn capture(app: &tauri::AppHandle) -> Result<(), String> {
             .GetDefaultAudioEndpoint(eRender, eConsole)
             .map_err(|e| e.to_string())?;
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
-
         // 共享模式下设备混音格式一定是 float32，直接按 f32 读，省掉格式分支。
         let fmt = client.GetMixFormat().map_err(|e| e.to_string())?;
         let ch = (*fmt).nChannels.max(1) as usize;
@@ -145,13 +144,21 @@ fn capture(app: &tauri::AppHandle) -> Result<(), String> {
             rate as u32, ch
         ));
 
+        // 记住当前采集的是哪个设备：用户切到耳机/HDMI 之后，旧设备的 loopback 会一直
+        // 读不到数据（AUDCLNT_E_DEVICE_INVALIDATED），画面就"卡死没反应"。定期比对默认
+        // 设备 ID，变了就退出让 worker 重新打开。
+        let my_id = device_id(&dev);
+        let mut last_dev_check = std::time::Instant::now();
+        let mut err_streak = 0u32;
+        let mut dead: Option<&str> = None;
+
         // 只保留最近 4096 个单声道采样，够 2048 点 FFT 用
         let mut buf: Vec<f32> = Vec::with_capacity(8192);
         let mut last_emit = std::time::Instant::now();
         let mut peak_seen = 0.02f32;
         let mut smooth: Vec<f32> = Vec::new();
 
-        loop {
+        'open: loop {
             if !WANT.load(Ordering::Relaxed) {
                 break;
             }
@@ -161,14 +168,33 @@ fn capture(app: &tauri::AppHandle) -> Result<(), String> {
             // 100ms 超时：没声音时 loopback 不产生事件，靠超时回去检查开关
             let _ = WaitForSingleObject(ev, 100);
 
+            // 每 2 秒看一次默认输出设备有没有被换掉
+            if last_dev_check.elapsed().as_secs() >= 2 {
+                last_dev_check = std::time::Instant::now();
+                if let Ok(cur) = enumr.GetDefaultAudioEndpoint(eRender, eConsole) {
+                    let id = device_id(&cur);
+                    if !id.is_empty() && id != my_id {
+                        crate::logbuf::info("音频可视化：默认输出设备已切换，重新打开采集流");
+                        break;
+                    }
+                }
+            }
+
             loop {
                 let mut data: *mut u8 = std::ptr::null_mut();
                 let mut frames: u32 = 0;
                 let mut flags: u32 = 0;
                 let hr = cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None);
                 if hr.is_err() {
+                    // 设备被拔掉 / 切成独占时这里会连续失败，别一直空转
+                    err_streak += 1;
+                    if err_streak >= 20 {
+                        dead = Some("采集流已失效");
+                        break 'open;
+                    }
                     break;
                 }
+                err_streak = 0;
                 if frames == 0 || data.is_null() {
                     let _ = cap.ReleaseBuffer(frames);
                     break;
@@ -238,8 +264,31 @@ fn capture(app: &tauri::AppHandle) -> Result<(), String> {
 
         let _ = client.Stop();
         let _ = windows::Win32::Foundation::CloseHandle(ev);
+        if let Some(reason) = dead {
+            return Err(reason.to_string());
+        }
         crate::logbuf::info("音频可视化：本次采集结束");
         Ok(())
+    }
+}
+
+/// 读设备的 endpoint id（`IMMDevice::GetId` 返回的字符串由系统分配，要自己释放）。
+#[cfg(windows)]
+fn device_id(dev: &windows::Win32::Media::Audio::IMMDevice) -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    unsafe {
+        match dev.GetId() {
+            Ok(p) => {
+                let s = p.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+                s
+            }
+            Err(_) => {
+                let _ = PWSTR::null();
+                String::new()
+            }
+        }
     }
 }
 
