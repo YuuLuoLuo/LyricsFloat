@@ -284,9 +284,15 @@ function rowLook(index: number): Look {
     const dir = cfg.align === 'right' ? -1 : 1
     rotate = d * ANGLE * dir
     scale = ad === 0 ? cfg.currentScale : Math.max(0.62, 0.95 - ad * 0.06)
-    // 模糊只求"退到后面去"，别糊成一团反而盖住当前句
-    blur = ad === 0 ? 0 : Math.min(6, 1.2 + ad * 1)
-    opacity = ad === 0 ? 1 : Math.max(0.12, 0.52 - ad * 0.1)
+    // 模糊/淡出也吃两个滑块：以默认值（0.7 / 0.12）为 1 倍，保持现在的手感。
+    // 旋转模式本身糊得更深，所以同样的滑块数值在这里的绝对效果更大 —— 这正是
+    // "强度范围整体比关闭时高"的来源，不需要另设一套上限。
+    const bk = Math.max(0, cfg.blurStep) / 0.7
+    const fk = Math.max(0, cfg.fadeStep) / 0.12
+    const baseBlur = ad === 0 ? 0 : Math.min(cfg.blurMax * bk, (1.2 + ad) * bk)
+    blur = Math.min(10, baseBlur)
+    const baseOp = ad === 0 ? 1 : Math.max(0.12, 0.52 - ad * 0.1)
+    opacity = ad === 0 ? 1 : Math.max(0.04, 1 - (1 - baseOp) * fk)
     z = Math.max(1, 5 - ad)
   } else {
     scale = ad === 0 ? cfg.currentScale : Math.max(0.72, 1 - ad * 0.05)

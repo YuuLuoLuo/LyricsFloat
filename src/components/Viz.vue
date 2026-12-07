@@ -111,9 +111,11 @@ function draw(): void {
   ctx.globalAlpha = Math.max(0, Math.min(1, props.viz.waveAlpha / 100))
   const mode = props.viz.waveColorMode
   if (mode === 'rainbow') {
-    // 渐变带宽取两倍画布，按时间平移起点 → 颜色整体往左滚，速度由 waveScroll 决定
-    const phase = (performance.now() / 1000) * (props.viz.waveScroll * 1.2) // px
-    const span = w * 2
+    // 渐变带宽取 1.5 个画布宽，按时间平移起点 → 颜色整体往左滚。
+    // 速度映射 ×6：以前 ×1.2 时最快也才 120px/s，看着像"一格一格跳"，
+    // 实际是画面几乎不动、只有柱高在跳。
+    const phase = (performance.now() / 1000) * (props.viz.waveScroll * 6) // px
+    const span = w * 1.5
     const x0 = -((phase % span) + span) % span
     const grad = ctx.createLinearGradient(x0, 0, x0 + span, 0)
     for (let k = 0; k <= 12; k++) grad.addColorStop(k / 12, `hsl(${k * 30}, 88%, 62%)`)

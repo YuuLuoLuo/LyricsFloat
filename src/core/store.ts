@@ -76,13 +76,6 @@ export interface AppSettings {
   viz: {
     /** 总开关：关掉就停掉采集线程 */
     on: boolean
-    /** 音乐律动：背景/歌词/控件跟着电平起伏 */
-    motion: boolean
-    /** 0~100 */
-    motionStrength: number
-    /** 律动作用对象（可多选） */
-    motionBg: boolean
-    motionMedia: boolean
     /** 音乐响应：一排跟着声音跳的柱子 */
     wave: boolean
     /**
@@ -292,10 +285,6 @@ export const DEFAULTS: AppSettings = {
   view: { rotate: false, translation: false, karaoke: false },
   viz: {
     on: false,
-    motion: true,
-    motionStrength: 60,
-    motionBg: true,
-    motionMedia: false,
     wave: true,
     wavePos: 'bar',
     waveOffset: 0,
@@ -508,7 +497,6 @@ function tame(s: AppSettings): AppSettings {
 
   // 音频可视化：数值夹到合法区间，枚举不认识就回默认（导入的 json 可能是手写的）
   const v = s.viz
-  v.motionStrength = Math.min(100, Math.max(0, Math.round(Number(v.motionStrength) || 0)))
   v.waveOffset = Math.min(160, Math.max(-160, Math.round(Number(v.waveOffset) || 0)))
   v.waveWidth = Math.min(100, Math.max(60, Math.round(Number(v.waveWidth) || 100)))
   v.waveBands = Math.min(96, Math.max(16, Math.round(Number(v.waveBands) || 40)))

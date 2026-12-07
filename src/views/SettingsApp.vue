@@ -270,9 +270,10 @@ const capacity = computed(() => {
 
 /** 按样式开关决定哪些排版选项才有意义 */
 const show = computed(() => ({
-  // 旋转样式自带的模糊/淡出是画法的一部分，给滑块反而让人以为能调
-  blur: !settings.view.rotate,
-  fade: !settings.view.rotate,
+  // 模糊/淡出在旋转样式下也能调：旋转只是把同一套参数放大着用
+  // （基准值乘 blurStep/0.7、fadeStep/0.12），所以默认值仍然是现在这个样子
+  blur: true,
+  fade: true,
   ktvColor: settings.view.karaoke,
   card: settings.info.show,
 }))
@@ -2686,38 +2687,6 @@ onBeforeUnmount(() => {
                     <Collapse :show="settings.viz.on">
                       <div class="swrow single">
                         <label class="switch">
-                          <span>音乐律动</span>
-                          <input v-model="settings.viz.motion" type="checkbox" />
-                          <i></i>
-                        </label>
-                      </div>
-                      <Collapse :show="settings.viz.motion">
-                        <div class="row">
-                          <span class="lbl">强度</span>
-                          <RangeNum
-                            v-model="settings.viz.motionStrength"
-                            :min="0"
-                            :max="100"
-                            :step="1"
-                          />
-                        </div>
-                        <div class="swrow">
-                          <label class="switch">
-                            <span>背景</span>
-                            <input v-model="settings.viz.motionBg" type="checkbox" />
-                            <i></i>
-                          </label>
-                          <label class="switch">
-                            <span>信息与控件</span>
-                            <input v-model="settings.viz.motionMedia" type="checkbox" />
-                            <i></i>
-                          </label>
-                        </div>
-                        <p class="hint">律动只调背景和信息控件的亮度，歌词本身不动。</p>
-                      </Collapse>
-
-                      <div class="swrow single">
-                        <label class="switch">
                           <span>音乐响应</span>
                           <input v-model="settings.viz.wave" type="checkbox" />
                           <i></i>
@@ -2843,7 +2812,7 @@ onBeforeUnmount(() => {
                             />
                           </div>
                           <div class="row">
-                            <span class="lbl">透明度</span>
+                            <span class="lbl">不透明度</span>
                             <RangeNum
                               v-model="settings.viz.waveAlpha"
                               :min="0"
