@@ -74,6 +74,14 @@ static LAST_GAP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 上一次真正落地的矩形，用来判断"位置有没有变"，避免每句都刷日志
 static LAST_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
+/// 任务栏按钮的 UI Automation 控件类型 ID（UIA_ButtonControlTypeId / SplitButton）
+const UIA_BUTTON: i32 = 50000;
+const UIA_SPLITBUTTON: i32 = 50031;
+
+fn is_button_type(ct: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> bool {
+    ct.0 == UIA_BUTTON || ct.0 == UIA_SPLITBUTTON
+}
+
 fn cfg() -> TrayCfg {
     CFG.lock()
         .ok()
@@ -136,9 +144,15 @@ fn ensure_window(app: &tauri::AppHandle) -> Result<(), String> {
     // 不抢焦点、点击穿透：任务栏那块地方本该留给用户的图标
     #[cfg(windows)]
     crate::window::effects::set_click_through(&win, true);
-    #[cfg(windows)]
-    crate::window::effects::strip_caption(&win, false);
+    // 顺序很重要：`set_always_on_top` 会用 SetWindowLongW 整份重写样式位，
+    // 把摘掉的 WS_CAPTION 又写回去 —— 任务栏上就会出现一条白底标题栏。
+    // 所以先设置顶、再摘标题栏，最后用 WM_NCCALCSIZE 子类化把非客户区彻底抹平。
     let _ = win.set_always_on_top(true);
+    #[cfg(windows)]
+    {
+        crate::window::effects::strip_caption(&win, false);
+        crate::window::effects::subclass_frameless(&win);
+    }
     start_keeper(app.clone());
     Ok(())
 }
@@ -295,33 +309,55 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
         (zone_start, zone_end, false)
     };
 
-    let avail = gap_end - gap_start;
-    if avail < min_w {
-        crate::logbuf::info(&format!("任务栏歌词：可用宽度只有 {avail}px，这一句不显示"));
+    let zone_len = zone_end - zone_start;
+    if zone_len < min_w {
+        crate::logbuf::info(&format!("任务栏歌词：可用宽度只有 {zone_len}px，这一句不显示"));
         return hide(&win, "hidden", "可用宽度不足");
     }
 
-    // 宽度：可用宽度与设定上限取小。以前是 `avail - pad*2`，空档本身就不大时
-    // 结果永远等于空档宽度，调「最大宽度」看着毫无变化。
-    let width = max_w.min(avail).max(min_w.min(avail));
-    let x = (gap_start + (avail - width) / 2 + off_x).clamp(tb.left, (tb.right - width).max(tb.left));
+    // 宽度只受「最大宽度」和区域宽度约束，不再受空档约束。
+    // 以前 `width = min(上限, 空档)`，中间的时钟/托盘把右侧三分之一挤得很窄，
+    // 于是"右侧 + 调宽度"永远看不出变化。
+    let width = max_w.min(zone_len).max(min_w.min(zone_len));
+    let gap_len = gap_end - gap_start;
+    let base_x = if c.auto_avoid && !fallback {
+        // 找到图标空档：在空档里居中（宽度比空档大时会被两侧各压一点，这是用户要求的宽度）
+        gap_start + (gap_len - width) / 2
+    } else if c.auto_avoid {
+        // 降级（没读到图标）：贴着远离任务栏边缘的一侧，别一上来就压住开始菜单/时钟
+        match c.position.as_str() {
+            "left" => zone_end - width,
+            "right" => zone_start,
+            _ => zone_start + (zone_len - width) / 2,
+        }
+    } else {
+        zone_start + (zone_len - width) / 2
+    };
+    let x = (base_x + off_x).clamp(zone_start, (zone_end - width).max(zone_start));
     // 高度严格夹在任务栏里：上下各留 2px，字永远不会被屏幕边缘裁掉
     let height = (tb_h - 4).max(18);
     let y = (tb.top + (tb_h - height) / 2 + off_y).clamp(tb.top, (tb.bottom - height).max(tb.top));
 
     // 尺寸/位置对齐到整逻辑像素：150% 缩放下 355px 物理 = 236.67 逻辑像素，
     // WebView2 按 1.5 倍渲染时那条 1px 边框就会一边 1px 一边 2px（"边框粗细不同"）。
-    let snap = |v: f64| -> i32 {
-        ((v / scale).round() * scale).round() as i32
-    };
-    let (x, y, width, height) = (snap(x as f64), snap(y as f64), snap(width as f64), snap(height as f64));
+    let snap = |v: f64| -> i32 { ((v / scale).round() * scale).round() as i32 };
+    let (x, y, width, height) = (
+        snap(x as f64),
+        snap(y as f64),
+        snap(width as f64),
+        snap(height as f64),
+    );
 
     // 一次 SetWindowPos 完成移动 + 尺寸 + 置顶 + 显示。
     // 不能用 tao 的 set_position/set_size/show：它们会整份重写样式位，把置顶抹掉。
     #[cfg(windows)]
-    crate::window::effects::place_topmost(&win, x, y, width, height);
-    #[cfg(windows)]
-    crate::window::effects::set_click_through(&win, true);
+    {
+        crate::window::effects::place_topmost(&win, x, y, width, height);
+        crate::window::effects::set_click_through(&win, true);
+        // 每次显示再摘一次标题栏：任何一次样式重写都可能把 WS_CAPTION 带回来，
+        // 任务栏上就会冒出一条白底"LyricsFloat 任务栏歌词"的标题条
+        crate::window::effects::strip_caption(&win, false);
+    }
     RUNNING.store(true, Ordering::Relaxed);
 
     // 位置真的变了才记日志：换句时位置通常一样，别把日志刷满
@@ -333,7 +369,7 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     };
     if changed {
         crate::logbuf::info(&format!(
-            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 上限={max_w} 空档={avail} 模式={}{}",
+            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 上限={max_w} 区域={zone_len} 空档={gap_len} 模式={}{}",
             if c.auto_avoid {
                 format!("自动避让/{}", c.position)
             } else {
@@ -507,7 +543,7 @@ fn foreground_covers_screen() -> bool {
 /// 用 UI Automation 读出任务栏上所有按钮的矩形，在 [start, end] 里返回最大的连续空白。
 #[cfg(windows)]
 fn scan_gaps(
-    tb: windows::Win32::Foundation::RECT,
+    _tb: windows::Win32::Foundation::RECT,
     start: i32,
     end: i32,
 ) -> Option<(i32, i32)> {
@@ -532,19 +568,24 @@ fn scan_gaps(
         let mut rects: Vec<(i32, i32)> = Vec::new();
         for i in 0..n {
             let Ok(el) = all.GetElement(i) else { continue };
+            // 只要真正的按钮/图标。任务栏上还挂着一堆容器元素（TaskbarFrame、任务列表等），
+            // 它们的矩形横跨大半条任务栏，混进来就会把空档整片吃掉 —— 表现就是
+            // "自动避让了，但歌词还是压在图标上"（走到了降级分支）。
+            let ct = el.CurrentControlType().unwrap_or_default();
+            if !is_button_type(ct) {
+                continue;
+            }
             let Ok(r) = el.CurrentBoundingRectangle() else { continue };
             let w = r.right - r.left;
             let h = r.bottom - r.top;
-            // 过小的是装饰/分隔，过大的是容器本身
+            // 过小的是装饰/分隔
             if w < 8 || h < 8 {
-                continue;
-            }
-            if w >= tb.right - tb.left - 4 {
                 continue;
             }
             rects.push((r.left, r.right));
         }
         let _ = VARIANT::default();
+        let used_n = rects.len();
 
         // 任务栏上被占用的区间（合并相交的）
         rects.sort_by_key(|(a, _)| *a);
@@ -581,6 +622,11 @@ fn scan_gaps(
                 best = Some((cursor, end));
             }
         }
+        // 每次识别记一行：读不到按钮（used_n=0）和"读到了但没有空档"要能分开
+        log_once(&format!(
+            "任务栏歌词：识别到 {used_n} 个图标，区间 [{start},{end}] 最大空档 {}",
+            best.map(|(a, b)| b - a).unwrap_or(0)
+        ));
         best
     }
 }

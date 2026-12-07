@@ -3029,8 +3029,8 @@ onBeforeUnmount(() => {
                         </label>
                       </div>
                       <p class="hint">
-                        开着时自己在图标之间找空档摆放，每换一句重新识别一次；
-                        关掉就按下面的左 / 中 / 右固定摆。
+                        左 / 中 / 右 决定待在哪一块（各占任务栏三分之一）；开着自动避让时，
+                        还会在那一块里绕开图标，每换一句重新识别一次。
                       </p>
                       <div class="row">
                         <span class="lbl">摆放位置</span>
@@ -3038,8 +3038,7 @@ onBeforeUnmount(() => {
                           <button
                             v-for="p in TRAY_POS"
                             :key="p.k"
-                            :class="{ on: !settings.tray.autoAvoid && settings.tray.position === p.k }"
-                            :disabled="settings.tray.autoAvoid"
+                            :class="{ on: settings.tray.position === p.k }"
                             @click="settings.tray.position = p.k"
                           >
                             {{ p.label }}

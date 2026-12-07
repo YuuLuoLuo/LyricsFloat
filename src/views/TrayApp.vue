@@ -67,6 +67,13 @@ const shown = computed(() => {
   return `最宽 ${settings.tray.maxWidth}px · ${where}`
 })
 
+/** 当前这一句是不是已经"挂"太久了（间奏 / 曲末没有新句子）—— 淡一点，别让人以为卡死 */
+const idle = computed(() => {
+  const l = curLine.value
+  if (!l) return false
+  return now.value - l.start > 12000
+})
+
 function measure(): void {
   const el = inner.value
   if (!el) return
@@ -225,6 +232,7 @@ onBeforeUnmount(() => {
           scroll: needScroll,
           ellipsis: settings.tray.scroll === 'ellipsis',
           shrink: settings.tray.scroll === 'shrink',
+          idle,
         }"
       >
         {{ shown }}
@@ -267,6 +275,15 @@ body,
 .line {
   max-width: 100%;
   white-space: nowrap;
+  transition: opacity 400ms ease;
+}
+
+/*
+ * 间奏 / 曲末：这一句已经挂了 12 秒以上还没有下一句。
+ * 一律保持原样的话，用户会以为"卡在一句"不动了 —— 淡一半表示"现在没有新词"。
+ */
+.line.idle {
+  opacity: 0.42;
 }
 
 .line.ellipsis {
