@@ -156,6 +156,8 @@ fn capture(app: &tauri::AppHandle) -> Result<(), String> {
         let mut buf: Vec<f32> = Vec::with_capacity(8192);
         let mut last_emit = std::time::Instant::now();
         let mut peak_seen = 0.02f32;
+        // 慢速平均能量（律动的参考值，τ≈3 秒）
+        let mut avg_level = 0.05f32;
         let mut smooth: Vec<f32> = Vec::new();
 
         'open: loop {
@@ -249,15 +251,20 @@ fn capture(app: &tauri::AppHandle) -> Result<(), String> {
             peak_seen = (peak_seen * 0.995).max(raw_peak).max(0.02);
             let gain = (1.0 / peak_seen).min(8.0);
 
+            // 律动电平：**用"当前能量 / 慢速平均能量"的比值**。
+            //
+            // 以前是 `max(段) × sqrt(mean)`，增益一归一化，最响的那一段永远是 255，
+            // 于是整个电平几乎恒在 0.8 以上 —— 表现为"开启后一直在最亮，只有一首歌
+            // 结束时才掉下来"。改成跟慢速平均比：鼓点落下来时比值才冲高，间奏会掉回去。
+            let raw_mean = out.iter().sum::<f32>() / out.len().max(1) as f32;
+            avg_level = avg_level * 0.988 + raw_mean * 0.012;
+            let ratio = raw_mean / avg_level.max(0.004);
+            let lv = (((ratio - 0.6) / 0.95).clamp(0.0, 1.0) * 255.0) as u8;
+
             let bytes: Vec<u8> = out
                 .iter()
                 .map(|v| ((v * gain).clamp(0.0, 1.0) * 255.0) as u8)
                 .collect();
-            let lv = (bytes.iter().copied().max().unwrap_or(0) as f32 / 255.0
-                * (bytes.iter().map(|b| *b as u32).sum::<u32>() as f32
-                    / (bytes.len().max(1) as f32 * 255.0))
-                .sqrt()
-                * 255.0) as u8;
 
             let _ = app.emit_to("board", "viz", VizFrame { b: bytes, lv });
         }

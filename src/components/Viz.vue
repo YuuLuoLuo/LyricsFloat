@@ -20,8 +20,6 @@ const props = defineProps<{
   viz: AppSettings['viz']
   /** Canvas 顶边相对内容区的 y（px） */
   top: number
-  /** 词板是否显示背景：不显示（静止隐形）时整块不渲染，别在桌面上留一排悬空的柱子 */
-  visible: boolean
 }>()
 
 const canvas = ref<HTMLCanvasElement | null>(null)
@@ -29,8 +27,6 @@ const canvas = ref<HTMLCanvasElement | null>(null)
 let raf = 0
 let peaks: number[] = []
 let lastDrawn: VizFrame | null = null
-/** 上一次画完时是不是可见的（用来判断"从可见变不可见"要不要清一次画布） */
-let wasVisible = false
 
 function hexToRgb(hex: string): [number, number, number] {
   const m = /^#?([0-9a-fA-F]{6})$/.exec(hex.trim())
@@ -39,9 +35,19 @@ function hexToRgb(hex: string): [number, number, number] {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
 }
 
-/** 加深：从封面取主色时用，免得柱子和玻璃背景撞成一片 */
-function darken([r, g, b]: [number, number, number], f = 0.62): [number, number, number] {
-  const k = (v: number) => Math.round(Math.max(0, Math.min(255, v * f)))
+/**
+ * 从封面取色时的加深 / 变浅。
+ *
+ * `tint` 是 -100~100：负数往黑里压（深色玻璃上更耐看），正数往白里提
+ * （浅色背景下才看得清）。0 就用封面原色。
+ */
+function adjust([r, g, b]: [number, number, number], tint: number): [number, number, number] {
+  const t = Math.max(-100, Math.min(100, tint)) / 100
+  const mix = (v: number): number => {
+    if (t < 0) return v * (1 + t * 0.78)
+    return v + (255 - v) * (t * 0.7)
+  }
+  const k = (v: number) => Math.round(Math.max(0, Math.min(255, mix(v))))
   return [k(r), k(g), k(b)]
 }
 
@@ -49,24 +55,14 @@ function draw(): void {
   raf = requestAnimationFrame(draw)
   const c = canvas.value
   if (!c) return
-  if (!props.visible) {
-    // 不显示背景就别画：整窗透明时这排柱子会悬在桌面上，很难看，也白烧 GPU
-    if (wasVisible) {
-      wasVisible = false
-      const ctx = c.getContext('2d')
-      if (ctx) ctx.clearRect(0, 0, c.width, c.height)
-      lastDrawn = null
-    }
-    return
-  }
   if (!props.viz.on || !props.viz.wave) return
   // 直接读非响应式数据：30fps 的推送不该惊动 Vue 的依赖系统
   const f = vizData.frame
   if (!f || !f.b.length) return
-  // 数据没变就不重画（rAF 比推送快，避免白跑一半帧）
-  if (f === lastDrawn) return
+  // 彩色渐变在滚动时每帧都要重画；其余情况数据没变就不重画（rAF 比推送快）
+  const scrolling = props.viz.waveColorMode === 'rainbow' && props.viz.waveScroll > 0
+  if (f === lastDrawn && !scrolling) return
   lastDrawn = f
-  wasVisible = true
 
   const H = vizCanvasHeight(props.viz)
   const dpr = window.devicePixelRatio || 1
@@ -111,15 +107,19 @@ function draw(): void {
   const barW = Math.max(1, slot * (props.viz.barWidth / 100))
   const radius = Math.min(barW / 2, 3)
 
-  // 取色：单色 / 彩色（从左到右的彩虹渐变）/ 从封面取色（自动加深）
+  // 取色：单色 / 彩色（从左到右的彩虹，会滚动）/ 从封面取色（加深变浅可调）
   ctx.globalAlpha = Math.max(0, Math.min(1, props.viz.waveAlpha / 100))
   const mode = props.viz.waveColorMode
   if (mode === 'rainbow') {
-    const grad = ctx.createLinearGradient(0, 0, w, 0)
-    for (let k = 0; k <= 6; k++) grad.addColorStop(k / 6, `hsl(${k * 50}, 88%, 62%)`)
+    // 渐变带宽取两倍画布，按时间平移起点 → 颜色整体往左滚，速度由 waveScroll 决定
+    const phase = (performance.now() / 1000) * (props.viz.waveScroll * 1.2) // px
+    const span = w * 2
+    const x0 = -((phase % span) + span) % span
+    const grad = ctx.createLinearGradient(x0, 0, x0 + span, 0)
+    for (let k = 0; k <= 12; k++) grad.addColorStop(k / 12, `hsl(${k * 30}, 88%, 62%)`)
     ctx.fillStyle = grad
   } else if (mode === 'cover') {
-    const [r, g, b] = darken(hexToRgb(runtime.coverColor || props.viz.waveColor))
+    const [r, g, b] = adjust(hexToRgb(runtime.coverColor || props.viz.waveColor), props.viz.coverTint)
     ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
   } else {
     const [r, g, b] = hexToRgb(props.viz.waveColor)
@@ -174,6 +174,8 @@ watch(
     props.viz.barMinH,
     props.viz.barWidth,
     props.viz.waveColorMode,
+    props.viz.waveScroll,
+    props.viz.coverTint,
     props.viz.waveColor,
   ],
   () => {
@@ -184,7 +186,7 @@ watch(
 
 <template>
   <canvas
-    v-show="viz.on && viz.wave && visible"
+    v-show="viz.on && viz.wave"
     ref="canvas"
     class="viz"
     :style="{

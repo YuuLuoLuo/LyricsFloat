@@ -82,7 +82,6 @@ export interface AppSettings {
     motionStrength: number
     /** 律动作用对象（可多选） */
     motionBg: boolean
-    motionText: boolean
     motionMedia: boolean
     /** 音乐响应：一排跟着声音跳的柱子 */
     wave: boolean
@@ -109,6 +108,10 @@ export interface AppSettings {
     waveAlpha: number
     /** 取色：单色 / 彩色（从左到右彩虹渐变）/ 从封面取色（自动加深） */
     waveColorMode: 'fixed' | 'rainbow' | 'cover'
+    /** 彩色渐变滚动速度 0~100（0 = 不滚动） */
+    waveScroll: number
+    /** 从封面取色时的加深 / 变浅 -100~100（负=加深，正=变浅） */
+    coverTint: number
     waveColor: string
     /** 峰值残留：峰值缓慢下落，不立刻归零 */
     wavePeak: boolean
@@ -292,7 +295,6 @@ export const DEFAULTS: AppSettings = {
     motion: true,
     motionStrength: 60,
     motionBg: true,
-    motionText: true,
     motionMedia: false,
     wave: true,
     wavePos: 'bar',
@@ -305,6 +307,8 @@ export const DEFAULTS: AppSettings = {
     barMinH: 4,
     waveAlpha: 30,
     waveColorMode: 'fixed',
+    waveScroll: 40,
+    coverTint: -35,
     waveColor: '#7fd4ff',
     wavePeak: false,
     smooth: 'soft',
@@ -514,6 +518,8 @@ function tame(s: AppSettings): AppSettings {
   if (v.barMinH > v.barMaxH) v.barMinH = v.barMaxH
   v.waveAlpha = Math.min(100, Math.max(0, Math.round(Number(v.waveAlpha ?? 30))))
   if (!['fixed', 'rainbow', 'cover'].includes(v.waveColorMode)) v.waveColorMode = 'fixed'
+  v.waveScroll = Math.min(100, Math.max(0, Math.round(Number(v.waveScroll ?? 40))))
+  v.coverTint = Math.min(100, Math.max(-100, Math.round(Number(v.coverTint ?? -35))))
   if (!['bar', 'top', 'center', 'bottom'].includes(v.wavePos)) v.wavePos = 'bar'
   if (!['up', 'down', 'both'].includes(v.waveDir)) v.waveDir = 'up'
   if (v.smooth !== 'follow') v.smooth = 'soft'

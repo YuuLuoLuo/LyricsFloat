@@ -2701,15 +2701,10 @@ onBeforeUnmount(() => {
                             :step="1"
                           />
                         </div>
-                        <div class="swrow three">
+                        <div class="swrow">
                           <label class="switch">
                             <span>背景</span>
                             <input v-model="settings.viz.motionBg" type="checkbox" />
-                            <i></i>
-                          </label>
-                          <label class="switch">
-                            <span>歌词</span>
-                            <input v-model="settings.viz.motionText" type="checkbox" />
                             <i></i>
                           </label>
                           <label class="switch">
@@ -2718,9 +2713,7 @@ onBeforeUnmount(() => {
                             <i></i>
                           </label>
                         </div>
-                        <p class="hint">
-                          律动是靠调节亮度表现的：词板静止隐形时看不出来，鼠标移上去、或者开了「背景常显」才看得到。
-                        </p>
+                        <p class="hint">律动只调背景和信息控件的亮度，歌词本身不动。</p>
                       </Collapse>
 
                       <div class="swrow single">
@@ -2900,10 +2893,28 @@ onBeforeUnmount(() => {
                         <p v-else class="hint">
                           {{
                             settings.viz.waveColorMode === 'rainbow'
-                              ? '从左到右的彩虹渐变，跟着每一段频率换颜色。'
-                              : '取当前封面主色并自动加深，不会和玻璃背景撞成一片。'
+                              ? '整条彩虹从左往右滚，速度在下面调。'
+                              : '取当前封面主色，加深或变浅的程度在下面调。'
                           }}
                         </p>
+                        <div v-if="settings.viz.waveColorMode === 'rainbow'" class="row">
+                          <span class="lbl">滚动速度</span>
+                          <RangeNum
+                            v-model="settings.viz.waveScroll"
+                            :min="0"
+                            :max="100"
+                            :step="2"
+                          />
+                        </div>
+                        <div v-else-if="settings.viz.waveColorMode === 'cover'" class="row">
+                          <span class="lbl">加深 / 变浅</span>
+                          <RangeNum
+                            v-model="settings.viz.coverTint"
+                            :min="-100"
+                            :max="100"
+                            :step="5"
+                          />
+                        </div>
                         <div class="swrow single">
                           <label class="switch">
                             <span>峰值残留</span>

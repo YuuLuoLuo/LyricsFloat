@@ -549,8 +549,9 @@ function motionLoop(): void {
   const el = boardEl.value
   if (!el) return
   const strength = vizMotionOn.value ? settings.viz.motionStrength / 100 : 0
-  // 开根号再压缩一次：音乐大部分时间电平只有满值三四成，线性映射几乎看不出来
-  const lv = vizData.level > 0 ? Math.pow(Math.min(1, vizData.level * 1.6), 0.5) : 0
+  // 软膝压缩：Rust 那边给的是"当前能量 / 慢速平均"，多数时候落在 0.3~0.6，
+  // 直接线性用会一直偏亮；压一下让鼓点和间奏的差别更明显
+  const lv = vizData.level > 0 ? Math.pow(vizData.level, 0.8) : 0
   const target = lv * strength
   // 起得快、落得慢，鼓点才"跳"得出来
   lvSmooth += (target - lvSmooth) * (target > lvSmooth ? 0.5 : 0.1)
@@ -579,7 +580,6 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
       revealed,
       'viz-motion': settings.viz.on && settings.viz.motion,
       'viz-m-bg': settings.viz.motionBg,
-      'viz-m-text': settings.viz.motionText,
       'viz-m-media': settings.viz.motionMedia,
       locked: runtime.locked,
       'glass-always': glassAlways,
@@ -632,7 +632,7 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
         :color="progressColor"
       />
 
-      <Viz :viz="settings.viz" :top="vizTop" :visible="revealed || glassAlways" />
+      <Viz :viz="settings.viz" :top="vizTop" />
     </div>
 
     <button
@@ -934,16 +934,12 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
   transform: translateY(4px) scale(0.98);
 }
 
-/* 音乐响应跟着词板一起显隐：静止时不该有一排柱子杵在那儿 */
+/* 音乐响应不受"显形"影响：词板静止隐形（没有背景）时也照样画 —— 用户要的是
+   两种状态都看得到，柱子自己就是视觉主体。
+   只有"暂停自动隐藏歌词"时跟着收，那时候整块歌词都不该出现。 */
 :deep(canvas.viz) {
-  opacity: 0;
   transition: opacity 240ms ease;
 }
-.board.revealed :deep(canvas.viz),
-.board.glass-always :deep(canvas.viz) {
-  opacity: 1;
-}
-/* 暂停自动隐藏时连音乐响应一起收（它属于歌词的一部分） */
 .board.pause-hidden :deep(canvas.viz) {
   opacity: 0;
 }
@@ -956,9 +952,6 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
  */
 .board.viz-motion.viz-m-bg .glass {
   filter: brightness(calc(1 + var(--lv, 0) * 0.9)) saturate(calc(1 + var(--lv, 0) * 0.4));
-}
-.board.viz-motion.viz-m-text .stage-wrap {
-  filter: brightness(calc(1 + var(--lv, 0) * 0.6));
 }
 .board.viz-motion.viz-m-media .mprogress {
   filter: brightness(calc(1 + var(--lv, 0) * 1.1));
