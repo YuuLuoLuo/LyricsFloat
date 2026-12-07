@@ -19,6 +19,7 @@ mod player;
 mod settings_io;
 mod startup;
 mod tray;
+mod tray_lyrics;
 mod updater;
 mod window;
 
@@ -139,6 +140,8 @@ pub fn run() {
             player::media_next,
             player::media_prev,
             player::media_seek,
+            tray_lyrics::tray_apply,
+            tray_lyrics::tray_reposition,
             player::set_player_pin,
             fonts::list_fonts,
             settings_io::settings_path_cmd,

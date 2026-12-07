@@ -18,6 +18,7 @@ import {
   applyBoard,
   setLocked,
   setAlwaysOnTop,
+  trayApply,
 } from './core/bridge'
 
 /**
@@ -28,6 +29,31 @@ import {
 
 let raf = 0
 let offNative: (() => void) | null = null
+let trayTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 把任务栏歌词的开关与几何参数下发给 Rust（防抖 200ms）。
+ *
+ * 只在词板窗口做：它是长驻的那个，设置页改完靠 900ms 的 pullSettings 同步过来，
+ * 再统一推给后端；两个窗口各推一次反而会来回打架。
+ */
+function pushTray(): void {
+  if (!isTauri) return
+  if (trayTimer) clearTimeout(trayTimer)
+  trayTimer = setTimeout(() => {
+    const t = settings.tray
+    void trayApply({
+      // 没歌的时候窗口直接关掉：一个空白的小条没有意义
+      enabled: t.on && !!runtime.trackTitle,
+      maxWidth: t.maxWidth,
+      pad: t.padX,
+      minWidth: t.minWidth,
+      position: t.position,
+      offsetX: t.offsetX,
+      offsetY: 0,
+    })
+  }, 200)
+}
 let poll: ReturnType<typeof setInterval> | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let parkTimer: ReturnType<typeof setTimeout> | null = null
@@ -180,6 +206,13 @@ onMounted(async () => {
     // 跨窗口同步：storage 事件即时，轮询兜住极端情况
     window.addEventListener('storage', pullSettings)
     poll = setInterval(pullSettings, 900)
+
+    watch(
+      () => [settings.tray, runtime.trackTitle],
+      () => pushTray(),
+      { deep: true },
+    )
+    pushTray()
   } else {
     runtime.revealed = true
   }
@@ -195,6 +228,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
   offNative?.()
   if (poll) clearInterval(poll)
+  if (trayTimer) clearTimeout(trayTimer)
   if (resizeTimer) clearTimeout(resizeTimer)
   window.removeEventListener('storage', pullSettings)
   window.removeEventListener('keydown', onKey)

@@ -135,6 +135,40 @@ export interface AppSettings {
       bar: boolean
     }
   }
+  /**
+   * 任务栏歌词（BETA）：在任务栏空白处显示当前一句。
+   *
+   * 关闭时 Rust 侧连窗口都不创建（WebView2 一个都不多），开了才有那 ~50MB。
+   */
+  tray: {
+    on: boolean
+    /** 跟随哪块屏：主屏 / 词板所在屏（第一版只支持这两种） */
+    monitor: 'primary' | 'board'
+    /** auto = 自动避让任务栏图标；其余是固定段落 */
+    position: 'auto' | 'left' | 'center' | 'right'
+    /** 最大宽度（逻辑像素） */
+    maxWidth: number
+    /** 水平微调 */
+    offsetX: number
+    showTitle: boolean
+    showArtist: boolean
+    showLyric: boolean
+    fontFamily: string
+    fontSize: number
+    fontWeight: number
+    color: string
+    align: 'left' | 'center' | 'right'
+    /** 超长处理 */
+    scroll: 'scroll' | 'ellipsis' | 'shrink'
+    /** 换句动画 */
+    anim: 'fade' | 'slide' | 'none'
+    /** 没有歌词时 */
+    noLyric: 'hide' | 'title'
+    /** 左右留白（避开任务栏两端） */
+    padX: number
+    /** 可用宽度小于这个值就这一句不显示 */
+    minWidth: number
+  }
   lyric: {
     offsetMs: number
     /**
@@ -256,6 +290,26 @@ export const DEFAULTS: AppSettings = {
     tint: false,
     barTint: false,
     parts: { prev: true, toggle: true, next: true, bar: true },
+  },
+  tray: {
+    on: false,
+    monitor: 'primary',
+    position: 'auto',
+    maxWidth: 480,
+    offsetX: 0,
+    showTitle: false,
+    showArtist: false,
+    showLyric: true,
+    fontFamily: 'Microsoft YaHei UI',
+    fontSize: 13,
+    fontWeight: 500,
+    color: '#ffffff',
+    align: 'left',
+    scroll: 'scroll',
+    anim: 'fade',
+    noLyric: 'title',
+    padX: 12,
+    minWidth: 160,
   },
   lyric: {
     offsetMs: 0,
@@ -468,6 +522,22 @@ function tame(s: AppSettings): AppSettings {
     matches[k] = { title, artist, pick }
   }
   s.lyric.cacheLimit = Math.max(0, Math.min(9999, Math.round(Number(s.lyric.cacheLimit) || 0)))
+
+  // 任务栏歌词：数值夹紧，枚举不认识就回默认
+  const tr = s.tray
+  tr.maxWidth = Math.min(800, Math.max(200, Math.round(Number(tr.maxWidth) || 480)))
+  tr.offsetX = Math.min(200, Math.max(-200, Math.round(Number(tr.offsetX) || 0)))
+  tr.fontSize = Math.min(24, Math.max(10, Math.round(Number(tr.fontSize) || 13)))
+  tr.fontWeight = Math.min(900, Math.max(300, Math.round(Number(tr.fontWeight) || 500)))
+  tr.padX = Math.min(80, Math.max(0, Math.round(Number(tr.padX) || 12)))
+  tr.minWidth = Math.min(400, Math.max(60, Math.round(Number(tr.minWidth) || 160)))
+  if (tr.monitor !== 'board') tr.monitor = 'primary'
+  if (!['auto', 'left', 'center', 'right'].includes(tr.position)) tr.position = 'auto'
+  if (!['left', 'center', 'right'].includes(tr.align)) tr.align = 'left'
+  if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
+  if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'
+  if (tr.noLyric !== 'hide') tr.noLyric = 'title'
+  if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'
   // 两张表都比上限长（老版本没上限、或用户调小了上限）就丢最早写进来的那几条。
   // 放在 tame 里做：设置页每 900ms 会把磁盘上的那份 pull 回来，只在内存里裁一次会被它盖回去。
   const cap = s.lyric.cacheLimit
