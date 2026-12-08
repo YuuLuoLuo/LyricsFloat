@@ -69,6 +69,12 @@ static CFG: Mutex<Option<TrayCfg>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// 置顶守护线程是否已经在跑（只起一次）
 static KEEPER: AtomicBool = AtomicBool::new(false);
+/// 是不是因为"全屏程序/游戏"被门控藏起来的
+///
+/// 以前这类隐藏只在换句时判断一次，于是：全屏游戏刚起来的那几秒还挂着；
+/// 藏起来以后又再也不会自己回来（`tray_reposition` 见到 `!is_running()` 直接返回）。
+/// 记住这个来源，等全屏程序退出时由守护线程重新摆回来。
+static GATED: AtomicBool = AtomicBool::new(false);
 /// 上一次 UIA 算出来的可用区间（物理像素 x 起止），UIA 失败时沿用
 static LAST_GAP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 上一次真正落地的矩形，用来判断"位置有没有变"，避免每句都刷日志
@@ -186,6 +192,28 @@ fn start_keeper(app: tauri::AppHandle) {
         let mut tick: u32 = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(150));
+            tick = tick.wrapping_add(1);
+
+            // 全屏门控：每 ~600ms 看一眼，不依赖"换句"这个时机。
+            // 换句才判一次的话，全屏游戏刚开始的那几秒歌词还挂在那儿（用户实测）。
+            if tick % 4 == 0 {
+                let blocked = crate::game::game_is_on() || foreground_covers_screen();
+                if blocked {
+                    if is_running() {
+                        if let Some(w) = app.get_webview_window("tray") {
+                            let _ = hide(&w, "hidden", "全屏程序在前台");
+                        }
+                        RUNNING.store(false, Ordering::Relaxed);
+                        GATED.store(true, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if GATED.swap(false, Ordering::Relaxed) {
+                    // 全屏程序退出了：原地重新摆一次，把它放回来
+                    let _ = place_blocking(&app);
+                    continue;
+                }
+            }
             if !is_running() {
                 continue;
             }
@@ -325,38 +353,35 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     };
 
     let zone_len = zone_end - zone_start;
-    if zone_len < min_w {
-        crate::logbuf::info(&format!("任务栏歌词：可用宽度只有 {zone_len}px，这一句不显示"));
-        return hide(&win, "hidden", "可用宽度不足");
-    }
-
-    // 宽度 = min(最大宽度, 这块地方真正给得出的宽度)。
-    // 命中空档时「给得出的宽度」就是空档本身，绝不超过 —— 超过了就压图标。
     let gap_len = gap_end - gap_start;
-    let span = if c.auto_avoid && !fallback {
-        gap_len
-    } else {
-        zone_len
-    };
-    if span < min_w {
-        crate::logbuf::info(&format!("任务栏歌词：空档只有 {span}px，这一句不显示"));
-        return hide(&win, "hidden", "空档不足");
+    // 用哪一段：命中空档且够宽就用空档，否则退到整块区域
+    let use_gap = c.auto_avoid && !fallback && gap_len >= min_w;
+    let mut anchor_start = if use_gap { gap_start } else { zone_start };
+    let mut anchor_len = if use_gap { gap_len } else { zone_len };
+
+    // 空间不够宽时**不要藏窗口**。
+    //
+    // 以前这里两句都是直接 hide：调设置（拖宽度、切位置、切避让）的那几拍
+    // 很容易算出"空档比最小宽度还窄"，窗口就当场消失、下一拍又出来 ——
+    // 用户看到的就是"调设置时任务栏歌词偶现消失"。宁可退到整块区域、
+    // 贴着任务栏边缘放一个窄一点的，也别让它闪。
+    if anchor_len < min_w {
+        anchor_start = tb.left + pad;
+        anchor_len = (tb.right - tb.left - pad * 2).max(0);
     }
-    let width = max_w.min(span).max(min_w.min(span));
+    if anchor_len < 60 {
+        crate::logbuf::info(&format!("任务栏歌词：任务栏只有 {anchor_len}px 宽，这一句不显示"));
+        return hide(&win, "hidden", "任务栏太窄");
+    }
+    // 宽度 = min(最大宽度, 这一段真正给得出的宽度)。命中空档时绝不超过空档，
+    // 超过了就压图标；空档太窄时上面已经退到整块区域了。
+    let width = max_w.min(anchor_len).max(min_w.min(anchor_len));
     // 朝哪边长大：左 = 贴左边界往右长；右 = 贴右边界往左长（加宽度时向左扩展，
     // 不会因为右边是图标/时钟就被砍掉）；中 = 两边对称。
-    let base_x = if c.auto_avoid && !fallback {
-        match c.position.as_str() {
-            "left" => gap_start,
-            "right" => gap_end - width,
-            _ => gap_start + (gap_len - width) / 2,
-        }
-    } else {
-        match c.position.as_str() {
-            "left" => zone_start,
-            "right" => zone_end - width,
-            _ => zone_start + (zone_len - width) / 2,
-        }
+    let base_x = match c.position.as_str() {
+        "left" => anchor_start,
+        "right" => anchor_start + anchor_len - width,
+        _ => anchor_start + (anchor_len - width) / 2,
     };
     // 夹在任务栏里（不是夹在区域里：右侧加宽时本来就要往区域外扩）
     let x = (base_x + off_x).clamp(tb.left + pad, (tb.right - pad - width).max(tb.left + pad));
@@ -395,7 +420,7 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     };
     if changed {
         crate::logbuf::info(&format!(
-            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 上限={max_w} 区域={zone_len} 空档={gap_len} 可用={span} 模式={}{}",
+            "任务栏歌词：摆到 ({x},{y}) {width}x{height}px 上限={max_w} 区域={zone_len} 空档={gap_len} 可用={anchor_len} 模式={}{}",
             if c.auto_avoid {
                 format!("自动避让/{}", c.position)
             } else {
@@ -549,13 +574,13 @@ fn foreground_covers_screen() -> bool {
         let mut buf = [0u16; 64];
         let n = GetClassNameW(fg, &mut buf);
         let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        // 只排除"桌面和任务栏"这几个真正不算全屏的壳层。
+        // 以前连 `Windows.UI.Core.CoreWindow` 一起排除了，而 UWP 游戏和一些
+        // 无边框全屏正好是它 —— 结果游戏铺满屏幕，歌词照样挂在那儿。
+        // 开始菜单/通知中心这类浮层不会铺满整块显示器，下面的比例判断会放过它们。
         if matches!(
             class.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "Windows.UI.Core.CoreWindow"
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
         ) {
             return false;
         }

@@ -496,7 +496,10 @@ function calcVizTop(): void {
   const cr = content.getBoundingClientRect()
   if (cr.height < 2) return
   const barEl = content.querySelector('.mprogress') as HTMLElement | null
-  const curEl = content.querySelector('.line.is-current') as HTMLElement | null
+  // 舞台的垂直中心 = 当前行所在的位置。**不要**去量 `.line.is-current`：
+  // 换句时那一行做的是 translateY 动画，量到的矩形每秒都在动，柱子就跟着上下抖
+  // （用户说的"居中时跟着歌词滚动"就是这么来的）。
+  const stageEl = content.querySelector('.stage-wrap') as HTMLElement | null
 
   const midOf = (el: HTMLElement | null, fallback: number): number => {
     if (!el) return fallback
@@ -514,12 +517,12 @@ function calcVizTop(): void {
       y = cr.height
       break
     case 'center':
-      // 对齐当前这一行歌词（用户要求）：柱子在句子中间张开
-      y = midOf(curEl, cr.height / 2)
+      y = midOf(stageEl, cr.height / 2)
       break
     default: {
+      // 跟随进度条；进度条被关掉时回退到居中（舞台中心）
       const barVisible = !!barEl && barEl.offsetParent !== null
-      y = barVisible ? midOf(barEl, cr.height / 2) : midOf(curEl, cr.height / 2)
+      y = barVisible ? midOf(barEl, cr.height / 2) : midOf(stageEl, cr.height / 2)
     }
   }
   y += settings.viz.waveOffset

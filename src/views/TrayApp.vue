@@ -82,18 +82,26 @@ function measure(): void {
   const el = inner.value
   if (!el) return
   const mode = settings.tray.scroll
+  // 先回到基准字号量一次：不这么做的话，上一句缩过的字号会留到这一句，
+  // 越缩越小（累乘）。
+  el.style.fontSize = ''
   const over = el.scrollWidth - el.clientWidth
-  // 缩小模式：按"内容宽 / 容器宽"等比缩，字号本身不变（避免换句时字号跳）
   if (mode === 'shrink') {
+    // 用**字号**缩，不用 transform。
+    //
+    // transform 的缩放只影响绘制、不影响布局：文字仍然按原宽度排版、
+    // 超出容器的部分已经被 overflow:hidden 裁掉了，再整块缩小只会把
+    // "裁剩的那一截"缩小 —— 看起来就是"超出最大宽度后显示不全"。
+    // 改字号是从布局层面重排，缩多少就真的放得下多少。
     const ratio = el.clientWidth / Math.max(1, el.scrollWidth)
-    // 最低只缩到 0.55：再小就成一条糊线了，不如换成省略号
-    el.style.setProperty('--fit', String(Math.max(0.55, Math.min(1, ratio))))
+    const fit = Math.max(0.55, Math.min(1, ratio))
+    if (fit < 1) el.style.fontSize = `${(settings.tray.fontSize * fit).toFixed(1)}px`
+    // 缩到下限还放不下就走省略号，别让字糊成一团
     shrinkClip.value = ratio < 0.55
     needScroll.value = false
     return
   }
   shrinkClip.value = false
-  el.style.setProperty('--fit', '1')
   if (mode !== 'scroll') {
     needScroll.value = false
     return
@@ -101,6 +109,18 @@ function measure(): void {
   needScroll.value = over > 4
   if (needScroll.value) el.style.setProperty('--dist', `${over}px`)
 }
+
+/**
+ * 行元素一出现就量一次。
+ *
+ * 换句是 `transition mode="out-in"`：旧行先淡出、新行后进来，中间有一小段
+ * `inner` 是 null。只在 idx 变化的 nextTick 里量，很可能正好落在这段空窗里，
+ * measure() 直接 return —— 于是"超出最大宽度也不会缩小"（用户实测）。
+ * 盯 ref 本身最稳：元素真的挂上了才量。
+ */
+watch(inner, (el) => {
+  if (el) void nextTick(measure)
+})
 
 /** 换句时重新量一次宽度、让 Rust 重算一次位置（用户要求"每句识别一次"） */
 watch(
@@ -136,7 +156,8 @@ onMounted(async () => {
     void logLine('ERROR', `任务栏歌词窗口：播放循环启动失败（${String(e)}）`)
   }
   tickTimer = setInterval(() => {
-    now.value = clock.read()
+    // 换歌、等新歌词下来这段时间：冻住时间，别让旧歌词按新歌的 0 秒跳回第一句
+    if (!runtime.loading) now.value = clock.read()
     checkFrozen()
     heartbeat()
     // 事件断了就自己拉快照：否则这个窗口的时钟只会一路外推，卡在上一句
@@ -311,19 +332,9 @@ body,
 }
 
 .line.shrink {
-  /* 缩到放得下：用 transform 等比缩，不改字号避免抖动 */
+  /* 缩小是靠字号（JS 算好写进 inline style），这里只负责别溢出 */
   max-width: 100%;
   overflow: hidden;
-  transform: scale(var(--fit, 1));
-}
-.tray[data-align='left'] .line.shrink {
-  transform-origin: left center;
-}
-.tray[data-align='center'] .line.shrink {
-  transform-origin: center center;
-}
-.tray[data-align='right'] .line.shrink {
-  transform-origin: right center;
 }
 
 .line.scroll {

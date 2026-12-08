@@ -79,10 +79,15 @@ pub fn push(level: &str, msg: &str) {
 }
 
 /// 往磁盘镜像追加一行。写失败不报错 —— 日志不能反过来影响主流程。
+/// 追加写时的互斥：多个线程（播放轮询、任务栏定位、前端 log 命令）同时在写，
+/// 不加锁会写串行 —— 日志里会看到两行粘成一行（排查时极易误读）。
+static MIRROR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn mirror(line: &str) {
     if !MIRROR_OK.load(Ordering::Relaxed) {
         return;
     }
+    let _guard = MIRROR_LOCK.lock();
     let Some(path) = mirror_path() else { return };
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > MAX_MIRROR_BYTES {

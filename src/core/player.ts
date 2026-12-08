@@ -523,8 +523,12 @@ function applyTick(np: NowPlaying): void {
   }
   prevPlaying = playing
 
-  const extrap = playing ? now - rawChangedAt : 0
-  const posMs = playing ? rawMs + extrap : rawMs
+  // 播放器把位置停在一个值上不动（缓冲、断网、加载中）时，别拿它当基准一路外推：
+  // 那会让软件里的时钟自己往前跑，而 SMTC 的进度条还停在 0（用户实测）。
+  // 4 秒是"真的停住了"和"这个播放器刷新得慢"之间的分界；正常播放器 1 秒级刷新。
+  const stalled = playing && now - rawChangedAt > 4000 && rawChangedAt > 0
+  const extrap = playing && !stalled ? now - rawChangedAt : 0
+  const posMs = playing && !stalled ? rawMs + extrap : rawMs
 
   // 先定"在不在播"，再校准：顺序反过来时，播放器误报 Paused 会让
   // 时钟走"暂停"分支，每 250ms 硬跳一次，歌词就来回抽搐。
@@ -654,6 +658,14 @@ export async function initPlayer(): Promise<() => void> {
  * 否则 doc 永远停在上一首（表现就是"卡在上一句"）。
  */
 function handleTick(np: NowPlaying): void {
+  // 换歌这一拍要**先冻结**再校时钟。
+  //
+  // 反过来的话：applyTick 把时钟按新歌的 0 秒重置，词板先拿"上一首的歌词 + 0 秒"
+  // 渲染一帧 —— 那一帧正好是第一句，于是切歌瞬间歌词"跳回第一句"，
+  // 等新歌词到了再滚回去（用户实测）。先置 loading，Board 的 stageTime 就冻住，
+  // 旧歌词原地停在最后一句，新 doc 到位再一起切。
+  const key = `${np.title}\u0001${np.artist}`
+  if (key !== currentKey) runtime.loading = true
   applyTick(np)
   const c = activeChoice(np)
   if (
