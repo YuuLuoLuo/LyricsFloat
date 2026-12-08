@@ -3207,7 +3207,6 @@ onBeforeUnmount(() => {
 
             <!-- ---------------------------------------------------- 任务栏歌词 -->
             <section v-show="tab === 'tray'">
-              <p class="hint">测试功能，可能出现问题。</p>
               <div class="seg subtabs">
                 <button
                   v-for="t in TRAY_TABS"
@@ -3218,6 +3217,7 @@ onBeforeUnmount(() => {
                   {{ t.label }}
                 </button>
               </div>
+              <p class="hint">测试功能，可能出现问题。</p>
 
               <transition name="lk" mode="out-in">
                 <div :key="trayTab" class="lkpane">
@@ -4178,6 +4178,11 @@ section > h3:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 作为整页第一行时不能再往上贴：负 margin 会把它顶出可视区，看着像被裁掉半行 */
+.hint:first-child {
+  margin-top: 0;
 }
 
 .hint {
