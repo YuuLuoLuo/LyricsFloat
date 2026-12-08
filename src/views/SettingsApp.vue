@@ -55,6 +55,7 @@ import {
   splashDone,
   lyricOutDir,
   openLyricOutDir,
+  trayReposition,
   lyricCacheInfo,
   lyricCachePrune,
   lyricTerms,
@@ -107,6 +108,7 @@ const TABS = [
   { id: 'look', label: '词板样式' },
   { id: 'lyrics', label: '歌词' },
   { id: 'download', label: '歌词下载' },
+  { id: 'tray', label: '任务栏歌词' },
   // 判定靠盯前台窗口，且只在这批行为上做叠加，所以标 BETA 提醒一句
   { id: 'game', label: '游戏模式' },
   { id: 'about', label: '关于' },
@@ -144,6 +146,33 @@ const LOOK_TABS = [
   { k: 'info', label: '歌词信息' },
 ] as const
 const lookTab = ref<(typeof LOOK_TABS)[number]['k']>('general')
+
+/** 任务栏歌词的二级页签：和词板样式同构，四个 */
+const TRAY_TABS = [
+  { k: 'general', label: '常规' },
+  { k: 'text', label: '文本' },
+  { k: 'content', label: '内容' },
+  { k: 'avoid', label: '避让' },
+] as const
+const trayTab = ref<(typeof TRAY_TABS)[number]['k']>('general')
+
+/** 固定摆放的三个段落（自动避让关掉时才可选） */
+const TRAY_POS = [
+  { k: 'left', label: '左' },
+  { k: 'center', label: '中' },
+  { k: 'right', label: '右' },
+] as const
+
+/** 手动重新识别一次任务栏空档 */
+async function retryTray(): Promise<void> {
+  if (!isTauri) {
+    say('浏览器预览里没有任务栏窗口')
+    return
+  }
+  const r = await trayReposition()
+  if (!r || r.mode === 'hidden') say('任务栏上没有放得下的空位')
+  else say(r.fallback ? '已按固定区域摆放（这次没读到图标位置）' : '已重新识别任务栏空位')
+}
 
 /**
  * 超长句怎么处理：缩小还是换行。
@@ -1630,7 +1659,7 @@ onBeforeUnmount(() => {
           @click="tab = t.id"
         >
           {{ t.label }}
-          <em v-if="t.id === 'game'" class="betatag">BETA</em>
+          <em v-if="t.id === 'game' || t.id === 'tray'" class="betatag">BETA</em>
         </button>
         <div class="nav-spacer"></div>
         <div class="now" :title="trackLine">
@@ -2852,13 +2881,6 @@ onBeforeUnmount(() => {
                           </label>
                           <span class="val"></span>
                         </div>
-                        <p v-else class="hint">
-                          {{
-                            settings.viz.waveColorMode === 'rainbow'
-                              ? '整条彩虹从左往右滚，速度在下面调。'
-                              : '取当前封面主色，加深或变浅的程度在下面调。'
-                          }}
-                        </p>
                         <div v-if="settings.viz.waveColorMode === 'rainbow'" class="row">
                           <span class="lbl">滚动速度</span>
                           <RangeNum
@@ -3178,6 +3200,290 @@ onBeforeUnmount(() => {
                         </div>
                       </Collapse>
                     </Collapse>
+                  </template>
+                </div>
+              </transition>
+            </section>
+
+            <!-- ---------------------------------------------------- 任务栏歌词 -->
+            <section v-show="tab === 'tray'">
+              <p class="hint">测试功能，可能出现问题。</p>
+              <div class="seg subtabs">
+                <button
+                  v-for="t in TRAY_TABS"
+                  :key="t.k"
+                  :class="{ on: trayTab === t.k }"
+                  @click="trayTab = t.k"
+                >
+                  {{ t.label }}
+                </button>
+              </div>
+
+              <transition name="lk" mode="out-in">
+                <div :key="trayTab" class="lkpane">
+                  <template v-if="trayTab === 'general'">
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>启用任务栏歌词</span>
+                        <input v-model="settings.tray.on" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <Collapse :show="settings.tray.on">
+                      <div class="row">
+                        <span class="lbl">显示屏幕</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.tray.monitor === 'primary' }"
+                            @click="settings.tray.monitor = 'primary'"
+                          >
+                            主屏
+                          </button>
+                          <button
+                            :class="{ on: settings.tray.monitor === 'board' }"
+                            @click="settings.tray.monitor = 'board'"
+                          >
+                            词板所在屏
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>自动避让任务栏图标</span>
+                          <input v-model="settings.tray.autoAvoid" type="checkbox" />
+                          <i></i>
+                        </label>
+                      </div>
+                      <div class="row">
+                        <span class="lbl">摆放位置</span>
+                        <div class="seg grow">
+                          <button
+                            v-for="p in TRAY_POS"
+                            :key="p.k"
+                            :class="{ on: settings.tray.position === p.k }"
+                            @click="settings.tray.position = p.k"
+                          >
+                            {{ p.label }}
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+                      <div class="cols">
+                        <div class="row">
+                          <span class="lbl">最大宽度</span>
+                          <RangeNum
+                            v-model="settings.tray.maxWidth"
+                            :min="200"
+                            :max="800"
+                            :step="20"
+                            unit="px"
+                          />
+                        </div>
+                        <div class="row">
+                          <span class="lbl">水平微调</span>
+                          <RangeNum
+                            v-model="settings.tray.offsetX"
+                            :min="-200"
+                            :max="200"
+                            :step="2"
+                            unit="px"
+                          />
+                        </div>
+                      </div>
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>显示范围预览</span>
+                          <input v-model="settings.tray.debug" type="checkbox" />
+                          <i></i>
+                        </label>
+                      </div>
+                    </Collapse>
+                  </template>
+
+                  <template v-else-if="trayTab === 'text'">
+                    <div class="row">
+                      <span class="lbl">字体</span>
+                      <FontSelect
+                        v-model="settings.tray.fontFamily"
+                        :fonts="fonts"
+                        :curated="CURATED"
+                      />
+                      <span class="val"></span>
+                    </div>
+                    <div class="cols">
+                      <div class="row">
+                        <span class="lbl">字号</span>
+                        <RangeNum
+                          v-model="settings.tray.fontSize"
+                          :min="10"
+                          :max="24"
+                          :step="1"
+                          unit="px"
+                        />
+                      </div>
+                      <div class="row">
+                        <span class="lbl">字重</span>
+                        <RangeNum
+                          v-model="settings.tray.fontWeight"
+                          :min="300"
+                          :max="900"
+                          :step="100"
+                        />
+                      </div>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">颜色</span>
+                      <label class="color">
+                        <input
+                          type="color"
+                          :value="settings.tray.color"
+                          @input="settings.tray.color = ($event.target as HTMLInputElement).value"
+                        />
+                        <em>{{ settings.tray.color }}</em>
+                      </label>
+                      <span class="val"></span>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">对齐</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.align === 'left' }"
+                          @click="settings.tray.align = 'left'"
+                        >
+                          左
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.align === 'center' }"
+                          @click="settings.tray.align = 'center'"
+                        >
+                          中
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.align === 'right' }"
+                          @click="settings.tray.align = 'right'"
+                        >
+                          右
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                  </template>
+
+                  <template v-else-if="trayTab === 'content'">
+                    <div class="swrow three">
+                      <label class="switch">
+                        <span>歌名</span>
+                        <input v-model="settings.tray.showTitle" type="checkbox" />
+                        <i></i>
+                      </label>
+                      <label class="switch">
+                        <span>歌手</span>
+                        <input v-model="settings.tray.showArtist" type="checkbox" />
+                        <i></i>
+                      </label>
+                      <label class="switch">
+                        <span>歌词</span>
+                        <input v-model="settings.tray.showLyric" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">超长处理</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.scroll === 'scroll' }"
+                          @click="settings.tray.scroll = 'scroll'"
+                        >
+                          滚动
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.scroll === 'ellipsis' }"
+                          @click="settings.tray.scroll = 'ellipsis'"
+                        >
+                          省略
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.scroll === 'shrink' }"
+                          @click="settings.tray.scroll = 'shrink'"
+                        >
+                          缩小
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">换句动画</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.anim === 'fade' }"
+                          @click="settings.tray.anim = 'fade'"
+                        >
+                          淡入
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.anim === 'slide' }"
+                          @click="settings.tray.anim = 'slide'"
+                        >
+                          滑动
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.anim === 'none' }"
+                          @click="settings.tray.anim = 'none'"
+                        >
+                          无
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">没有歌词时</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.noLyric === 'hide' }"
+                          @click="settings.tray.noLyric = 'hide'"
+                        >
+                          隐藏
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.noLyric === 'title' }"
+                          @click="settings.tray.noLyric = 'title'"
+                        >
+                          只显示歌名
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                  </template>
+
+                  <template v-else>
+                    <div class="cols">
+                      <div class="row">
+                        <span class="lbl">左右留白</span>
+                        <RangeNum
+                          v-model="settings.tray.padX"
+                          :min="0"
+                          :max="80"
+                          :step="2"
+                          unit="px"
+                        />
+                      </div>
+                      <div class="row">
+                        <span class="lbl">最小宽度</span>
+                        <RangeNum
+                          v-model="settings.tray.minWidth"
+                          :min="60"
+                          :max="400"
+                          :step="10"
+                          unit="px"
+                        />
+                      </div>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">重新识别</span>
+                      <div class="grow"></div>
+                      <button class="mini" @click="retryTray">立即识别一次</button>
+                    </div>
                   </template>
                 </div>
               </transition>

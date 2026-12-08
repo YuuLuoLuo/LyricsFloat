@@ -174,17 +174,80 @@ pub fn set_click_through(win: &WebviewWindow, on: bool) {
     }
 }
 
+/// 一次性「移动 + 改尺寸 + 抬到最顶层 + 显示」。
+///
+/// 任务栏歌词窗口必须走这条路，不能用 tao 的 `set_position` / `set_size` / `show`：
+/// 那三个每次都会用 `SetWindowLongW` 整份重写样式位，diff 里没有 `WS_EX_TOPMOST`
+/// 时就把置顶抹掉 —— 窗口于是沉到任务栏下面，透过亚克力只能看到一层模糊的字；
+/// 而且 WebView2 判定窗口被遮挡后会停掉页面里的定时器，歌词就永远停在那一句。
+///
+/// `WS_EX_TOPMOST` 只有 `SetWindowPos(HWND_TOPMOST)` 能可靠设置，所以位置、尺寸、
+/// 层级一次做完，顺便 `SWP_NOACTIVATE` 保证不抢焦点。
+///
+/// 坐标一律是**物理像素**（调用方自己按 scale_factor 换算）。
+pub fn place_topmost(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::place_topmost(hwnd, x, y, w, h);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (win, x, y, w, h);
+    }
+}
+
+/// 只把窗口重新抬到最顶层，不动位置尺寸、不抢焦点。
+///
+/// 任务栏（`Shell_TrayWnd`）自己就是 TOPMOST，用户点它一下，资源管理器会把它
+/// 抬到最顶层带里、排到我们前面 —— 表现就是「一点任务栏，歌词就沉到下面去了」。
+/// 所以要定期重贴一次，让歌词始终压在任务栏上。
+pub fn topmost_only(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::topmost_only(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
 /// 子类化窗口过程，接管 `WM_NCCALCSIZE`：整窗都算客户区，非客户区永远为 0。
 ///
 /// 这是"标题栏帧"的终极解法 —— 不管 WS_CAPTION 被谁（tao 的样式重写、
 /// DWM 的帧缓存）塞回来，非客户区不存在，DWM 就没有地方画标题栏/边框。
 /// 光靠 strip_caption 摘样式位不够：帧画出来之后样式位是干净的，
 /// 轮询没有变化可清、不触发框架重算，帧就一直留到下次 resize。
-pub fn subclass_frameless(win: &WebviewWindow) {
+pub fn subclass_frameless(win: &WebviewWindow) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return hwnd_of(win)
+            .map(|h| imp::subclass_frameless(h))
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        false
+    }
+}
+
+/// 把整窗交给 DWM 当客户区（`MARGINS { -1 }`）。
+///
+/// 样式位摘干净 + `WM_NCCALCSIZE` 归零之后，正常不会有标题栏；但**窗口创建那一
+/// 刻的帧**是 DWM 按当时的样式画的（那时 tao 还带着 WS_CAPTION、非客户区也还没
+/// 归零），帧一旦缓存下来，之后样式位再干净也不会自动重画 —— 任务栏上就留着一条
+/// 白底标题栏，PrintWindow 抓不到它、样式位查出来也是干净的，特别难查。
+/// 明确告诉 DWM"整窗都是客户区"，它的标题栏渲染路径就彻底关掉了。
+pub fn dwm_frameless(win: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         if let Some(hwnd) = hwnd_of(win) {
-            imp::subclass_frameless(hwnd);
+            imp::dwm_frameless(hwnd);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -216,7 +279,8 @@ mod imp {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, WS_BORDER,
         WS_CAPTION, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
         WS_EX_STATICEDGE, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
         WS_SYSMENU, WS_THICKFRAME,
@@ -224,6 +288,36 @@ mod imp {
 
     pub const ACCENT_NONE: u32 = 0;
     pub const ACCENT_ACRYLIC: u32 = 4;
+
+    /// 移动 + 改尺寸 + 置顶 + 显示，一次 SetWindowPos 做完。
+    pub fn place_topmost(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    /// 只重贴置顶层，位置尺寸都不动。
+    pub fn topmost_only(hwnd: HWND) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
 
     #[repr(C)]
     struct AccentPolicy {
@@ -502,10 +596,22 @@ mod imp {
 
     /// 安装子类化。同一个窗口重复调用只替换一次（SetWindowSubclass 本身对
     /// 同一 (hwnd, proc, id) 幂等）。
-    pub fn subclass_frameless(hwnd: HWND) {
+    pub fn subclass_frameless(hwnd: HWND) -> bool {
         use windows::Win32::UI::Shell::SetWindowSubclass;
+        unsafe { SetWindowSubclass(hwnd, Some(frameless_proc), SUBCLASS_ID, 0).as_bool() }
+    }
+
+    pub fn dwm_frameless(hwnd: HWND) {
+        use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+        use windows::Win32::UI::Controls::MARGINS;
+        let m = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
         unsafe {
-            let _ = SetWindowSubclass(hwnd, Some(frameless_proc), SUBCLASS_ID, 0);
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
         }
     }
 }

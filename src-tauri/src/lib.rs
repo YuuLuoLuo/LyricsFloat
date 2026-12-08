@@ -19,6 +19,7 @@ mod player;
 mod settings_io;
 mod startup;
 mod tray;
+mod tray_lyrics;
 mod updater;
 mod viz;
 mod window;
@@ -35,6 +36,10 @@ fn splash_done() {
 }
 
 pub fn run() {
+    // 注意：**不要**指望 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 关掉 WebView2 的
+    // "遮挡降频"（`CalculateNativeWinOcclusion`）。wry 会自己传 AdditionalBrowserArguments，
+    // 环境变量被忽略（实测任务管理器里 webview2 进程的命令行只有 wry 的默认那一串）。
+    // 正确做法是别让窗口被遮挡 —— 任务栏歌词靠 `effects::topmost_only` 定期重贴置顶。
 
     // 更新相关的两个特殊模式必须在所有闸门之前处理：
     // - `--probe-version`：刚下好的 exe 被叫起来报一次自己的版本号
@@ -141,6 +146,8 @@ pub fn run() {
             player::media_prev,
             player::media_seek,
             viz::viz_configure,
+            tray_lyrics::tray_apply,
+            tray_lyrics::tray_reposition,
             player::set_player_pin,
             fonts::list_fonts,
             settings_io::settings_path_cmd,

@@ -19,6 +19,7 @@ import {
   setLocked,
   setAlwaysOnTop,
   vizConfigure,
+  trayApply,
 } from './core/bridge'
 
 /**
@@ -29,6 +30,7 @@ import {
 
 let raf = 0
 let vizTimer: ReturnType<typeof setTimeout> | null = null
+let trayTimer: ReturnType<typeof setTimeout> | null = null
 let offNative: (() => void) | null = null
 
 /**
@@ -51,6 +53,32 @@ function pushViz(): void {
       // 柱状图就是频谱柱：低频在左，看着像播放器上的那种电平条
       spectrum: true,
       soft: v.smooth === 'soft',
+    })
+  }, 200)
+}
+
+/**
+ * 把任务栏歌词的开关与几何参数下发给 Rust（防抖 200ms）。
+ *
+ * 只在词板窗口做：它是长驻的那个，设置页改完靠 900ms 的 pullSettings 同步过来，
+ * 再统一推给后端；两个窗口各推一次反而会来回打架。
+ */
+function pushTray(): void {
+  if (!isTauri) return
+  if (trayTimer) clearTimeout(trayTimer)
+  trayTimer = setTimeout(() => {
+    const t = settings.tray
+    void trayApply({
+      // 没歌的时候窗口直接关掉：一个空白的小条没有意义。
+      // 「显示范围预览」开着时保留窗口 —— 那时候用户就是要看这个条有多宽、摆在哪。
+      enabled: t.on && (t.debug || !!runtime.trackTitle),
+      maxWidth: t.maxWidth,
+      pad: t.padX,
+      minWidth: t.minWidth,
+      autoAvoid: t.autoAvoid,
+      position: t.position,
+      offsetX: t.offsetX,
+      offsetY: 0,
     })
   }, 200)
 }
@@ -219,6 +247,12 @@ onMounted(async () => {
       { deep: true },
     )
     pushViz()
+    watch(
+      () => [settings.tray, runtime.trackTitle],
+      () => pushTray(),
+      { deep: true },
+    )
+    pushTray()
   } else {
     runtime.revealed = true
   }
@@ -235,6 +269,7 @@ onBeforeUnmount(() => {
   offNative?.()
   if (poll) clearInterval(poll)
   if (vizTimer) clearTimeout(vizTimer)
+  if (trayTimer) clearTimeout(trayTimer)
   if (resizeTimer) clearTimeout(resizeTimer)
   window.removeEventListener('storage', pullSettings)
   window.removeEventListener('keydown', onKey)

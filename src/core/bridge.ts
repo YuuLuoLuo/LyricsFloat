@@ -725,6 +725,38 @@ export function vizConfigure(cfg: {
   return call<void>('viz_configure', { cfg })
 }
 
+/** 任务栏歌词的定位结果 */
+export interface TrayPlacement {
+  x: number
+  y: number
+  width: number
+  height: number
+  mode: string
+  fallback: boolean
+}
+
+/**
+ * 下发任务栏歌词配置。enabled=false 时窗口隐藏（下次开启会重新创建）。
+ * 返回这次摆在哪儿，设置页可以据此提示"没地方放"。
+ */
+export function trayApply(cfg: {
+  enabled: boolean
+  maxWidth: number
+  pad: number
+  minWidth: number
+  autoAvoid: boolean
+  position: string
+  offsetX: number
+  offsetY: number
+}) {
+  return call<TrayPlacement | null>('tray_apply', { cfg })
+}
+
+/** 换一句歌词时调一次：重新识别任务栏空档并归位 */
+export function trayReposition() {
+  return call<TrayPlacement | null>('tray_reposition')
+}
+
 /** 订阅更新下载进度（设置页单独用，不走 listenNative） */
 export async function listenUpdateProgress(
   cb: (p: UpdateProgress) => void,
