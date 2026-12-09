@@ -3334,6 +3334,24 @@ onBeforeUnmount(() => {
                     </div>
                     <div class="row">
                       <span class="lbl">颜色</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.colorMode === 'fixed' }"
+                          @click="settings.tray.colorMode = 'fixed'"
+                        >
+                          单色
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.colorMode === 'cover' }"
+                          @click="settings.tray.colorMode = 'cover'"
+                        >
+                          封面取色
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <div v-if="settings.tray.colorMode === 'fixed'" class="row">
+                      <span class="lbl"></span>
                       <label class="color">
                         <input
                           type="color"

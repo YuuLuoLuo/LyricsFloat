@@ -205,6 +205,8 @@ export interface AppSettings {
     fontSize: number
     fontWeight: number
     color: string
+    /** 字色来源：单色 / 跟着封面走 */
+    colorMode: 'fixed' | 'cover'
     align: 'left' | 'center' | 'right'
     /** 超长处理 */
     scroll: 'scroll' | 'ellipsis' | 'shrink'
@@ -374,6 +376,7 @@ export const DEFAULTS: AppSettings = {
     fontSize: 13,
     fontWeight: 500,
     color: '#ffffff',
+    colorMode: 'fixed',
     align: 'left',
     scroll: 'scroll',
     anim: 'fade',
@@ -630,6 +633,8 @@ function tame(s: AppSettings): AppSettings {
   tr.autoAvoid = legacyAuto ? true : tr.autoAvoid !== false
   tr.debug = tr.debug === true
   if (!['left', 'center', 'right'].includes(tr.align)) tr.align = 'left'
+  if (!['fixed', 'cover'].includes(tr.colorMode)) tr.colorMode = 'fixed'
+  if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'
   if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
   if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'
   if (tr.noLyric !== 'hide') tr.noLyric = 'title'

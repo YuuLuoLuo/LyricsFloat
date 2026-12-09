@@ -197,7 +197,7 @@ fn start_keeper(app: tauri::AppHandle) {
             // 全屏门控：每 ~600ms 看一眼，不依赖"换句"这个时机。
             // 换句才判一次的话，全屏游戏刚开始的那几秒歌词还挂在那儿（用户实测）。
             if tick % 4 == 0 {
-                let blocked = crate::game::game_is_on() || foreground_covers_screen();
+                let blocked = screen_blocked();
                 if blocked {
                     if is_running() {
                         if let Some(w) = app.get_webview_window("tray") {
@@ -310,6 +310,9 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     // 全屏程序在前台时不显示（游戏、全屏视频、无边框全屏）
     if crate::game::game_is_on() {
         return hide(&win, "hidden", "前台是标记过的游戏");
+    }
+    if taskbar_covered() {
+        return hide(&win, "hidden", "任务栏被全屏窗口盖住");
     }
     if foreground_covers_screen() {
         return hide(&win, "hidden", "前台窗口铺满整屏（全屏程序）");
@@ -554,6 +557,64 @@ fn fixed_zone(tb: windows::Win32::Foundation::RECT, pad: i32, pos: &str) -> (i32
 ///
 /// 只看"几何覆盖"，不看程序有没有被标记成游戏 —— 用户要的是"全屏时不显示"，
 /// 而不只是"我标记过的那个游戏不显示"。浏览器窗口最大化时会避开任务栏，
+/// 任务栏那一点上，最上层是不是"别人的"窗口。
+///
+/// 比"前台窗口矩形和显示器比大小"可靠得多：无边框全屏、DXGI 独占全屏、
+/// 把任务栏压住的某些播放器，几何算出来千奇百怪（有的只报客户区、有的带 DPI 虚拟化），
+/// 但"任务栏这块地方是不是被盖住了"一问 `WindowFromPoint` 就有答案。
+///
+/// 两个细节：
+/// - `WindowFromPoint` 会跳过 `WS_EX_TRANSPARENT`（点击穿透）的窗口，我们的歌词条正好是
+///   穿透的，所以不会自己把自己算成"被盖住"；
+/// - 落在任务栏上的可能是个子窗口（任务按钮、XAML 岛），所以要往上找到根窗口再看类名。
+#[cfg(windows)]
+fn taskbar_covered() -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetWindowThreadProcessId, WindowFromPoint,
+    };
+    use windows::core::w;
+
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return false;
+        };
+        let mut tb = windows::Win32::Foundation::RECT::default();
+        if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut tb).is_err() {
+            return false;
+        }
+        let pt = POINT {
+            x: (tb.left + tb.right) / 2,
+            y: (tb.top + tb.bottom) / 2,
+        };
+        let hit = WindowFromPoint(pt);
+        if hit.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let root = if root.0.is_null() { hit } else { root };
+
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(root, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(root, &mut buf);
+        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        !matches!(
+            class.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | ""
+        )
+    }
+}
+
+/// 现在该不该藏起来：全屏程序 / 游戏 / 任务栏被盖住。
+#[cfg(windows)]
+fn screen_blocked() -> bool {
+    crate::game::game_is_on() || taskbar_covered() || foreground_covers_screen()
+}
+
 /// 盖不满整屏，所以不会被误判。
 #[cfg(windows)]
 fn foreground_covers_screen() -> bool {

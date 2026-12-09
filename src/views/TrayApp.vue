@@ -12,6 +12,8 @@ import { initPlayer, pumpIfStale } from '../core/player'
 import { isTauri, logLine, trayReposition } from '../core/bridge'
 
 const inner = ref<HTMLElement | null>(null)
+/** 文字的可用盒子（.line 的父级）：量宽度要对它，不是对文字本身 */
+const trackEl = ref<HTMLElement | null>(null)
 const needScroll = ref(false)
 const now = ref(clock.read())
 let tickTimer: ReturnType<typeof setInterval> | null = null
@@ -40,6 +42,36 @@ const curLine = computed(() => {
   const i = idx.value
   if (!d || i < 0 || i >= d.lines.length) return null
   return d.lines[i]
+})
+
+/**
+ * 文字颜色：单色，或者从当前封面取色。
+ *
+ * 取封面色直接拿来当字色常常太暗（任务栏本身就是深色），所以按亮度提一档：
+ * 亮度低于 0.62 就往白色方向混，保持色相不变、只保证读得清。
+ */
+function hexToRgb(hex: string): [number, number, number] {
+  const m = /^#?([0-9a-fA-F]{6})$/.exec(hex.trim())
+  if (!m) return [255, 255, 255]
+  const n = parseInt(m[1], 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+function liftForReadability(hex: string): string {
+  let [r, g, b] = hexToRgb(hex)
+  for (let i = 0; i < 3 && (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.62; i++) {
+    r = Math.round(r + (255 - r) * 0.28)
+    g = Math.round(g + (255 - g) * 0.28)
+    b = Math.round(b + (255 - b) * 0.28)
+  }
+  return `rgb(${r}, ${g}, ${b})`
+}
+
+const textColor = computed(() => {
+  if (settings.tray.colorMode === 'cover' && runtime.coverColor) {
+    return liftForReadability(runtime.coverColor)
+  }
+  return settings.tray.color
 })
 
 /** 拼出这一行要显示的内容：按设置决定带不带歌名 / 歌手 */
@@ -80,12 +112,15 @@ const shrinkClip = ref(false)
 
 function measure(): void {
   const el = inner.value
-  if (!el) return
+  const box = trackEl.value
+  if (!el || !box) return
   const mode = settings.tray.scroll
   // 先回到基准字号量一次：不这么做的话，上一句缩过的字号会留到这一句，
   // 越缩越小（累乘）。
   el.style.fontSize = ''
-  const over = el.scrollWidth - el.clientWidth
+  const avail = box.clientWidth
+  const content = el.scrollWidth
+  const over = content - avail
   if (mode === 'shrink') {
     // 用**字号**缩，不用 transform。
     //
@@ -93,7 +128,7 @@ function measure(): void {
     // 超出容器的部分已经被 overflow:hidden 裁掉了，再整块缩小只会把
     // "裁剩的那一截"缩小 —— 看起来就是"超出最大宽度后显示不全"。
     // 改字号是从布局层面重排，缩多少就真的放得下多少。
-    const ratio = el.clientWidth / Math.max(1, el.scrollWidth)
+    const ratio = avail / Math.max(1, content)
     const fit = Math.max(0.55, Math.min(1, ratio))
     if (fit < 1) el.style.fontSize = `${(settings.tray.fontSize * fit).toFixed(1)}px`
     // 缩到下限还放不下就走省略号，别让字糊成一团
@@ -251,33 +286,45 @@ onBeforeUnmount(() => {
       fontSize: `${settings.tray.fontSize}px`,
       fontWeight: String(settings.tray.fontWeight),
       fontFamily: settings.tray.fontFamily,
-      color: settings.tray.color,
-      justifyContent:
-        settings.tray.align === 'left'
-          ? 'flex-start'
-          : settings.tray.align === 'right'
-            ? 'flex-end'
-            : 'center',
+      color: textColor,
       paddingLeft: '10px',
       paddingRight: '10px',
     }"
   >
-    <transition :name="settings.tray.anim === 'none' ? '' : `t-${settings.tray.anim}`" mode="out-in">
-      <div
-        v-if="shown"
-        :key="idx"
-        ref="inner"
-        class="line"
-        :class="{
-          scroll: needScroll,
-          ellipsis: settings.tray.scroll === 'ellipsis' || shrinkClip,
-          shrink: settings.tray.scroll === 'shrink',
-          idle,
-        }"
-      >
-        {{ shown }}
-      </div>
-    </transition>
+    <div ref="trackEl" class="track">
+      <!--
+        不加 mode="out-in"：那是"旧的先完全消失、新的再出现"，
+        滑动切换就变成了"消失 → 出现"。两条线绝对定位叠在同一个格子里，
+        旧的上滑出去、新的从下面顶上来，同一时刻都在动，才是真的滑动。
+      -->
+      <transition :name="settings.tray.anim === 'none' ? '' : `t-${settings.tray.anim}`">
+        <div
+          v-if="shown"
+          :key="idx"
+          class="line"
+          :style="{
+            justifyContent:
+              settings.tray.align === 'left'
+                ? 'flex-start'
+                : settings.tray.align === 'right'
+                  ? 'flex-end'
+                  : 'center',
+          }"
+        >
+          <span
+            ref="inner"
+            class="fit"
+            :class="{
+              scroll: needScroll,
+              ellipsis: settings.tray.scroll === 'ellipsis' || shrinkClip,
+              idle,
+            }"
+          >
+            {{ shown }}
+          </span>
+        </div>
+      </transition>
+    </div>
   </div>
 </template>
 
@@ -312,32 +359,42 @@ body,
   border: 1px solid rgba(127, 212, 255, 0.92);
 }
 
+/* 文字的可用盒子：换句时新旧两行都在这块里叠着走 */
+.track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
 .line {
-  max-width: 100%;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  transition: opacity 400ms ease;
+}
+
+.fit {
   white-space: nowrap;
   transition: opacity 400ms ease;
 }
 
-/*
- * 间奏 / 曲末：这一句已经挂了 12 秒以上还没有下一句。
- * 一律保持原样的话，用户会以为"卡在一句"不动了 —— 淡一半表示"现在没有新词"。
- */
-.line.idle {
+/* 间奏 / 曲末：这一句已经挂了 12 秒以上还没有下一句。
+   一律保持原样的话，用户会以为"卡在一句"不动了 —— 淡一半表示"现在没有新词"。 */
+.fit.idle {
   opacity: 0.42;
 }
 
-.line.ellipsis {
+.fit.ellipsis {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.line.shrink {
-  /* 缩小是靠字号（JS 算好写进 inline style），这里只负责别溢出 */
-  max-width: 100%;
-  overflow: hidden;
-}
-
-.line.scroll {
+.fit.scroll {
   animation: tray-marquee 12s linear infinite alternate;
 }
 
@@ -361,18 +418,19 @@ body,
   opacity: 0;
 }
 
+/* 滑动：旧句上移出、新句自下推上来，同时进行 */
 .t-slide-enter-active,
 .t-slide-leave-active {
   transition:
-    opacity 160ms ease,
-    transform 160ms ease;
+    transform 220ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    opacity 220ms ease;
 }
 .t-slide-enter-from {
+  transform: translateY(100%);
   opacity: 0;
-  transform: translateY(6px);
 }
 .t-slide-leave-to {
+  transform: translateY(-100%);
   opacity: 0;
-  transform: translateY(-6px);
 }
 </style>
