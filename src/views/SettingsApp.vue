@@ -3322,6 +3322,15 @@ onBeforeUnmount(() => {
 
             <!-- ---------------------------------------------------- 任务栏歌词 -->
             <section v-show="tab === 'tray'">
+              <!-- 总开关放到页签上面：跟「歌词面板」一致，关掉就等于不要这个功能 -->
+              <div class="swrow single master">
+                <label class="switch">
+                  <span>启用任务栏歌词</span>
+                  <input v-model="settings.tray.on" type="checkbox" />
+                  <i></i>
+                </label>
+              </div>
+
               <div class="seg subtabs" :class="{ off: !settings.tray.on }">
                 <button
                   v-for="t in TRAY_TABS"
@@ -3338,13 +3347,6 @@ onBeforeUnmount(() => {
               <transition name="lk" mode="out-in">
                 <div :key="trayTab" class="lkpane">
                   <template v-if="trayTab === 'general'">
-                    <div class="swrow single">
-                      <label class="switch">
-                        <span>启用任务栏歌词</span>
-                        <input v-model="settings.tray.on" type="checkbox" />
-                        <i></i>
-                      </label>
-                    </div>
                     <Collapse :show="settings.tray.on">
                       <div class="row">
                         <span class="lbl">显示屏幕</span>
@@ -4388,6 +4390,53 @@ section > h3:first-child {
   color: #cfeeff;
 }
 
+/* 三级页签（歌词下载的「当前播放 / 手动搜索」）：纯文字 + 下划线指示条。
+   二级页签是带底槽的分段控件，三级再用同一种胶囊就会混成一片。 */
+.chips.dlmode {
+  gap: 0;
+  margin: 0 0 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.dlmode .chip {
+  position: relative;
+  height: 30px;
+  padding: 0 1px;
+  margin-right: 20px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 12.5px;
+}
+
+.dlmode .chip:hover {
+  background: transparent;
+  color: #fff;
+}
+
+.dlmode .chip.on {
+  background: transparent;
+  color: #cfeeff;
+}
+
+.dlmode .chip::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background: #7fd4ff;
+  opacity: 0;
+  transition: opacity 130ms ease;
+}
+
+.dlmode .chip.on::after {
+  opacity: 1;
+}
+
 /* 媒体控件四个部件：一行放完，点击即切，不占第二行 */
 .partchips {  display: flex;
   flex-wrap: nowrap;
@@ -4890,17 +4939,35 @@ section > h3:first-child {
   text-overflow: ellipsis;
 }
 
-/* 开关两列排布：一行两个，比竖着排一长串好扫 */
-/* 词板样式页的二级页签：一行五个，跟内容同一层，不加背景块 */
-.subtabs {
+/* 二级页签：一整条分段控件（有底槽、有整体轮廓）。
+   三级页签（见下面 .dlmode）是"文字 + 下划线"，两层菜单一眼能分开。 */
+.seg.subtabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
   margin: 2px 0 16px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
 }
 
-.subtabs button {
+.seg.subtabs button {
   flex: none;
-  min-width: 74px;
-  height: 28px;
-  padding: 0 14px;
+  min-width: 72px;
+  height: 26px;
+  padding: 0 13px;
+  border: none;
+  background: transparent;
+}
+
+.seg.subtabs button:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #fff;
+}
+
+.seg.subtabs button.on {
+  background: rgba(127, 212, 255, 0.2);
+  color: #cfeeff;
 }
 
 /* 两个短项并排。窄窗口自动退回一列，不至于把控件压成一条缝 */

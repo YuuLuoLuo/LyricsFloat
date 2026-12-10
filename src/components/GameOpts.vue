@@ -149,10 +149,14 @@ const props = defineProps<{
   transform: translateX(15px);
 }
 
+/* 上边距给的是"上一行"的间隔：上面常常是个 Collapse（隐藏封面/隐藏文本），
+   它收起时高度为 0、展开时内部最后一行的下边距又被清掉，
+   两种情况下都只剩这一层边距能撑开距离。 */
 .oprow {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  margin-top: 12px;
 }
 
 .opctl {

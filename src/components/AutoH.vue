@@ -67,7 +67,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* position: relative 是必须的：配合 `.sw-leave-active { position: absolute }`
+   时，离场块要贴着这个容器定位。anchors 一旦缺失，绝对定位会退回初始包含块，
+   表现是切换时那一块"跳到页面顶部再归位"。 */
 .autoh {
+  position: relative;
   overflow: hidden;
 }
 
