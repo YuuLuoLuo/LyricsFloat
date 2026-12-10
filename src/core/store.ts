@@ -22,6 +22,13 @@ export const BUILTIN_SOURCES: LyricSource[] = [
 ]
 
 export interface AppSettings {
+  /**
+   * 歌词面板总开关。关掉时窗口整个收起来，词板相关的所有设置都不再生效，
+   * 设置页里也只剩这一个开关（其余项收起、其它二级页签禁用）。
+   */
+  board: {
+    on: boolean
+  }
   window: {
     width: number
     height: number
@@ -54,6 +61,16 @@ export interface AppSettings {
     colorCurrent: string
     colorOther: string
     colorHighlight: string
+    /**
+     * 字色来源：单色（分别取三个色值）/ 从封面取色。
+     *
+     * 封面色直接当字色很容易和玻璃背景糊成一片，所以取到之后会按背景亮度
+     * 往黑或白推一档（见 core/theme.ts），描边也跟着自动定（浅字配黑边、
+     * 深字配白边），这时候三个色值和描边色都不再由用户改。
+     */
+    colorMode: 'fixed' | 'cover'
+    /** 封面色加深 / 变浅 -100~100（负=加深，正=变浅） */
+    coverTint: number
   }
   /**
    * 歌词样式：四个开关互相独立，可以任意组合。
@@ -264,29 +281,46 @@ export interface AppSettings {
   /**
    * 游戏模式（BETA）：前台命中标记过的程序时，临时改掉几项行为。
    * 标记按完整路径存，退出软件后保留，下次启动照样生效。
+   *
+   * 下面这组是**全局**设置；每个标记程序默认继承它，也可以单独覆盖
+   * （`GameApp.useGlobal = false` + `GameApp.over`）。
    */
-  game: {
-    marked: GameApp[]
-    /** 命中时自动锁定词板（平时没锁也锁上） */
-    autoLock: boolean
-    /** 命中时把背景收起来（覆盖「背景常显」） */
-    hideBg: boolean
-    /** 命中时禁用媒体控件，免得全屏游戏里误触 */
-    disableMedia: boolean
-    /** 命中时把歌曲信息条收起来 */
-    hideInfo: boolean
-    /** hideInfo 打开时生效：只藏封面 */
-    hideCover: boolean
-    /** hideInfo 打开时生效：只藏文本 */
-    hideText: boolean
-    /** 命中时暂停音频可视化（默认关，由用户自己决定要不要降载） */
-    pauseViz: boolean
-    /** 命中时把整个词板调成半透明 */
-    opacityOn: boolean
-    /** 1~255，直接对窗口 alpha 用（整窗，含亚克力底） */
-    opacity: number
-  }
+  game: GameOverrides & { marked: GameApp[] }
 }
+
+/** 游戏模式可被"单个程序覆盖"的那几项（全局与覆盖共用同一个形状） */
+export interface GameOverrides {
+  /** 命中时自动锁定词板（平时没锁也锁上） */
+  autoLock: boolean
+  /** 命中时把背景收起来（覆盖「背景常显」） */
+  hideBg: boolean
+  /** 命中时禁用媒体控件，免得全屏游戏里误触 */
+  disableMedia: boolean
+  /** 命中时把歌曲信息条收起来 */
+  hideInfo: boolean
+  /** hideInfo 打开时生效：只藏封面 */
+  hideCover: boolean
+  /** hideInfo 打开时生效：只藏文本 */
+  hideText: boolean
+  /** 命中时暂停音频可视化（默认关，由用户自己决定要不要降载） */
+  pauseViz: boolean
+  /** 命中时把整个词板调成半透明 */
+  opacityOn: boolean
+  /** 1~255，直接对窗口 alpha 用（整窗，含亚克力底） */
+  opacity: number
+}
+
+const GAME_KEYS: (keyof GameOverrides)[] = [
+  'autoLock',
+  'hideBg',
+  'disableMedia',
+  'hideInfo',
+  'hideCover',
+  'hideText',
+  'pauseViz',
+  'opacityOn',
+  'opacity',
+]
 
 /** 一个被标记为"游戏/勿打扰"的程序 */
 export interface GameApp {
@@ -296,9 +330,14 @@ export interface GameApp {
   name: string
   /** 这个程序在前台时把词板关掉 */
   hide: boolean
+  /** 用全局那套游戏设置（默认）。false = 用下面的 over */
+  useGlobal: boolean
+  /** 单独覆盖项：只存"这个程序改过的那几项"，缺的回落到全局 */
+  over?: Partial<GameOverrides>
 }
 
 export const DEFAULTS: AppSettings = {
+  board: { on: true },
   window: { width: 640, height: 230 },
   appearance: {
     fontFamily: 'Microsoft YaHei UI',
@@ -320,6 +359,8 @@ export const DEFAULTS: AppSettings = {
     colorCurrent: '#ffffff',
     colorOther: '#c9c9c4',
     colorHighlight: '#7fd4ff',
+    colorMode: 'fixed',
+    coverTint: 0,
   },
   view: { rotate: false, translation: false, karaoke: false },
   viz: {
@@ -541,9 +582,13 @@ function tame(s: AppSettings): AppSettings {
   // 下载命名格式只认两种，导入的配置里写了别的一律回默认
   if (s.download.nameFmt !== 'title-artist') s.download.nameFmt = 'artist-title'
 
+  // 字色来源 / 加深程度
+  if (!['fixed', 'cover'].includes(a.colorMode)) a.colorMode = 'fixed'
+  a.coverTint = Math.min(100, Math.max(-100, Math.round(Number(a.coverTint) || 0)))
+
   // 游戏模式：标记列表逐项校验（导入的配置可能是手写的），透明度夹到 1~255
   const rawMarked = Array.isArray(s.game.marked) ? s.game.marked : []
-  const marked: { path: string; name: string; hide: boolean }[] = []
+  const marked: GameApp[] = []
   for (const it of rawMarked) {
     if (!it || typeof it.path !== 'string' || !it.path.trim()) continue
     if (marked.some((x) => x.path.toLowerCase() === it.path.toLowerCase())) continue
@@ -551,7 +596,37 @@ function tame(s: AppSettings): AppSettings {
       typeof it.name === 'string' && it.name.trim()
         ? it.name
         : it.path.split(/[\\/]/).filter(Boolean).pop() || it.path
-    marked.push({ path: it.path, name, hide: it.hide === true })
+    // 单独覆盖项：只留认识的键，值按全局那套收一遍，避免导入的怪值把界面搞乱
+    let over: Partial<GameOverrides> | undefined
+    if (it.over && typeof it.over === 'object' && !Array.isArray(it.over)) {
+      over = {}
+      for (const k of GAME_KEYS) {
+        const v = (it.over as Record<string, unknown>)[k]
+        if (v === undefined) continue
+        if (k === 'opacity') {
+          over.opacity = Math.min(255, Math.max(1, Math.round(Number(v) || 200)))
+        } else if (typeof v === 'boolean') {
+          // 逐键赋值：TS 的联合赋值在这里绕不过去
+          ;(over as Record<string, unknown>)[k] = v
+        }
+      }
+    }
+    // 覆盖项缺的键用全局值补齐：界面上是整组开关，缺字段会显示成"关"，
+    // 一碰就写进设置，等于把用户没碰过的项偷偷改掉
+    if (over) {
+      for (const k of GAME_KEYS) {
+        if ((over as Record<string, unknown>)[k] === undefined) {
+          ;(over as Record<string, unknown>)[k] = (s.game as unknown as Record<string, unknown>)[k]
+        }
+      }
+    }
+    marked.push({
+      path: it.path,
+      name,
+      hide: it.hide === true,
+      useGlobal: it.useGlobal !== false,
+      ...(over ? { over } : {}),
+    })
   }
   s.game.marked = marked
   s.game.opacity = Math.min(255, Math.max(1, Math.round(s.game.opacity || 200)))
@@ -838,6 +913,8 @@ export interface Runtime {
   gameOn: boolean
   /** 命中的程序名（为空表示没有命中） */
   gameName: string
+  /** 命中的程序完整路径（用来找这个程序的单独设置） */
+  gamePath: string
   /** 命中的程序是否要求"开启时关闭词板" */
   gameHide: boolean
 }
@@ -890,9 +967,26 @@ export const runtime = reactive<Runtime>({
   /** 游戏模式：当前前台是不是标记过的程序（Rust 侧推送） */
   gameOn: false,
   gameName: '',
+  gamePath: '',
   /** 命中的程序是否要求"关闭词板" */
   gameHide: false,
 })
+
+/**
+ * 取游戏模式下某项行为的**生效值**。
+ *
+ * 默认全部继承全局；某个标记程序关掉「使用全局设置」后，
+ * 只有它自己改过的那几项覆盖，其余仍然回落全局 ——
+ * 这样以后全局加新项，老配置也不会缺字段。
+ */
+export function gameOpt<K extends keyof GameOverrides>(k: K): GameOverrides[K] {
+  const path = runtime.gamePath.toLowerCase()
+  const app = path ? settings.game.marked.find((a) => a.path.toLowerCase() === path) : undefined
+  if (app && !app.useGlobal && app.over && app.over[k] !== undefined) {
+    return app.over[k] as GameOverrides[K]
+  }
+  return settings.game[k]
+}
 
 /** 是否显示玻璃底。显形状态由 Rust 的悬停轮询决定（设置页打开时会强制显形） */
 export function glassVisible(): boolean {

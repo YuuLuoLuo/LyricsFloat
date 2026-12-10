@@ -4,7 +4,15 @@ import LyricStage from './LyricStage.vue'
 import MediaBar from './MediaBar.vue'
 import MediaProgress from './MediaProgress.vue'
 import Viz from './Viz.vue'
-import { settings, runtime, glassVisible, vizData, VIZ_PAD, vizCanvasHeight } from '../core/store'
+import {
+  settings,
+  runtime,
+  glassVisible,
+  vizData,
+  VIZ_PAD,
+  vizCanvasHeight,
+  gameOpt,
+} from '../core/store'
 import {
   applyBoard,
   isTauri,
@@ -34,7 +42,7 @@ const glassTint = computed(() => {
  * - 独立不透明度：1~255，命中且开启时顶替 settings.glass.alpha
  */
 const gameOn = computed(() => runtime.gameOn)
-const glassAlways = computed(() => settings.glass.always && !(gameOn.value && settings.game.hideBg))
+const glassAlways = computed(() => settings.glass.always && !(gameOn.value && gameOpt('hideBg')))
 /**
  * 整窗不透明度：游戏模式开着「词板不透明度」时用它，否则 255。
  *
@@ -42,8 +50,8 @@ const glassAlways = computed(() => settings.glass.always && !(gameOn.value && se
  * CSS 只会让玻璃层更透、露出那块亚克力，看着反而更实。
  */
 const boardAlpha = computed(() =>
-  gameOn.value && settings.game.opacityOn
-    ? Math.min(255, Math.max(1, settings.game.opacity))
+  gameOn.value && gameOpt('opacityOn')
+    ? Math.min(255, Math.max(1, gameOpt('opacity')))
     : 255,
 )
 
@@ -303,20 +311,20 @@ const infoOn = computed(() => settings.info.show)
  * 游戏模式命中且开了「隐藏歌曲信息」时，按设置把封面/文本当成"隐藏"处理。
  * 两项都藏起来就退化成纯歌词（进度条挂在信息栏上，也会跟着不显示）。
  */
-const gameHideInfo = computed(() => runtime.gameOn && settings.game.hideInfo)
+const gameHideInfo = computed(() => runtime.gameOn && gameOpt('hideInfo'))
 const cardPos = computed(() => settings.info.pos)
 const cardCover = computed(() =>
-  gameHideInfo.value && settings.game.hideCover ? 'hidden' : settings.info.cover,
+  gameHideInfo.value && gameOpt('hideCover') ? 'hidden' : settings.info.cover,
 )
 const cardText = computed(() =>
-  gameHideInfo.value && settings.game.hideText ? 'hidden' : settings.info.text,
+  gameHideInfo.value && gameOpt('hideText') ? 'hidden' : settings.info.text,
 )
 
 /* ------------------------------------------------------------ 媒体控件 */
 
 // 游戏模式里禁用控件：全屏游戏时误触到就麻烦了
 const mediaOn = computed(
-  () => settings.media.show && !(runtime.gameOn && settings.game.disableMedia),
+  () => settings.media.show && !(runtime.gameOn && gameOpt('disableMedia')),
 )
 const mediaParts = computed(() => settings.media.parts)
 

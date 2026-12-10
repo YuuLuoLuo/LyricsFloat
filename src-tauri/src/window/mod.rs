@@ -199,12 +199,23 @@ pub fn set_glass_always(app: AppHandle, on: bool) {
     reveal_off(&win);
 }
 
-/// 托盘 / 快捷键共用：切换锁定
-pub fn toggle_lock(app: &AppHandle) {
-    set_lock_state(app, !is_locked());
+/// 锁定事件负载。
+///
+/// `forced` 必须一起送出去：前端只有知道"这次不是我点的"，
+/// 才能决定要不要把新状态写回用户偏好 —— 游戏模式的自动锁定
+/// 写回去，退出游戏后词板就一直锁着；不写，又会让用户觉得"锁了又忘"。
+#[derive(Clone, serde::Serialize)]
+pub struct LockEvent {
+    pub locked: bool,
+    pub forced: bool,
 }
 
-pub fn set_lock_state(app: &AppHandle, next: bool) {
+/// 托盘 / 快捷键共用：切换锁定（用户操作，forced = false）
+pub fn toggle_lock(app: &AppHandle) {
+    set_lock_state(app, !is_locked(), false);
+}
+
+pub fn set_lock_state(app: &AppHandle, next: bool, forced: bool) {
     crate::logbuf::info(if next { "锁定词板" } else { "解锁词板" });
     LOCKED.store(next, Ordering::Relaxed);
     if next {
@@ -223,19 +234,25 @@ pub fn set_lock_state(app: &AppHandle, next: bool) {
             crate::logbuf::info("解锁时词板处于停用状态，保持隐藏");
         }
     }
-    let _ = app.emit("locked-changed", next);
+    let _ = app.emit(
+        "locked-changed",
+        LockEvent {
+            locked: next,
+            forced,
+        },
+    );
     crate::tray::sync_label(app);
 }
 
 #[tauri::command]
-pub fn set_locked(app: AppHandle, locked: bool) {
-    set_lock_state(&app, locked);
+pub fn set_locked(app: AppHandle, locked: bool, forced: Option<bool>) {
+    set_lock_state(&app, locked, forced.unwrap_or(false));
 }
 
 #[tauri::command]
 pub fn toggle_lock_cmd(app: AppHandle) -> bool {
     let next = !is_locked();
-    set_lock_state(&app, next);
+    set_lock_state(&app, next, false);
     next
 }
 

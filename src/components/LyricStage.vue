@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { settings } from '../core/store'
+import { lyricColors } from '../core/theme'
 import { findLineIndex } from '../core/parser'
 import type { LyricLine, LyricWord } from '../core/types'
 
@@ -15,6 +16,8 @@ const props = withDefaults(
 )
 
 const a = computed(() => settings.appearance)
+/** 字色/描边色的最终值：单色直接用存的，封面取色时现场算（见 core/theme.ts） */
+const col = lyricColors
 /** 四个样式开关，互相独立 */
 const rotateOn = computed(() => settings.view.rotate)
 /**
@@ -519,7 +522,7 @@ function textStyle(index: number) {
 
   const shadows: string[] = []
   if (cfg.strokeWidth > 0) {
-    shadows.push(...outlineShadows(cfg.strokeWidth, cfg.strokeColor))
+    shadows.push(...outlineShadows(cfg.strokeWidth, col.value.stroke))
   }
   if (cfg.shadow > 0) {
     const base = cfg.shadow * (isCur ? 1 : 0.72)
@@ -543,7 +546,7 @@ function textStyle(index: number) {
     fontSize: `${size}px`,
     fontFamily: fontStack(),
     fontWeight: String(weight),
-    color: isCur ? cfg.colorCurrent : cfg.colorOther,
+    color: isCur ? col.value.current : col.value.other,
     textShadow: shadows.length ? shadows.join(', ') : 'none',
     ...(narrow
       ? {
@@ -579,7 +582,7 @@ function displayText(line: LyricLine): string {
     ref="root"
     class="stage"
     :class="{ wrap: wrapOn }"
-    :style="[boxStyle, { '--hl': a.colorHighlight }]"
+    :style="[boxStyle, { '--hl': col.highlight }]"
   >
     <div class="rail" :style="{ transform: `translate3d(0, ${railY}px, 0)` }">
       <div

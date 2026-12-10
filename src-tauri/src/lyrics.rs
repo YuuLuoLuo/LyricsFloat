@@ -1561,10 +1561,170 @@ fn is_time_tag(t: &str) -> bool {
 
 // ---------------------------------------------------------------- 工具
 
+/// DNS 解析结果缓存：`host -> (IP 列表, 取到的时间)`。
+///
+/// 系统 DNS 一旦抽风（运营商 DNS 超时、hosts 没写、Windows 报了 11001/11002），
+/// 每次搜索都要重新失败一遍，一次就是 3~5 秒。缓存住成功的结果，TTL 10 分钟；
+/// 失败也记 30 秒，免得分源并发时同一首歌连打十几次。
+static DNS_CACHE: Mutex<Option<std::collections::HashMap<String, (Vec<std::net::IpAddr>, Instant)>>> =
+    Mutex::new(None);
+
+fn dns_cache_get(host: &str) -> Option<Vec<std::net::IpAddr>> {
+    let g = DNS_CACHE.lock().ok()?;
+    let map = g.as_ref()?;
+    let (ips, at) = map.get(host)?;
+    let ttl = if ips.is_empty() { 30 } else { 600 };
+    if at.elapsed().as_secs() >= ttl {
+        return None;
+    }
+    Some(ips.clone())
+}
+
+fn dns_cache_put(host: &str, ips: &[std::net::IpAddr]) {
+    let Ok(mut g) = DNS_CACHE.lock() else { return };
+    let map = g.get_or_insert_with(Default::default);
+    // 表自己也会长：超过 64 个域名就整表清掉，省得跟着运行时长无限涨
+    if map.len() > 64 {
+        map.clear();
+    }
+    map.insert(host.to_string(), (ips.to_vec(), Instant::now()));
+}
+
+/// 系统 DNS 挂了之后的兜底查询，三个端点都是**按 IP 直连**，本身不需要 DNS。
+///
+/// 顺序有讲究：DNSPod 的 `d?dn=` 是**明文 HTTP 纯文本**，不涉及按 IP 握手 TLS，
+/// 在"系统 DNS 解析不出来"这种机器上最稳（实测 AliDNS 的 IP 端点会卡在
+/// schannel/SNI 上直接握手失败）。后两个 JSON 端点留作备选，能通的地方更快。
+fn fallback_lookup(host: &str) -> Vec<std::net::IpAddr> {
+    let parse_v4 = |list: Vec<&str>| -> Vec<std::net::IpAddr> {
+        list.into_iter()
+            .filter_map(|t| t.trim().parse::<std::net::Ipv4Addr>().ok())
+            .map(std::net::IpAddr::V4)
+            .collect()
+    };
+
+    // 1) DNSPod：纯文本，分号分隔
+    let plain = format!("http://119.29.29.29/d?dn={host}&type=a");
+    if let Ok(resp) = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .build()
+        .get(&plain)
+        .set("User-Agent", UA)
+        .call()
+    {
+        if let Ok(body) = resp.into_string() {
+            let ips = parse_v4(body.split(';').collect());
+            if !ips.is_empty() {
+                crate::logbuf::info(&format!(
+                    "DNS：系统解析 {host} 失败，兜底取到 {} 个地址",
+                    ips.len()
+                ));
+                return ips;
+            }
+        }
+    }
+
+    // 2) / 3) DoH JSON（阿里 / Cloudflare）
+    let endpoints = [
+        format!("https://223.5.5.5/resolve?name={host}&type=A"),
+        format!("https://1.1.1.1/dns-query?name={host}&type=A"),
+    ];
+    for url in endpoints {
+        let Ok(resp) = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
+            .build()
+            .get(&url)
+            .set("Accept", "application/dns-json")
+            .set("User-Agent", UA)
+            .call()
+        else {
+            continue;
+        };
+        let Ok(body) = resp.into_string() else { continue };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        let mut data: Vec<&str> = Vec::new();
+        if let Some(ans) = json.get("Answer").and_then(|a| a.as_array()) {
+            for it in ans {
+                if it.get("type").and_then(|t| t.as_u64()) != Some(1) {
+                    continue;
+                }
+                if let Some(d) = it.get("data").and_then(|d| d.as_str()) {
+                    data.push(d);
+                }
+            }
+        }
+        let ips = parse_v4(data);
+        if !ips.is_empty() {
+            crate::logbuf::info(&format!(
+                "DNS：系统解析 {host} 失败，DoH 取到 {} 个地址",
+                ips.len()
+            ));
+            return ips;
+        }
+    }
+    Vec::new()
+}
+
+/// 给 ureq 用的解析器：先系统，失败再走兜底查询。
+fn resolve_host(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+
+    if let Ok(iter) = netloc.to_socket_addrs() {
+        let list: Vec<std::net::SocketAddr> = iter.collect();
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+
+    let (host, port) = match netloc.rsplit_once(':') {
+        Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(443)),
+        None => (netloc, 443u16),
+    };
+    // 字面量 IP 不需要查（DoH 端点自己就是这种）
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "unreachable",
+        ));
+    }
+
+    if let Some(ips) = dns_cache_get(host) {
+        if ips.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("DNS 解析失败：{host}"),
+            ));
+        }
+        return Ok(ips
+            .into_iter()
+            .map(|ip| std::net::SocketAddr::new(ip, port))
+            .collect());
+    }
+
+    let ips = fallback_lookup(host);
+    dns_cache_put(host, &ips);
+    if ips.is_empty() {
+        crate::logbuf::warn(&format!("DNS：{host} 系统与 DoH 都没解析出来"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS 解析失败：{host}"),
+        ));
+    }
+    Ok(ips
+        .into_iter()
+        .map(|ip| std::net::SocketAddr::new(ip, port))
+        .collect())
+}
+
 fn http_get(url: &str, referer: Option<&str>) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(9))
+        .resolver(resolve_host)
         .build();
 
     let mut req = agent

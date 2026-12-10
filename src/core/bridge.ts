@@ -213,8 +213,15 @@ export function getCover() {
   return call<string | null>('now_cover')
 }
 
-export function setLocked(locked: boolean) {
-  return call('set_locked', { locked })
+/**
+ * 设置锁定状态。
+ *
+ * `forced` 表示"这不是用户此刻的偏好"（游戏模式的自动锁定、启动时的还原），
+ * Rust 会把它带回 `locked-changed` 事件，前端据此决定要不要写回设置 ——
+ * 不区分的话，退出游戏后词板会一直锁着，或者反过来"锁了又忘"。
+ */
+export function setLocked(locked: boolean, forced = false) {
+  return call('set_locked', { locked, forced })
 }
 
 export function toggleLocked() {
@@ -674,9 +681,15 @@ export interface UpdateProgress {
   percent: number
 }
 
+/** 锁定事件：`forced` = 这次变化不是用户操作的（游戏模式 / 启动还原） */
+export interface LockPayload {
+  locked: boolean
+  forced: boolean
+}
+
 export interface NativeHandlers {
   onReveal?: (on: boolean) => void
-  onLocked?: (locked: boolean) => void
+  onLocked?: (e: LockPayload) => void
   onOpenSettings?: () => void
   onTrackChanged?: (p: unknown) => void
   onTick?: (p: unknown) => void
@@ -692,7 +705,7 @@ export async function listenNative(h: NativeHandlers): Promise<() => void> {
     const { listen } = await import('@tauri-apps/api/event')
     const offs = [
       await listen<boolean>('hover-changed', (e) => h.onReveal?.(e.payload)),
-      await listen<boolean>('locked-changed', (e) => h.onLocked?.(e.payload)),
+      await listen<LockPayload>('locked-changed', (e) => h.onLocked?.(e.payload)),
       await listen('open-settings', () => h.onOpenSettings?.()),
       await listen('track-changed', (e) => h.onTrackChanged?.(e.payload)),
       await listen('player-tick', (e) => h.onTick?.(e.payload)),

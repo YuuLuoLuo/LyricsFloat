@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, watch } from 'vue'
 import Board from './components/Board.vue'
 import { clock } from './core/clock'
-import { runtime, settings, pullSettings, saveSettings, vizData } from './core/store'
+import { runtime, settings, pullSettings, saveSettings, vizData, gameOpt } from './core/store'
 import { initPlayer, reapplyOffset } from './core/player'
 import { initSettingsFile } from './core/persist'
 import {
@@ -47,8 +47,8 @@ function pushViz(): void {
     // 没有曲目时也停掉采集：词板都没歌，一条跟着系统音效跳的线没有意义，
     // 还白白占着音频线程
     void vizConfigure({
-      enabled: v.on && !!runtime.trackTitle,
-      pauseInGame: settings.game.pauseViz,
+      enabled: v.on && settings.board.on && !!runtime.trackTitle,
+      pauseInGame: gameOpt('pauseViz'),
       bands: v.waveBands,
       // 柱状图就是频谱柱：低频在左，看着像播放器上的那种电平条
       spectrum: true,
@@ -107,7 +107,9 @@ function loop(now: number) {
 function syncPark(): void {
   // 游戏模式里被标记"关闭词板"的程序在前台时，立刻收起，不等那 900ms
   const byGame = runtime.gameOn && runtime.gameHide
-  const want = byGame || (settings.behavior.hideWhenIdle && !runtime.trackTitle)
+  // 总开关关掉 = 词板整个不在；这一条优先于其它条件
+  const off = !settings.board.on
+  const want = off || byGame || (settings.behavior.hideWhenIdle && !runtime.trackTitle)
   if (want === parked) return
   if (parkTimer) clearTimeout(parkTimer)
   parkTimer = setTimeout(
@@ -116,7 +118,7 @@ function syncPark(): void {
       parked = want
       void setBoardParked(want)
     },
-    want && !byGame ? 900 : 0,
+    want && !byGame && !off ? 900 : 0,
   )
 }
 
@@ -129,8 +131,8 @@ function syncPark(): void {
  */
 async function syncGameLock(): Promise<void> {
   if (!isTauri) return
-  const want = runtime.gameOn && settings.game.autoLock ? true : settings.behavior.locked
-  if (runtime.locked !== want) await setLocked(want)
+  const want = runtime.gameOn && gameOpt('autoLock') ? true : settings.behavior.locked
+  if (runtime.locked !== want) await setLocked(want, true)
 }
 
 /** 标记列表推给 Rust，它负责盯前台窗口 */
@@ -161,10 +163,13 @@ watch(
 )
 
 watch(
-  () => [settings.behavior.hideWhenIdle, runtime.trackTitle, runtime.gameOn, runtime.gameHide],
+  () => [settings.behavior.hideWhenIdle, runtime.trackTitle, runtime.gameOn, runtime.gameHide, settings.board.on],
   syncPark,
 )
-watch([() => runtime.gameOn, () => settings.game.autoLock], () => void syncGameLock())
+watch(
+  [() => runtime.gameOn, () => settings.game.autoLock, () => runtime.gamePath],
+  () => void syncGameLock(),
+)
 watch(() => settings.game.marked, pushGameMarked, { deep: true })
 
 // 播放来源：词板窗口也推一次，保证「只开词板、不打开设置」时偏好同样生效
@@ -199,19 +204,21 @@ onMounted(async () => {
       onReveal: (v) => {
         runtime.revealed = v
       },
-      onLocked: (v) => {
-        runtime.locked = v
-        if (v) runtime.revealed = false
-        // 游戏模式的强制锁定不是用户的设置，别写回去
-        if (runtime.gameOn) return
-        if (settings.behavior.locked !== v) {
-          settings.behavior.locked = v
+      onLocked: (e) => {
+        runtime.locked = e.locked
+        if (e.locked) runtime.revealed = false
+        // 游戏模式带出来的强制锁定不是用户的偏好，别写回设置，
+        // 否则退出游戏后词板就一直锁着了（也是"每次重启都要重新锁一次"的老来源）
+        if (e.forced) return
+        if (settings.behavior.locked !== e.locked) {
+          settings.behavior.locked = e.locked
           saveSettings()
         }
       },
       onGameMode: (g) => {
         runtime.gameOn = g.on
         runtime.gameName = g.name
+        runtime.gamePath = g.path
         runtime.gameHide = g.hide
       },
       onViz: (f) => {
@@ -230,7 +237,9 @@ onMounted(async () => {
     await setPlayerPin(settings.lyric.pinPlayer)
     await applyBoard(settings)
     await setAlwaysOnTop(settings.behavior.alwaysOnTop)
-    if (settings.behavior.locked) await setLocked(true)
+    // 启动时按设置显式对齐一次（true/false 都要下发）：
+    // 只处理 true 的话，一旦上次是"异常退出 + Rust 默认值"，词板和图标就对不上
+    await setLocked(settings.behavior.locked, true)
     await restorePosition()
     await showSelf()
     // 启动时就该按当前状态决定要不要藏（比如开机自启时根本没有播放器）
@@ -242,7 +251,7 @@ onMounted(async () => {
 
     // 可视化配置：任一相关设置变了就下发给 Rust（防抖 200ms）
     watch(
-      () => [settings.viz, settings.game.pauseViz, runtime.trackTitle],
+      () => [settings.viz, runtime.gamePath, runtime.trackTitle, settings.board.on],
       () => pushViz(),
       { deep: true },
     )
