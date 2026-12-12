@@ -761,6 +761,10 @@ export function trayApply(cfg: {
   position: string
   offsetX: number
   offsetY: number
+  debug: boolean
+  hideIdle: boolean
+  pauseHide: boolean
+  pauseDelayMs: number
 }) {
   return call<TrayPlacement | null>('tray_apply', { cfg })
 }
@@ -810,8 +814,12 @@ export interface ForegroundInfo {
 }
 
 /** 推一份标记列表给 Rust（它在后台盯前台窗口） */
-export function gameSetMarked(marked: string[], hide: string[]): Promise<void> {
-  return call<void>('game_set_marked', { marked, hide }).then(() => undefined)
+export function gameSetMarked(
+  marked: string[],
+  hide: string[],
+  trayHide: string[] = [],
+): Promise<void> {
+  return call<void>('game_set_marked', { marked, hide, trayHide }).then(() => undefined)
 }
 
 /** 当前前台窗口属于哪个程序；拿不到时返回 null */

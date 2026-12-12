@@ -35,6 +35,10 @@ pub struct ForegroundInfo {
 static MARKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 其中要求在运行时关闭词板的那部分
 static HIDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 其中要求在运行时关闭任务栏歌词的那部分（生效值已在前端算好，含全局继承）
+static TRAY_HIDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 当前命中的前台程序（小写完整路径），没命中就是空串
+static CUR: Mutex<String> = Mutex::new(String::new());
 /// 当前是否处于游戏模式（给别的地方查询用）
 static ON: AtomicBool = AtomicBool::new(false);
 /// 最近一次"不是本软件"的前台程序。
@@ -58,14 +62,19 @@ fn lower(s: &str) -> String {
 
 /// 前端在设置变化时推一次全量列表。
 #[tauri::command]
-pub fn game_set_marked(marked: Vec<String>, hide: Vec<String>) {
+pub fn game_set_marked(marked: Vec<String>, hide: Vec<String>, tray_hide: Vec<String>) {
     let marked: Vec<String> = marked.iter().map(|s| lower(s)).filter(|s| !s.is_empty()).collect();
     let hide: Vec<String> = hide.iter().map(|s| lower(s)).filter(|s| !s.is_empty()).collect();
+    let tray_hide: Vec<String> =
+        tray_hide.iter().map(|s| lower(s)).filter(|s| !s.is_empty()).collect();
     if let Ok(mut g) = MARKED.lock() {
         *g = marked;
     }
     if let Ok(mut g) = HIDE.lock() {
         *g = hide;
+    }
+    if let Ok(mut g) = TRAY_HIDE.lock() {
+        *g = tray_hide;
     }
     crate::logbuf::info("游戏模式：标记列表已更新");
 }
@@ -73,6 +82,21 @@ pub fn game_set_marked(marked: Vec<String>, hide: Vec<String>) {
 #[tauri::command]
 pub fn game_is_on() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// 当前这个游戏要不要关掉任务栏歌词。
+///
+/// 和 `game_is_on` 分开：游戏模式本身不关任务栏歌词（默认还留着），
+/// 只有用户在全局或单个程序上勾了「关闭任务栏歌词」才关。
+pub fn game_hides_tray() -> bool {
+    if !ON.load(Ordering::Relaxed) {
+        return false;
+    }
+    let cur = CUR.lock().map(|g| g.clone()).unwrap_or_default();
+    if cur.is_empty() {
+        return false;
+    }
+    TRAY_HIDE.lock().map(|g| g.iter().any(|x| *x == cur)).unwrap_or(false)
 }
 
 /// 当前前台窗口属于哪个程序（设置页"标记当前程序"用）。
@@ -118,6 +142,9 @@ pub fn spawn(app: AppHandle) {
                     let key = lower(&fg.path);
                     let hit = MARKED.lock().map(|g| g.iter().any(|x| *x == key)).unwrap_or(false);
                     if hit {
+                        if let Ok(mut g) = CUR.lock() {
+                            *g = key.clone();
+                        }
                         let hide = HIDE.lock().map(|g| g.iter().any(|x| *x == key)).unwrap_or(false);
                         GameEvent {
                             on: true,
@@ -126,10 +153,18 @@ pub fn spawn(app: AppHandle) {
                             hide,
                         }
                     } else {
+                        if let Ok(mut g) = CUR.lock() {
+                            g.clear();
+                        }
                         off()
                     }
                 }
-                None => off(),
+                None => {
+                    if let Ok(mut g) = CUR.lock() {
+                        g.clear();
+                    }
+                    off()
+                }
             };
 
             let changed = match &last {

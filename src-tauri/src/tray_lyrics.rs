@@ -34,6 +34,14 @@ pub struct TrayCfg {
     /// 用户微调
     pub offset_x: f64,
     pub offset_y: f64,
+    /// 「显示范围预览」开着：给词条画底色边框，这时候不要因为"没在播放"就藏起来
+    pub debug: bool,
+    /// 没有在播放（读不到会话）时关掉任务栏歌词
+    pub hide_idle: bool,
+    /// 暂停后隐藏
+    pub pause_hide: bool,
+    /// 暂停后多久隐藏（毫秒）
+    pub pause_delay_ms: f64,
 }
 
 impl Default for TrayCfg {
@@ -47,6 +55,10 @@ impl Default for TrayCfg {
             position: "center".into(),
             offset_x: 0.0,
             offset_y: 0.0,
+            debug: false,
+            hide_idle: true,
+            pause_hide: false,
+            pause_delay_ms: 3000.0,
         }
     }
 }
@@ -75,6 +87,13 @@ static KEEPER: AtomicBool = AtomicBool::new(false);
 /// 藏起来以后又再也不会自己回来（`tray_reposition` 见到 `!is_running()` 直接返回）。
 /// 记住这个来源，等全屏程序退出时由守护线程重新摆回来。
 static GATED: AtomicBool = AtomicBool::new(false);
+/// 是不是因为"没在播放 / 已暂停 / 游戏要求关掉"被藏起来的
+///
+/// 和 GATED 分开记：这几类隐藏都要能在条件消失后自己回来，
+/// 所以守护线程得知道"上次是我自己藏的还是本来就该藏"。
+static HELD: AtomicBool = AtomicBool::new(false);
+/// 暂停开始的时刻（算隐藏延迟用）
+static PAUSE_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// 上一次 UIA 算出来的可用区间（物理像素 x 起止），UIA 失败时沿用
 static LAST_GAP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 上一次真正落地的矩形，用来判断"位置有没有变"，避免每句都刷日志
@@ -99,10 +118,67 @@ pub fn is_running() -> bool {
     RUNNING.load(Ordering::Relaxed)
 }
 
+/// 播放状态门控：没在播放 / 暂停超过延迟 → 藏起来。
+///
+/// 放在 Rust 而不是前端，是因为窗口藏起来以后 WebView2 里的定时器会被降频，
+/// "暂停 5 秒后自己消失"这种事前端做不可靠。
+fn playback_gate() -> Option<&'static str> {
+    let c = cfg();
+    // 预览模式下窗口是给用户看宽度的，别因为没在播放就藏
+    if c.debug {
+        return None;
+    }
+    match crate::player::now_playing() {
+        None => {
+            if let Ok(mut g) = PAUSE_SINCE.lock() {
+                *g = None;
+            }
+            if c.hide_idle {
+                Some("没有在播放")
+            } else {
+                None
+            }
+        }
+        Some(np) if !np.playing => {
+            if !c.pause_hide {
+                return None;
+            }
+            let mut g = PAUSE_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            match *g {
+                // 刚暂停：先记时刻，到点再说
+                None => {
+                    *g = Some(std::time::Instant::now());
+                    None
+                }
+                Some(t) if t.elapsed().as_millis() as f64 >= c.pause_delay_ms.max(0.0) => {
+                    Some("已暂停")
+                }
+                Some(_) => None,
+            }
+        }
+        Some(_) => {
+            if let Ok(mut g) = PAUSE_SINCE.lock() {
+                *g = None;
+            }
+            None
+        }
+    }
+}
+
+/// 现在是不是该把窗口收起来（游戏要求关 + 播放状态），返回原因
+fn hold_reason() -> Option<&'static str> {
+    if crate::game::game_hides_tray() {
+        return Some("前台是要求关闭任务栏歌词的程序");
+    }
+    playback_gate()
+}
+
 /// 前端的设置变化都会走到这里：开关、宽度、位置模式。
 #[tauri::command]
 pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<TrayPlacement>, String> {
     let on = cfg.enabled;
+    // 开着「无播放时关闭」又没有在播：连窗口都不建，省那 ~50MB
+    let idle_skip = !cfg.debug && cfg.hide_idle && crate::player::now_playing().is_none();
     if let Ok(mut g) = CFG.lock() {
         *g = Some(cfg);
     }
@@ -112,6 +188,21 @@ pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<Tr
             let _ = w.hide();
         }
         return Ok(None);
+    }
+    if idle_skip {
+        RUNNING.store(false, Ordering::Relaxed);
+        HELD.store(true, Ordering::Relaxed);
+        if let Some(w) = app.get_webview_window("tray") {
+            let _ = w.hide();
+        }
+        return Ok(Some(TrayPlacement {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            mode: "hidden".into(),
+            fallback: false,
+        }));
     }
     ensure_window(&app)?;
     let place = place(&app).await?;
@@ -213,6 +304,22 @@ fn start_keeper(app: tauri::AppHandle) {
                     let _ = place_blocking(&app);
                     continue;
                 }
+
+                // 播放状态 / 游戏要求关掉：每 600ms 看一眼，藏起来以后也能自己回来
+                if let Some(reason) = hold_reason() {
+                    if is_running() {
+                        if let Some(w) = app.get_webview_window("tray") {
+                            let _ = hide(&w, "hidden", reason);
+                        }
+                        RUNNING.store(false, Ordering::Relaxed);
+                    }
+                    HELD.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                if HELD.swap(false, Ordering::Relaxed) {
+                    let _ = place_blocking(&app);
+                    continue;
+                }
             }
             if !is_running() {
                 continue;
@@ -296,6 +403,11 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     };
     let c = cfg();
 
+    // 播放状态门控先判：没在播 / 暂停超时就别去跑 UIA 算位置了
+    if let Some(reason) = playback_gate() {
+        return hide(&win, "hidden", reason);
+    }
+
     // 任务栏矩形（物理像素）
     let Ok(hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else {
         log_once("任务栏歌词：找不到任务栏窗口，这一句不更新位置");
@@ -307,9 +419,11 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
         return Ok(None);
     }
 
-    // 全屏程序在前台时不显示（游戏、全屏视频、无边框全屏）
-    if crate::game::game_is_on() {
-        return hide(&win, "hidden", "前台是标记过的游戏");
+    // 用户在游戏模式里勾了「关闭任务栏歌词」时让开。
+    // 注意这里**不再**是"只要是标记过的游戏就关" —— 那一条改成设置了，
+    // 默认不关（无边框游戏里歌词还留着，全屏游戏由下面几条兜住）。
+    if crate::game::game_hides_tray() {
+        return hide(&win, "hidden", "前台是要求关闭任务栏歌词的程序");
     }
     if taskbar_covered() {
         return hide(&win, "hidden", "任务栏被全屏窗口盖住");

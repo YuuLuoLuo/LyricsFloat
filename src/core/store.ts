@@ -235,6 +235,12 @@ export interface AppSettings {
     padX: number
     /** 可用宽度小于这个值就这一句不显示 */
     minWidth: number
+    /** 没有在播放时关掉（不留一条空白条） */
+    hideIdle: boolean
+    /** 暂停后隐藏 */
+    pauseHide: boolean
+    /** 暂停多久后隐藏（毫秒） */
+    pauseDelay: number
   }
   lyric: {
     offsetMs: number
@@ -304,6 +310,8 @@ export interface GameOverrides {
   hideText: boolean
   /** 命中时暂停音频可视化（默认关，由用户自己决定要不要降载） */
   pauseViz: boolean
+  /** 命中时把任务栏歌词关掉 */
+  hideTray: boolean
   /** 命中时把整个词板调成半透明 */
   opacityOn: boolean
   /** 1~255，直接对窗口 alpha 用（整窗，含亚克力底） */
@@ -318,6 +326,7 @@ const GAME_KEYS: (keyof GameOverrides)[] = [
   'hideCover',
   'hideText',
   'pauseViz',
+  'hideTray',
   'opacityOn',
   'opacity',
 ]
@@ -424,6 +433,9 @@ export const DEFAULTS: AppSettings = {
     noLyric: 'title',
     padX: 12,
     minWidth: 160,
+    hideIdle: true,
+    pauseHide: false,
+    pauseDelay: 3000,
   },
   lyric: {
     offsetMs: 0,
@@ -441,6 +453,7 @@ export const DEFAULTS: AppSettings = {
     hideBg: false,
     disableMedia: false,
     pauseViz: false,
+    hideTray: false,
     hideInfo: false,
     hideCover: true,
     hideText: true,

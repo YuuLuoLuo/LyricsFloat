@@ -143,6 +143,18 @@ const LYRIC_TABS = [
 const lyricTab = ref<(typeof LYRIC_TABS)[number]['k']>('source')
 
 /**
+ * 歌词来源里的三级页签。
+ *
+ * 「播放器 / 当前播放 / 搜索结果 / 时钟偏移」天天看，词源排序是一次性配置，
+ * 分两层以后前者不用每次翻过一长串词源列表。
+ */
+const SRC_TABS = [
+  { k: 'play', label: '播放与歌词' },
+  { k: 'sources', label: '词源管理' },
+] as const
+const srcTab = ref<(typeof SRC_TABS)[number]['k']>('play')
+
+/**
  * 歌词面板页的二级页签。
  *
  * 设置项已经四十多个，一列排下来得从头滚到尾。按"改什么"分成五类，
@@ -222,6 +234,7 @@ function togglePerApp(g: GameApp, on: boolean): void {
       hideCover: g0.hideCover,
       hideText: g0.hideText,
       pauseViz: g0.pauseViz,
+      hideTray: g0.hideTray,
       opacityOn: g0.opacityOn,
       opacity: g0.opacity,
     }
@@ -1538,13 +1551,28 @@ async function browseExe(): Promise<void> {
   say(addMarked([{ path, name: shortName(path) }]) ? `已添加：${shortName(path)}` : '这个程序已经在列表里了')
 }
 
+/** 某个标记程序"关闭任务栏歌词"的生效值：没单独设置就继承全局 */
+function trayHideOf(g: GameApp): boolean {
+  const o = g.useGlobal ? undefined : g.over
+  return o && o.hideTray !== undefined ? o.hideTray : settings.game.hideTray
+}
+
 function pushGameMarked(): void {
   if (!isTauri) return
   void gameSetMarked(
     settings.game.marked.map((g) => g.path),
     settings.game.marked.filter((g) => g.hide).map((g) => g.path),
+    // Rust 只负责"这条路径要不要关任务栏歌词"，继承关系在前端算好
+    settings.game.marked.filter((g) => trayHideOf(g)).map((g) => g.path),
   )
 }
+
+// 全局那套开关改了（比如关任务栏歌词），每个程序的生效值跟着变，得重推一次
+watch(
+  () => settings.game,
+  () => pushGameMarked(),
+  { deep: true },
+)
 
 function removeMarked(path: string): void {
   settings.game.marked = settings.game.marked.filter((g) => g.path !== path)
@@ -1869,6 +1897,20 @@ onBeforeUnmount(() => {
               <transition name="lk" mode="out-in">
                 <div :key="lyricTab" class="lkpane">
                   <template v-if="lyricTab === 'source'">
+                  <!-- 三级页签：播放与歌词（日常看的）/ 词源管理（配一次就完） -->
+                  <div class="chips lv3">
+                    <button
+                      v-for="t in SRC_TABS"
+                      :key="t.k"
+                      class="chip"
+                      :class="{ on: srcTab === t.k }"
+                      @click="srcTab = t.k"
+                    >
+                      {{ t.label }}
+                    </button>
+                  </div>
+
+                  <template v-if="srcTab === 'play'">
                   <h3>播放器</h3>
                   <div class="row">
                     <span class="lbl">当前播放器</span>
@@ -1931,9 +1973,8 @@ onBeforeUnmount(() => {
                     <div class="grow muted mono">{{ clockText }}</div>
                   </div>
 
-                  <h3>歌词源</h3>
                   <div class="row">
-                    <span class="lbl">当前</span>
+                    <span class="lbl">歌词源</span>
                     <div class="grow">
                       <span v-if="currentMatch" class="srcbadge">手动匹配</span>
                       <span v-if="lyricSource" class="srcbadge">{{ lyricSource }}</span>
@@ -1941,53 +1982,8 @@ onBeforeUnmount(() => {
                       <span v-else class="muted">{{ runtime.notice || '无可用歌词' }}</span>
                     </div>
                   </div>
-                  <div class="srclist" :class="{ off: runtime.searching }">
-                    <div
-                      v-for="(s, i) in settings.lyric.sources"
-                      :key="s.id"
-                      class="srcrow"
-                      :class="{
-                        dim: !s.enabled,
-                        'drag-src': dragFrom === i,
-                        'drop-before': dropLine === i,
-                        'drop-after':
-                          i === settings.lyric.sources.length - 1 &&
-                          dropLine === settings.lyric.sources.length,
-                      }"
-                      :data-src-row="i"
-                      @pointerdown="onSrcPointerDown($event, i)"
-                    >
-                      <span class="grab" title="按住拖动调整优先级">⋮⋮</span>
-                      <span class="sname" :title="s.path || s.name">{{ s.name }}</span>
-                      <span class="skind">{{ s.kind === 'local' ? '本地' : '内置' }}</span>
-                      <label class="tinyswitch">
-                        <input
-                          type="checkbox"
-                          :checked="s.enabled"
-                          :disabled="runtime.searching"
-                          @change="toggleSource(s.id, ($event.target as HTMLInputElement).checked)"
-                        />
-                        <i></i>
-                      </label>
-                      <button
-                        v-if="s.kind === 'local'"
-                        class="rowdel"
-                        :disabled="runtime.searching"
-                        title="删除这个本地词源"
-                        @click="removeSource(s.id)"
-                      >
-                        删除
-                      </button>
-                    </div>
-                  </div>
-                  <div class="row srcadd">
-                    <button class="mini" :disabled="runtime.searching" @click="addLocalSource">
-                      导入本地词源
-                    </button>
-                  </div>
-                  <p class="hint">
-                    长按可拖动歌词源进行排序，优先使用上面的词源
-                  </p>
+
+                  <h3>搜索结果</h3>
 
                   <!-- 匹配方式：自动 = 现有的打分匹配；手动 = 自己填关键词搜一次 -->
                   <div class="row">
@@ -2089,7 +2085,7 @@ onBeforeUnmount(() => {
                   </transition>
                   </AutoH>
 
-                  <h3>同步</h3>
+                  <h3>时钟偏移</h3>
                   <div class="row">
                     <span class="lbl">时间偏移</span>
                     <input
@@ -2102,9 +2098,61 @@ onBeforeUnmount(() => {
                     />
                     <span class="val">{{ settings.lyric.offsetMs }} ms</span>
                   </div>
+                  <p class="hint">正数让歌词提前，负数让它延后。</p>
+                  </template>
+
+                  <!-- ------- 词源管理：排序 / 启停 / 导入本地 ------- -->
+                  <template v-else>
+                  <h3>词源排序</h3>
+                  <div class="srclist" :class="{ off: runtime.searching }">
+                    <div
+                      v-for="(s, i) in settings.lyric.sources"
+                      :key="s.id"
+                      class="srcrow"
+                      :class="{
+                        dim: !s.enabled,
+                        'drag-src': dragFrom === i,
+                        'drop-before': dropLine === i,
+                        'drop-after':
+                          i === settings.lyric.sources.length - 1 &&
+                          dropLine === settings.lyric.sources.length,
+                      }"
+                      :data-src-row="i"
+                      @pointerdown="onSrcPointerDown($event, i)"
+                    >
+                      <span class="grab" title="按住拖动调整优先级">⋮⋮</span>
+                      <span class="sname" :title="s.path || s.name">{{ s.name }}</span>
+                      <span class="skind">{{ s.kind === 'local' ? '本地' : '内置' }}</span>
+                      <label class="tinyswitch">
+                        <input
+                          type="checkbox"
+                          :checked="s.enabled"
+                          :disabled="runtime.searching"
+                          @change="toggleSource(s.id, ($event.target as HTMLInputElement).checked)"
+                        />
+                        <i></i>
+                      </label>
+                      <button
+                        v-if="s.kind === 'local'"
+                        class="rowdel"
+                        :disabled="runtime.searching"
+                        title="删除这个本地词源"
+                        @click="removeSource(s.id)"
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                  <div class="row srcadd">
+                    <button class="mini" :disabled="runtime.searching" @click="addLocalSource">
+                      导入本地词源
+                    </button>
+                  </div>
+                  <p class="hint">长按可拖动排序，排在上面的优先使用。</p>
+                  </template>
                   </template>
                   <template v-else>
-                  <div class="chips dlmode">
+                  <div class="chips lv3">
                     <button class="chip" :class="{ on: dlMode === 'now' }" @click="dlMode = 'now'">
                       当前播放
                     </button>
@@ -3416,6 +3464,30 @@ onBeforeUnmount(() => {
                           <i></i>
                         </label>
                       </div>
+                      <div class="swrow">
+                        <label class="switch">
+                          <span>无播放时关闭</span>
+                          <input v-model="settings.tray.hideIdle" type="checkbox" />
+                          <i></i>
+                        </label>
+                        <label class="switch">
+                          <span>暂停后隐藏</span>
+                          <input v-model="settings.tray.pauseHide" type="checkbox" />
+                          <i></i>
+                        </label>
+                      </div>
+                      <Collapse :show="settings.tray.pauseHide">
+                        <div class="row">
+                          <span class="lbl">隐藏延迟</span>
+                          <RangeNum
+                            v-model="settings.tray.pauseDelay"
+                            :min="0"
+                            :max="20000"
+                            :step="500"
+                            unit="ms"
+                          />
+                        </div>
+                      </Collapse>
                     </Collapse>
                   </template>
 
@@ -3921,6 +3993,9 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  /* 永远给滚动条留一条位置：某些页（内容短）没有滚动条，另一些有，
+     不留位置的话一切页签整页内容会左右横跳 9px（用户看到的"开关向右跳一段"）。 */
+  scrollbar-gutter: stable;
   padding: 4px 26px 30px;
 }
 
@@ -3990,12 +4065,6 @@ section > h3:first-child {
 :global(body.src-dragging) {
   user-select: none;
   cursor: grabbing;
-}
-
-/* 下载页：一行一个搜索结果，最右边直接下 */
-
-.dlmode {
-  margin-bottom: 12px;
 }
 
 .txt {
@@ -4390,15 +4459,15 @@ section > h3:first-child {
   color: #cfeeff;
 }
 
-/* 三级页签（歌词下载的「当前播放 / 手动搜索」）：纯文字 + 下划线指示条。
-   二级页签是带底槽的分段控件，三级再用同一种胶囊就会混成一片。 */
-.chips.dlmode {
+/* 三级页签（歌词来源的「播放与歌词 / 词源管理」、歌词下载的「当前播放 / 手动搜索」）：
+   纯文字 + 下划线指示条。二级页签是带底槽的分段控件，三级再用同一种胶囊就会混成一片。 */
+.chips.lv3 {
   gap: 0;
-  margin: 0 0 12px;
+  margin: 0 0 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-.dlmode .chip {
+.lv3 .chip {
   position: relative;
   height: 30px;
   padding: 0 1px;
@@ -4410,17 +4479,17 @@ section > h3:first-child {
   font-size: 12.5px;
 }
 
-.dlmode .chip:hover {
+.lv3 .chip:hover {
   background: transparent;
   color: #fff;
 }
 
-.dlmode .chip.on {
+.lv3 .chip.on {
   background: transparent;
   color: #cfeeff;
 }
 
-.dlmode .chip::after {
+.lv3 .chip::after {
   content: '';
   position: absolute;
   left: 0;
@@ -4433,7 +4502,7 @@ section > h3:first-child {
   transition: opacity 130ms ease;
 }
 
-.dlmode .chip.on::after {
+.lv3 .chip.on::after {
   opacity: 1;
 }
 
@@ -4940,7 +5009,7 @@ section > h3:first-child {
 }
 
 /* 二级页签：一整条分段控件（有底槽、有整体轮廓）。
-   三级页签（见下面 .dlmode）是"文字 + 下划线"，两层菜单一眼能分开。 */
+   三级页签（见 .lv3）是"文字 + 下划线"，两层菜单一眼能分开。 */
 .seg.subtabs {
   display: inline-flex;
   gap: 2px;

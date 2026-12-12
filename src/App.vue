@@ -71,7 +71,8 @@ function pushTray(): void {
     void trayApply({
       // 没歌的时候窗口直接关掉：一个空白的小条没有意义。
       // 「显示范围预览」开着时保留窗口 —— 那时候用户就是要看这个条有多宽、摆在哪。
-      enabled: t.on && (t.debug || !!runtime.trackTitle),
+      // 用户把「无播放时关闭」关掉，就按他说的留着（Rust 侧也不会再藏）。
+      enabled: t.on && (t.debug || !t.hideIdle || !!runtime.trackTitle),
       maxWidth: t.maxWidth,
       pad: t.padX,
       minWidth: t.minWidth,
@@ -79,6 +80,10 @@ function pushTray(): void {
       position: t.position,
       offsetX: t.offsetX,
       offsetY: 0,
+      debug: t.debug,
+      hideIdle: t.hideIdle,
+      pauseHide: t.pauseHide,
+      pauseDelayMs: t.pauseDelay,
     })
   }, 200)
 }

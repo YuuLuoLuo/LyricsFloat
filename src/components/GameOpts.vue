@@ -48,6 +48,11 @@ const props = defineProps<{
       <input v-model="props.opts.pauseViz" type="checkbox" />
       <i></i>
     </label>
+    <label class="switch">
+      <span>关闭任务栏歌词</span>
+      <input v-model="props.opts.hideTray" type="checkbox" />
+      <i></i>
+    </label>
   </div>
 
   <Collapse :show="props.opts.hideInfo && !!props.infoReady">
