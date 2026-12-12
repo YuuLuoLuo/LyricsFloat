@@ -307,7 +307,12 @@ onBeforeUnmount(() => {
   if (resizeTimer) clearTimeout(resizeTimer)
   window.removeEventListener('storage', pullSettings)
   window.removeEventListener('keydown', onKey)
-  saveSettings()
+  // 退出时**不要**再 saveSettings()。
+  //
+  // 词板窗口被遮挡时 WebView2 会挂起它的定时器，它内存里那份设置可能比设置页
+  // 落后好几秒（用户在设置页关掉了歌词面板，这边还是"开"）。临走前整份写回，
+  // 等于把用户刚改的设置抹掉 —— 表现就是"关了开关重启又回来了"。
+  // 每个改设置的地方（设置页的 90ms 防抖、锁定事件）自己都会落盘，这里不需要补。
 })
 </script>
 
