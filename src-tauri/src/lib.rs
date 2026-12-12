@@ -149,6 +149,7 @@ pub fn run() {
             viz::viz_configure,
             tray_lyrics::tray_apply,
             tray_lyrics::tray_reposition,
+            tray_lyrics::tray_set_enabled,
             tray_lyrics::tray_line,
             player::set_player_pin,
             fonts::list_fonts,

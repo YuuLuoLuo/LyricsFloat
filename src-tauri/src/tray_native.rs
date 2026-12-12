@@ -892,6 +892,31 @@ pub fn alive() -> bool {
     HWND_RAW.load(Ordering::Relaxed) != 0
 }
 
+/// 彻底拆掉：销毁窗口、退出消息循环，线程里的 Direct2D 设备、DIB 一起释放。
+///
+/// 只 hide 不拆的话那个渲染器和位图会一直挂着 —— 用户关掉任务栏歌词以后
+/// 内存一点没降，就是这里没退。下次要用时 `ensure()` 会重新起线程建窗口。
+pub fn shutdown() {
+    let raw = HWND_RAW.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(raw as _);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        // 直接 DestroyWindow：WM_DESTROY 里会 PostQuitMessage，线程自己收尾
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+    // 等线程真的退出（它退出时才把 SPAWNED 置回 false），最多等 200ms ——
+    // 否则紧接着重新开启会看到 SPAWNED 还是 true、窗口却没建出来
+    for _ in 0..20 {
+        if HWND_RAW.load(Ordering::Relaxed) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

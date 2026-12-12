@@ -244,6 +244,11 @@ pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<Tr
         }
         tray_native::set_visible(false);
         if !on {
+            // 关掉就是不要这个功能：把原生窗口连同渲染器一起拆掉（下次开启再建），
+            // 不然只是隐藏，内存一个字节都不会降
+            HELD.store(false, Ordering::Relaxed);
+            GATED.store(false, Ordering::Relaxed);
+            tray_native::shutdown();
             return Ok(None);
         }
         return Ok(Some(TrayPlacement {
@@ -267,6 +272,30 @@ pub async fn tray_reposition(app: tauri::AppHandle) -> Result<Option<TrayPlaceme
     if !is_running() {
         return Ok(None);
     }
+    place(&app).await
+}
+
+/// 只切总开关（不重发整份配置）。
+///
+/// 设置页开关直接调这个：词板窗口被全屏程序盖住时 WebView2 会把它的定时器挂起，
+/// 靠 900ms 一次的跨窗口同步可能要等很久、甚至一直不生效 —— 而用户就在设置页里，
+/// 它的 JS 一定是活的，改完立刻落地才靠谱。
+#[tauri::command]
+pub async fn tray_set_enabled(app: tauri::AppHandle, on: bool) -> Result<Option<TrayPlacement>, String> {
+    let mut c = cfg();
+    c.enabled = on;
+    if let Ok(mut g) = CFG.lock() {
+        *g = Some(c.clone());
+    }
+    if !on {
+        RUNNING.store(false, Ordering::Relaxed);
+        HELD.store(false, Ordering::Relaxed);
+        GATED.store(false, Ordering::Relaxed);
+        tray_native::shutdown();
+        return Ok(None);
+    }
+    ensure_window(&app)?;
+    tray_native::set_style(style_of(&c, 1.0));
     place(&app).await
 }
 

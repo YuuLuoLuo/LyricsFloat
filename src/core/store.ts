@@ -153,10 +153,18 @@ export interface AppSettings {
     show: boolean
     /** 信息栏位置：词板顶部 / 底部 */
     pos: 'top' | 'bottom'
-    /** 封面位置：文字左侧 / 右侧，或不显示 */
-    cover: 'left' | 'right' | 'hidden'
-    /** 文本位置：曲名歌手在剩余空间里左 / 中 / 右对齐，或不显示 */
-    text: 'left' | 'center' | 'right' | 'hidden'
+    /**
+     * 封面：是否显示 + 在哪一侧。
+     * 以前是 `cover: left|right|hidden` 三选一，现在拆成"开关 + 位置"两件事 ——
+     * 跟媒体控件的部件开关一个逻辑，关掉时位置项一起收起来。
+     */
+    coverOn: boolean
+    coverSide: 'left' | 'right'
+    /** 歌名 / 歌手各自开关（两项都关 = 只剩封面） */
+    titleOn: boolean
+    artistOn: boolean
+    /** 文本在剩余空间里左 / 中 / 右对齐 */
+    text: 'left' | 'center' | 'right'
     /**
      * 信息文字颜色。词板背景可能是任何颜色（尤其开了封面取色），
      * 文字用固定的浅色会在浅底上糊掉，所以给用户一个可调项。
@@ -241,8 +249,8 @@ export interface AppSettings {
     hideIdle: boolean
     /** 暂停后隐藏 */
     pauseHide: boolean
-    /** 暂停多久后隐藏（毫秒） */
-    pauseDelay: number
+    /** 暂停多久后隐藏（秒）—— 跟歌词面板的「隐藏延迟」同一个口径、同一个输入框 */
+    pauseDelaySec: number
   }
   lyric: {
     offsetMs: number
@@ -402,7 +410,17 @@ export const DEFAULTS: AppSettings = {
     pauseDelaySec: 60,
     hideMediaOnPause: false,
   },
-  info: { show: false, pos: 'top', cover: 'left', text: 'left', color: '#ffffff', emptyPos: 'top' },
+  info: {
+    show: false,
+    pos: 'top',
+    coverOn: true,
+    coverSide: 'left',
+    titleOn: true,
+    artistOn: true,
+    text: 'left',
+    color: '#ffffff',
+    emptyPos: 'top',
+  },
   media: {
     show: false,
     bar: 'bottom',
@@ -438,7 +456,7 @@ export const DEFAULTS: AppSettings = {
     minWidth: 160,
     hideIdle: true,
     pauseHide: false,
-    pauseDelay: 3000,
+    pauseDelaySec: 3,
   },
   lyric: {
     offsetMs: 0,
@@ -524,11 +542,30 @@ function migrate(raw: Record<string, unknown>): Record<string, unknown> {
  */
 function fixInfo(raw: Record<string, unknown>): void {
   const info = raw.info as Record<string, unknown> | undefined
-  if (!info || typeof info.title !== 'string') return
-  const t = info.title
-  info.pos = t === 'bottom' ? 'bottom' : 'top'
-  info.text = t === 'hidden' ? 'hidden' : 'left'
-  delete info.title
+  if (!info) return
+  // 更早的版本只有 title = top|bottom|hidden
+  if (typeof info.title === 'string') {
+    const t = info.title
+    info.pos = t === 'bottom' ? 'bottom' : 'top'
+    info.text = t === 'hidden' ? 'left' : 'left'
+    if (t === 'hidden') {
+      info.titleOn = false
+      info.artistOn = false
+    }
+    delete info.title
+  }
+  // 上一版：cover = left|right|hidden、text = left|center|right|hidden
+  // 现在拆成"开关 + 位置"，这里按原语义搬过去，存量配置不至于白丢。
+  if (typeof info.cover === 'string') {
+    info.coverOn = info.cover !== 'hidden'
+    info.coverSide = info.cover === 'right' ? 'right' : 'left'
+    delete info.cover
+  }
+  if (typeof info.text === 'string' && info.text === 'hidden') {
+    info.titleOn = false
+    info.artistOn = false
+    info.text = 'left'
+  }
 }
 
 /**
@@ -729,6 +766,7 @@ function tame(s: AppSettings): AppSettings {
   if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
   if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'
   if (!['up', 'down', 'left', 'right'].includes(tr.animDir)) tr.animDir = 'up'
+  tr.pauseDelaySec = Math.min(3600, Math.max(1, Math.round(Number(tr.pauseDelaySec) || 3)))
   if (tr.noLyric !== 'hide') tr.noLyric = 'title'
   if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'
   // 两张表都比上限长（老版本没上限、或用户调小了上限）就丢最早写进来的那几条。

@@ -26,6 +26,8 @@ import { initPlayer, reapplyOffset } from '../core/player'
 import { exportSettingsFile, importSettingsFile, initSettingsFile } from '../core/persist'
 import { ABOUT } from '../core/about'
 import { lyricColors } from '../core/theme'
+import { useNumDraft } from '../core/useNumDraft'
+import { applyBoardOn, applyTrayOn } from '../core/panelSync'
 import { trayColor, trayText } from '../core/trayLine'
 import type { LyricLine } from '../core/types'
 import type { GameApp, GameOverrides } from '../core/store'
@@ -168,6 +170,7 @@ const LOOK_TABS = [
   { k: 'layout', label: '布局' },
   { k: 'motion', label: '动效' },
   { k: 'info', label: '歌词信息' },
+  { k: 'media', label: '媒体控件' },
 ] as const
 const lookTab = ref<(typeof LOOK_TABS)[number]['k']>('general')
 
@@ -498,8 +501,13 @@ const showTrans = computed(() => settings.view.translation && previewHasTrans.va
  */
 const capacity = computed(() => {
   const a = settings.appearance
-  const head = settings.info.show ? 46 : 0
-  const bar = settings.media.show && settings.media.parts.bar ? 10 : 0
+  // 信息栏 = 歌词信息的三项里有任何一个在，或者媒体控件有按钮（两者可以独立开）
+  const i = settings.info
+  const m = settings.media
+  const infoHead = i.show && (i.coverOn || i.titleOn || i.artistOn) ? 46 : 0
+  const mediaHead = m.show && (m.parts.prev || m.parts.toggle || m.parts.next) ? 46 : 0
+  const head = Math.max(infoHead, mediaHead)
+  const bar = m.show && m.parts.bar ? 10 : 0
   const lh = Math.max(1, a.lineHeight, a.fontSize * 1.25)
   const trans = showTrans.value ? 1.5 : 1
   const tight = settings.view.rotate ? (showTrans.value ? 0.86 : 0.78) : 1
@@ -1230,32 +1238,59 @@ function togglePart(k: 'prev' | 'toggle' | 'next' | 'bar'): void {
   saveSettings()
 }
 
-/**
- * 隐藏延迟：输入框自己存草稿。
- *
- * 直接绑 settings 会被"跨窗口同步"拽回去 —— 900ms 一次的 pullSettings 拿
- * localStorage 里的旧值覆盖内存，输入到一半就被打回原数字。草稿只在自己
- * 失焦/回车（change）时才写进 settings，并立刻落盘。
- */
-const delayDraft = ref(String(settings.behavior.pauseDelaySec))
+/* ------------------------------------------------- 歌词信息的三项开关 */
 
-watch(
-  () => settings.behavior.pauseDelaySec,
-  (v) => {
-    if (String(v) !== delayDraft.value) delayDraft.value = String(v)
-  },
+/** 封面 / 歌名 / 歌手，各自独立；三项都能关（那一段就不占位置了） */
+const infoPartsNone = computed(
+  () => !settings.info.coverOn && !settings.info.titleOn && !settings.info.artistOn,
+)
+/** 歌名和歌手只剩一项：那一行独占信息栏高度 */
+const infoPartsSingle = computed(
+  () => settings.info.titleOn !== settings.info.artistOn,
+)
+/** 歌词信息里有没有文字（媒体控件的位置项据此决定要不要出现） */
+const infoTextOn = computed(
+  () => settings.info.show && (settings.info.titleOn || settings.info.artistOn),
 )
 
-/** 手填，收敛到 1 秒 ~ 1 小时 */
-function onPauseDelayInput(e: Event): void {
-  const raw = Number((e.target as HTMLInputElement).value)
-  const ok = Number.isFinite(raw) && raw > 0
-  const v = ok ? Math.min(3600, Math.max(1, Math.round(raw))) : settings.behavior.pauseDelaySec
-  settings.behavior.pauseDelaySec = v
-  delayDraft.value = String(v)
-  ;(e.target as HTMLInputElement).value = String(v)
+function toggleInfoPart(k: 'cover' | 'title' | 'artist'): void {
+  if (k === 'cover') settings.info.coverOn = !settings.info.coverOn
+  else if (k === 'title') settings.info.titleOn = !settings.info.titleOn
+  else settings.info.artistOn = !settings.info.artistOn
   saveSettings()
 }
+
+/**
+ * 隐藏延迟（歌词面板 / 任务栏歌词共用一个实现，见 `useNumDraft`）。
+ * 单位都是秒，范围都是 1 秒 ~ 1 小时。
+ */
+const {
+  draft: delayDraft,
+  onInput: onDelayDraftInput,
+  onChange: onPauseDelayInput,
+} = useNumDraft({
+  get: () => settings.behavior.pauseDelaySec,
+  set: (v) => {
+    settings.behavior.pauseDelaySec = v
+    saveSettings()
+  },
+  min: 1,
+  max: 3600,
+})
+
+const {
+  draft: trayDelayDraft,
+  onInput: onTrayDelayInput,
+  onChange: onTrayDelayChange,
+} = useNumDraft({
+  get: () => settings.tray.pauseDelaySec,
+  set: (v) => {
+    settings.tray.pauseDelaySec = v
+    saveSettings()
+  },
+  min: 1,
+  max: 3600,
+})
 
 async function doExportLog(): Promise<void> {
   if (!isTauri) {
@@ -1631,12 +1666,11 @@ function samePath(a: string, b: string): boolean {
  * 游戏模式里的「禁用媒体控件」有没有意义。
  * 控件挂在歌词信息栏上，信息栏关掉时控件本来就不显示，这项也就无从生效。
  */
-const mediaLocked = computed(() => !settings.media.show || !settings.info.show)
-const mediaLockTip = computed(() => {
-  if (!settings.info.show) return '「显示歌词信息」未开启，此设置不生效'
-  if (!settings.media.show) return '「媒体控件」未开启，此设置不生效'
-  return ''
-})
+const mediaLocked = computed(() => !settings.media.show)
+const mediaLockTip = computed(() =>
+  // 媒体控件现在是独立开关，不再依赖「显示歌词信息」
+  settings.media.show ? '' : '「媒体控件」未开启，此设置不生效',
+)
 
 /** 下拉列表里的候选：当前有可见窗口的程序 */
 const procs = ref<ForegroundInfo[]>([])
@@ -1779,6 +1813,26 @@ watch(
     saveTimer = setTimeout(() => saveSettings(), 90)
   },
   { deep: true },
+)
+
+/**
+ * 两个总开关直接落地，等不及跨窗口同步。
+ *
+ * 词板窗口被全屏程序盖住时，WebView2 会把它的定时器降频/挂起 ——
+ * 那边 900ms 一次的 pullSettings 可能十几秒都不跑，表现就是
+ * 「开关已经关了，歌词还在画、任务栏还挂着」。
+ */
+watch(
+  () => settings.board.on,
+  (on) => {
+    if (isTauri) void applyBoardOn(on)
+  },
+)
+watch(
+  () => settings.tray.on,
+  (on) => {
+    if (isTauri) void applyTrayOn(on)
+  },
 )
 
 let stopPlayer: (() => void) | null = null
@@ -2471,8 +2525,8 @@ onBeforeUnmount(() => {
                     <div v-if="g.over" class="gopts">
                       <GameOpts
                         :opts="g.over as GameOverrides"
-                        :media-ready="settings.media.show && settings.info.show"
-                        :info-ready="settings.info.show"
+                        :media-ready="settings.media.show"
+                        :info-ready="infoTextOn || (settings.info.show && settings.info.coverOn)"
                         :bg-ready="settings.glass.always"
                       />
                     </div>
@@ -2484,8 +2538,8 @@ onBeforeUnmount(() => {
               <h3>设置</h3>
               <GameOpts
                 :opts="settings.game"
-                :media-ready="settings.media.show && settings.info.show"
-                :info-ready="settings.info.show"
+                :media-ready="settings.media.show"
+                :info-ready="infoTextOn || (settings.info.show && settings.info.coverOn)"
                 :bg-ready="settings.glass.always"
               />
             </section>
@@ -2555,7 +2609,7 @@ onBeforeUnmount(() => {
                           min="1"
                           max="3600"
                           :value="delayDraft"
-                          @input="delayDraft = ($event.target as HTMLInputElement).value"
+                          @input="onDelayDraftInput"
                           @change="onPauseDelayInput"
                         />
                         <span class="val">秒</span>
@@ -3254,7 +3308,7 @@ onBeforeUnmount(() => {
                   </template>
 
                   <!-- -------------------------------------------- 歌词信息 -->
-                  <template v-else>
+                  <template v-else-if="lookTab === 'info'">
                     <div class="swrow single">
                       <label class="switch">
                         <span>显示歌词信息</span>
@@ -3264,6 +3318,35 @@ onBeforeUnmount(() => {
                     </div>
 
                     <Collapse :show="settings.info.show">
+                      <div class="row">
+                        <span class="lbl">显示</span>
+                        <div class="grow partchips">
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.info.coverOn }"
+                            @click="toggleInfoPart('cover')"
+                          >
+                            封面
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.info.titleOn }"
+                            @click="toggleInfoPart('title')"
+                          >
+                            歌名
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.info.artistOn }"
+                            @click="toggleInfoPart('artist')"
+                          >
+                            歌手
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+                      <p v-if="infoPartsNone" class="hint">三项都关着，这一条就不会占位置。</p>
+
                       <div class="cols">
                         <div class="row">
                           <span class="lbl">位置</span>
@@ -3301,62 +3384,58 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
 
-                      <div class="row">
-                        <span class="lbl">封面</span>
-                        <div class="seg grow">
-                          <button
-                            :class="{ on: settings.info.cover === 'left' }"
-                            @click="settings.info.cover = 'left'"
-                          >
-                            左侧
-                          </button>
-                          <button
-                            :class="{ on: settings.info.cover === 'right' }"
-                            @click="settings.info.cover = 'right'"
-                          >
-                            右侧
-                          </button>
-                          <button
-                            :class="{ on: settings.info.cover === 'hidden' }"
-                            @click="settings.info.cover = 'hidden'"
-                          >
-                            不显示
-                          </button>
+                      <!-- 位置相关项只在自己那项开着时出现 -->
+                      <Collapse :show="settings.info.coverOn">
+                        <div class="row">
+                          <span class="lbl">封面位置</span>
+                          <div class="seg grow">
+                            <button
+                              :class="{ on: settings.info.coverSide === 'left' }"
+                              @click="settings.info.coverSide = 'left'"
+                            >
+                              左侧
+                            </button>
+                            <button
+                              :class="{ on: settings.info.coverSide === 'right' }"
+                              @click="settings.info.coverSide = 'right'"
+                            >
+                              右侧
+                            </button>
+                          </div>
+                          <span class="val"></span>
                         </div>
-                        <span class="val"></span>
-                      </div>
+                      </Collapse>
 
-                      <div class="row">
-                        <span class="lbl">文本位置</span>
-                        <div class="seg grow">
-                          <button
-                            :class="{ on: settings.info.text === 'left' }"
-                            @click="settings.info.text = 'left'"
-                          >
-                            左
-                          </button>
-                          <button
-                            :class="{ on: settings.info.text === 'center' }"
-                            :disabled="settings.media.show"
-                            @click="settings.info.text = 'center'"
-                          >
-                            中
-                          </button>
-                          <button
-                            :class="{ on: settings.info.text === 'right' }"
-                            @click="settings.info.text = 'right'"
-                          >
-                            右
-                          </button>
-                          <button
-                            :class="{ on: settings.info.text === 'hidden' }"
-                            @click="settings.info.text = 'hidden'"
-                          >
-                            不显示
-                          </button>
+                      <Collapse :show="settings.info.titleOn || settings.info.artistOn">
+                        <div class="row">
+                          <span class="lbl">文字对齐</span>
+                          <div class="seg grow">
+                            <button
+                              :class="{ on: settings.info.text === 'left' }"
+                              @click="settings.info.text = 'left'"
+                            >
+                              左
+                            </button>
+                            <button
+                              :class="{ on: settings.info.text === 'center' }"
+                              :disabled="settings.media.show"
+                              @click="settings.info.text = 'center'"
+                            >
+                              中
+                            </button>
+                            <button
+                              :class="{ on: settings.info.text === 'right' }"
+                              @click="settings.info.text = 'right'"
+                            >
+                              右
+                            </button>
+                          </div>
+                          <span class="val"></span>
                         </div>
-                        <span class="val"></span>
-                      </div>
+                        <p v-if="infoPartsSingle" class="hint">
+                          只显示一项时，那一行会独占整个信息栏的高度。
+                        </p>
+                      </Collapse>
 
                       <div class="row">
                         <span class="lbl">文字颜色</span>
@@ -3370,166 +3449,170 @@ onBeforeUnmount(() => {
                         </label>
                         <span class="val"></span>
                       </div>
+                    </Collapse>
+                  </template>
 
-                      <div class="swrow single">
-                        <label class="switch">
-                          <span>显示媒体控件</span>
+                  <!-- -------------------------------------------- 媒体控件 -->
+                  <template v-else>
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>显示媒体控件</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.media.show"
+                          @change="toggleMedia(($event.target as HTMLInputElement).checked)"
+                        />
+                        <i></i>
+                      </label>
+                    </div>
+                    <p class="hint">独立开关：不开「显示歌词信息」也能单独用。</p>
+
+                    <Collapse :show="settings.media.show">
+                      <div class="row">
+                        <span class="lbl">显示部件</span>
+                        <div class="grow partchips">
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.prev }"
+                            @click="togglePart('prev')"
+                          >
+                            上一曲
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.toggle }"
+                            @click="togglePart('toggle')"
+                          >
+                            播放
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.next }"
+                            @click="togglePart('next')"
+                          >
+                            下一曲
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.media.parts.bar }"
+                            @click="togglePart('bar')"
+                          >
+                            进度条
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+
+                      <Collapse :show="!infoTextOn">
+                        <div class="row">
+                          <span class="lbl">控件位置</span>
+                          <div class="seg grow">
+                            <button
+                              :class="{ on: settings.media.side === 'left' }"
+                              @click="settings.media.side = 'left'"
+                            >
+                              左
+                            </button>
+                            <button
+                              :class="{ on: settings.media.side === 'right' }"
+                              @click="settings.media.side = 'right'"
+                            >
+                              右
+                            </button>
+                          </div>
+                          <span class="val"></span>
+                        </div>
+                      </Collapse>
+
+                      <div class="row">
+                        <span class="lbl">进度条位置</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.media.bar === 'top' }"
+                            @click="settings.media.bar = 'top'"
+                          >
+                            顶部
+                          </button>
+                          <button
+                            :class="{ on: settings.media.bar === 'bottom' }"
+                            @click="settings.media.bar = 'bottom'"
+                          >
+                            底部
+                          </button>
+                          <button
+                            :class="{ on: settings.media.bar === 'follow' }"
+                            @click="settings.media.bar = 'follow'"
+                          >
+                            跟随信息
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+
+                      <div class="row">
+                        <span class="lbl">显示时机</span>
+                        <div class="seg grow">
+                          <button
+                            :class="{ on: settings.media.mode === 'always' }"
+                            @click="setMediaMode('always')"
+                          >
+                            一直显示
+                          </button>
+                          <button
+                            :class="{ on: settings.media.mode === 'hover' }"
+                            @click="setMediaMode('hover')"
+                          >
+                            悬停时显示
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
+
+                      <div class="swrow">
+                        <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
+                          <span>锁定时可点击</span>
                           <input
                             type="checkbox"
-                            :checked="settings.media.show"
-                            @change="toggleMedia(($event.target as HTMLInputElement).checked)"
+                            :checked="settings.media.lockedClickable"
+                            :disabled="settings.media.mode === 'hover'"
+                            @change="
+                              settings.media.lockedClickable = ($event.target as HTMLInputElement)
+                                .checked
+                            "
+                          />
+                          <i></i>
+                        </label>
+                        <label class="switch">
+                          <span>控件底色跟随取色</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.media.tint"
+                            @change="settings.media.tint = ($event.target as HTMLInputElement).checked"
                           />
                           <i></i>
                         </label>
                       </div>
 
-                      <Collapse :show="settings.media.show">
-                        <div class="row">
-                          <span class="lbl">显示部件</span>
-                          <div class="grow partchips">
-                            <button
-                              class="chipbtn"
-                              :class="{ on: settings.media.parts.prev }"
-                              @click="togglePart('prev')"
-                            >
-                              上一曲
-                            </button>
-                            <button
-                              class="chipbtn"
-                              :class="{ on: settings.media.parts.toggle }"
-                              @click="togglePart('toggle')"
-                            >
-                              播放
-                            </button>
-                            <button
-                              class="chipbtn"
-                              :class="{ on: settings.media.parts.next }"
-                              @click="togglePart('next')"
-                            >
-                              下一曲
-                            </button>
-                            <button
-                              class="chipbtn"
-                              :class="{ on: settings.media.parts.bar }"
-                              @click="togglePart('bar')"
-                            >
-                              进度条
-                            </button>
-                          </div>
-                          <span class="val"></span>
-                        </div>
-
-                        <Collapse :show="settings.info.text === 'hidden'">
-                          <div class="row">
-                            <span class="lbl">控件位置</span>
-                            <div class="seg grow">
-                              <button
-                                :class="{ on: settings.media.side === 'left' }"
-                                @click="settings.media.side = 'left'"
-                              >
-                                左
-                              </button>
-                              <button
-                                :class="{ on: settings.media.side === 'right' }"
-                                @click="settings.media.side = 'right'"
-                              >
-                                右
-                              </button>
-                            </div>
-                            <span class="val"></span>
-                          </div>
-                        </Collapse>
-
-                        <div class="row">
-                          <span class="lbl">进度条位置</span>
-                          <div class="seg grow">
-                            <button
-                              :class="{ on: settings.media.bar === 'top' }"
-                              @click="settings.media.bar = 'top'"
-                            >
-                              顶部
-                            </button>
-                            <button
-                              :class="{ on: settings.media.bar === 'bottom' }"
-                              @click="settings.media.bar = 'bottom'"
-                            >
-                              底部
-                            </button>
-                            <button
-                              :class="{ on: settings.media.bar === 'follow' }"
-                              @click="settings.media.bar = 'follow'"
-                            >
-                              跟随信息
-                            </button>
-                          </div>
-                          <span class="val"></span>
-                        </div>
-
-                        <div class="row">
-                          <span class="lbl">显示时机</span>
-                          <div class="seg grow">
-                            <button
-                              :class="{ on: settings.media.mode === 'always' }"
-                              @click="setMediaMode('always')"
-                            >
-                              一直显示
-                            </button>
-                            <button
-                              :class="{ on: settings.media.mode === 'hover' }"
-                              @click="setMediaMode('hover')"
-                            >
-                              悬停时显示
-                            </button>
-                          </div>
-                          <span class="val"></span>
-                        </div>
-
-                        <div class="swrow">
-                          <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
-                            <span>锁定时可点击</span>
-                            <input
-                              type="checkbox"
-                              :checked="settings.media.lockedClickable"
-                              :disabled="settings.media.mode === 'hover'"
-                              @change="
-                                settings.media.lockedClickable = ($event.target as HTMLInputElement)
-                                  .checked
-                              "
-                            />
-                            <i></i>
-                          </label>
-                          <label class="switch">
-                            <span>控件底色跟随取色</span>
-                            <input
-                              type="checkbox"
-                              :checked="settings.media.tint"
-                              @change="settings.media.tint = ($event.target as HTMLInputElement).checked"
-                            />
-                            <i></i>
-                          </label>
-                        </div>
-
-                        <div class="swrow single">
-                          <label class="switch">
-                            <span>进度条跟随取色</span>
-                            <input
-                              type="checkbox"
-                              :checked="settings.media.barTint"
-                              @change="
-                                settings.media.barTint = ($event.target as HTMLInputElement).checked
-                              "
-                            />
-                            <i></i>
-                          </label>
-                        </div>
-                      </Collapse>
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>进度条跟随取色</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.media.barTint"
+                            @change="
+                              settings.media.barTint = ($event.target as HTMLInputElement).checked
+                            "
+                          />
+                          <i></i>
+                        </label>
+                      </div>
                     </Collapse>
                   </template>
                 </div>
               </transition>
             </section>
 
-            <!-- ---------------------------------------------------- 任务栏歌词 -->
+                        <!-- ---------------------------------------------------- 任务栏歌词 -->
             <section v-show="tab === 'tray'">
               <!-- 总开关放到页签上面：跟「歌词面板」一致，关掉就等于不要这个功能 -->
               <div class="swrow single master">
@@ -3590,13 +3673,16 @@ onBeforeUnmount(() => {
                       <Collapse :show="settings.tray.pauseHide">
                         <div class="row">
                           <span class="lbl">隐藏延迟</span>
-                          <RangeNum
-                            v-model="settings.tray.pauseDelay"
-                            :min="0"
-                            :max="20000"
-                            :step="500"
-                            unit="ms"
+                          <input
+                            class="num"
+                            type="number"
+                            min="1"
+                            max="3600"
+                            :value="trayDelayDraft"
+                            @input="onTrayDelayInput"
+                            @change="onTrayDelayChange"
                           />
+                          <span class="val">秒</span>
                         </div>
                       </Collapse>
                     </Collapse>

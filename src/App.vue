@@ -23,6 +23,7 @@ import {
   trayLine,
 } from './core/bridge'
 import { trayShown, trayKey, trayColor } from './core/trayLine'
+import { vizCfg } from './core/panelSync'
 
 /**
  * 调试出口：`--remote-debugging-port` 起来后可以在 CDP 里直接读状态。
@@ -45,17 +46,7 @@ function pushViz(): void {
   if (!isTauri) return
   if (vizTimer) clearTimeout(vizTimer)
   vizTimer = setTimeout(() => {
-    const v = settings.viz
-    // 没有曲目时也停掉采集：词板都没歌，一条跟着系统音效跳的线没有意义，
-    // 还白白占着音频线程
-    void vizConfigure({
-      enabled: v.on && settings.board.on && !!runtime.trackTitle,
-      pauseInGame: gameOpt('pauseViz'),
-      bands: v.waveBands,
-      // 柱状图就是频谱柱：低频在左，看着像播放器上的那种电平条
-      spectrum: true,
-      soft: v.smooth === 'soft',
-    })
+    void vizConfigure(vizCfg())
   }, 200)
 }
 
@@ -85,7 +76,7 @@ function pushTray(): void {
       debug: t.debug,
       hideIdle: t.hideIdle,
       pauseHide: t.pauseHide,
-      pauseDelayMs: t.pauseDelay,
+      pauseDelayMs: t.pauseDelaySec * 1000,
       // 样式也一起下发：任务栏那条是原生自绘窗口，字体/颜色/对齐都得它自己知道
       fontFamily: t.fontFamily,
       fontSize: t.fontSize,

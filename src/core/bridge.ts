@@ -792,6 +792,11 @@ export function trayReposition() {
   return call<TrayPlacement | null>('tray_reposition')
 }
 
+/** 只切任务栏歌词总开关（不重发整份配置）：关掉会拆窗口释放内存 */
+export function traySetEnabled(on: boolean) {
+  return call<TrayPlacement | null>('tray_set_enabled', { on })
+}
+
 /** 订阅更新下载进度（设置页单独用，不走 listenNative） */
 export async function listenUpdateProgress(
   cb: (p: UpdateProgress) => void,

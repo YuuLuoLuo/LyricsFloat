@@ -303,7 +303,10 @@ const pausedLyricsHidden = computed(() => pausedHidden.value)
 
 /**
  * 「显示歌词信息」三项独立：整条在顶部/底部、封面在文字左/右、
- * 文本在剩余空间里左/中/右。文本隐藏时只剩封面，封面也隐藏时退化成纯歌词。
+ * 文本在剩余空间里左/中/右。三项都关时整条不占位。
+ *
+ * 26.12_25 起封面 / 歌名 / 歌手各自是**开关**（跟媒体控件的部件开关一个逻辑）：
+ * 关掉就收起来、连带把没用的位置项收进设置页，而不是留一个"不显示"选项。
  */
 const infoOn = computed(() => settings.info.show)
 
@@ -313,12 +316,19 @@ const infoOn = computed(() => settings.info.show)
  */
 const gameHideInfo = computed(() => runtime.gameOn && gameOpt('hideInfo'))
 const cardPos = computed(() => settings.info.pos)
+const coverOn = computed(() => infoOn.value && settings.info.coverOn && !(gameHideInfo.value && gameOpt('hideCover')))
+const titleOn = computed(() => infoOn.value && settings.info.titleOn)
+const artistOn = computed(() => infoOn.value && settings.info.artistOn)
+const metaOn = computed(
+  () => (titleOn.value || artistOn.value) && !(gameHideInfo.value && gameOpt('hideText')),
+)
+/** 兼容旧的"隐藏"语义：位置上仍然是 left/right/hidden 三态 */
 const cardCover = computed(() =>
-  gameHideInfo.value && gameOpt('hideCover') ? 'hidden' : settings.info.cover,
+  coverOn.value ? settings.info.coverSide : 'hidden',
 )
-const cardText = computed(() =>
-  gameHideInfo.value && gameOpt('hideText') ? 'hidden' : settings.info.text,
-)
+const cardText = computed(() => (metaOn.value ? settings.info.text : 'hidden'))
+/** 只剩歌名或只剩歌手时，那一行要独占整个信息栏的高度（不然会贴在最上面） */
+const metaSingle = computed(() => !(titleOn.value && artistOn.value))
 
 /* ------------------------------------------------------------ 媒体控件 */
 
@@ -343,19 +353,20 @@ const mediaBarOn = computed(
     (mediaParts.value.prev || mediaParts.value.toggle || mediaParts.value.next),
 )
 /**
- * 进度条是独立的第四个部件，但它挂在信息栏那一块上（顶/底、避让、跟随都按信息栏算）。
- * 关掉「显示歌词信息」时信息栏整条不在，进度条也不能自己留着 ——
- * 它是 `<MediaProgress>` 独立渲染的，不跟着 cardHead 走，所以这里显式带上 infoOn。
+ * 进度条是媒体控件的第四个部件，**不挂在「显示歌词信息」上**：
+ * 只开进度条（信息栏关掉）也要能显示 —— 它自己就是一条独立的东西。
  */
-const mediaProgressOn = computed(() => infoOn.value && mediaOn.value && mediaParts.value.bar)
+const mediaProgressOn = computed(() => mediaOn.value && mediaParts.value.bar)
 
+/**
+ * 信息栏这一条要不要渲染：歌词信息那三项有任何一个在，或者媒体控件有按钮，
+ * 都要占这一条。只开进度条时这条**不出现**，进度条自己按 barOrder 摆 ——
+ * 以前它跟着信息栏一起被 v-if 掉，位置还留着，顶部就是一块空白。
+ */
 const cardHead = computed(
   () =>
-    infoOn.value &&
-    (cardCover.value !== 'hidden' ||
-      cardText.value !== 'hidden' ||
-      mediaBarOn.value ||
-      mediaProgressOn.value),
+    (infoOn.value && (coverOn.value || metaOn.value)) ||
+    mediaBarOn.value,
 )
 
 /** hover 模式：只有鼠标停在词板上时控件才显形 */
@@ -574,7 +585,7 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
     <div
       ref="contentEl"
       class="content"
-      :class="{ 'card-mode': infoOn, 'media-hover': mediaHoverOnly }"
+      :class="{ 'card-mode': cardHead, 'media-hover': mediaHoverOnly }"
     >
       <div
         v-if="cardHead"
@@ -588,9 +599,14 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
           :class="{ 'has-img': !!runtime.trackCover }"
           :style="coverStyle"
         ></div>
-        <div v-if="cardText !== 'hidden'" class="meta" :style="metaStyle">
-          <div class="title">{{ runtime.trackTitle || '未在播放' }}</div>
-          <div class="artist">{{ runtime.trackArtist || '等待播放器' }}</div>
+        <div
+          v-if="metaOn"
+          class="meta"
+          :class="{ single: metaSingle }"
+          :style="metaStyle"
+        >
+          <div v-if="titleOn" class="title">{{ runtime.trackTitle || '未在播放' }}</div>
+          <div v-if="artistOn" class="artist">{{ runtime.trackArtist || '等待播放器' }}</div>
         </div>
         <MediaBar
           v-if="mediaBarOn"
@@ -752,6 +768,16 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
 .meta {
   min-width: 0;
   flex: 1;
+  /* 歌名 / 歌手两行在 46px 的信息栏里居中；只显示一项时要占满整行高度，
+     不能还挂在最上面（"高度独占一整行"） */
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.meta.single {
+  /* 只剩一行：垂直居中就是"独占整行"，行高也跟着撑开一点 */
+  line-height: 1.5;
 }
 
 /* 媒体按钮组：位置由 inline order/margin 决定，这里只管不被压缩 */
