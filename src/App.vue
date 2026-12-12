@@ -94,6 +94,7 @@ function pushTray(): void {
       align: t.align,
       scroll: t.scroll,
       anim: t.anim,
+      animDir: t.animDir,
     }).then(() => {
       // 样式下发表里带的是单色，封面取色时那一步会把颜色重置回单色 ——
       // 重新推一次"这一句真正要用的颜色"，顺序就有保证了

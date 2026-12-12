@@ -772,6 +772,7 @@ export function trayApply(cfg: {
   align: string
   scroll: string
   anim: string
+  animDir: string
 }) {
   return call<TrayPlacement | null>('tray_apply', { cfg })
 }

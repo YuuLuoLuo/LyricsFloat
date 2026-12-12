@@ -29,8 +29,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -63,6 +63,8 @@ pub struct Style {
     pub scroll: u8,
     /// 0 fade / 1 slide / 2 none
     pub anim: u8,
+    /// 滑动方向：0 上 / 1 下 / 2 左 / 3 右（`anim = 1` 时才有意义）
+    pub anim_dir: u8,
     /// 显示范围预览：画底色和边框
     pub debug: bool,
     /// 系统缩放（逻辑像素 → 物理像素）
@@ -79,6 +81,7 @@ impl Default for Style {
             align: 0,
             scroll: 0,
             anim: 0,
+            anim_dir: 0,
             debug: false,
             scale: 1.0,
         }
@@ -492,7 +495,6 @@ impl Renderer {
         let marquee = if f.style.scroll == 0 && tw > avail { tw - avail } else { 0.0 };
         let p = if f.style.anim == 2 { 1.0 } else { f.anim_p() };
         let animating = p < 1.0 && !f.prev.is_empty();
-
         let color = argb(f.style.color);
         if self.brush.is_none() {
             self.brush = unsafe { rt.CreateSolidColorBrush(&color as *const _, None).ok() };
@@ -547,16 +549,38 @@ impl Renderer {
 
             if !animating {
                 draw(&layout, start_x, 0.0, 1.0);
+            } else if f.style.anim == 0 {
+                // 淡入 = **依次**淡出旧的、再淡入新的。
+                //
+                // 原来两句同时画（旧的 1-p、新的 p），两层字在同一个位置叠着，
+                // 新的压在上面、旧的只剩尾巴露出来，看着就是"下一句先出来、
+                // 上一句半天不走"。文字不能这么交叉淡入，改成让开时间。
+                let old_a = (1.0 - p / 0.5).clamp(0.0, 1.0);
+                let new_a = ((p - 0.42) / 0.58).clamp(0.0, 1.0);
+                if old_a > 0.01 {
+                    if let Some((old_layout, _)) = self.make_layout(&f.style, &f.prev, h, font_px) {
+                        draw(&old_layout, start_x, 0.0, old_a);
+                        // 旧的先落地，新的再出现：两层不会同时在屏上抢位置
+                    }
+                }
+                if new_a > 0.01 {
+                    draw(&layout, start_x, 0.0, new_a);
+                }
             } else {
+                // 滑动：新的从方向的反面推进来，旧的往方向那一侧退出去，
+                // 两者位置不同、可以同时画（不会叠字）。
                 let hf = h as f32;
-                let (oy_new, oy_old) = match f.style.anim {
-                    1 => (hf * (1.0 - p), -hf * p),
-                    _ => (0.0, 0.0),
+                let wf = w as f32;
+                let (ox_new, oy_new, ox_old, oy_old) = match f.style.anim_dir {
+                    1 => (0.0, -hf * (1.0 - p), 0.0, hf * p),  // 向下：新从上面来
+                    2 => (wf * (1.0 - p), 0.0, -wf * p, 0.0),  // 向左：新从右边来
+                    3 => (-wf * (1.0 - p), 0.0, wf * p, 0.0),  // 向右：新从左边来
+                    _ => (0.0, hf * (1.0 - p), 0.0, -hf * p),  // 向上（默认）：新从下面来
                 };
                 if let Some((old_layout, _)) = self.make_layout(&f.style, &f.prev, h, font_px) {
-                    draw(&old_layout, start_x, oy_old, 1.0 - p);
+                    draw(&old_layout, start_x + ox_old, oy_old, 1.0 - p);
                 }
-                draw(&layout, start_x, oy_new, p);
+                draw(&layout, start_x + ox_new, oy_new, p);
             }
         }
 
@@ -777,7 +801,11 @@ fn request_draw() {
 }
 
 /// 改文本（前端每换一句调一次）。`key` 变了才播换句动画。
-pub fn set_text(text: String, key: u64) {
+///
+/// 返回"这一句是不是真的换了"：调用方要靠它决定要不要重新识别一次任务栏空档
+/// （图标增减、任务栏重排以后，位置得跟着变）。
+pub fn set_text(text: String, key: u64) -> bool {
+    let mut changed = false;
     if let Ok(mut g) = FRAME.lock() {
         let f = g.get_or_insert_with(Frame::default);
         if f.key != key {
@@ -786,11 +814,13 @@ pub fn set_text(text: String, key: u64) {
             }
             // 换句 = 换句动画的起点，也是横向滚动的起点（不然首次显示永远不滚）
             f.anim_at = Some(Instant::now());
+            changed = true;
         }
         f.text = text;
         f.key = key;
     }
     request_draw();
+    changed
 }
 
 /// 改样式
@@ -893,6 +923,13 @@ mod tests {
         Ok(())
     }
 
+    /// 先空跑一帧：第一次渲染要建 render target、DIB、加载字体（实测 300ms+），
+    /// 不预热的话后面按"动画开始时刻"算出来的进度会直接被推到底。
+    fn warm(r: &mut Renderer) {
+        let f = mk_frame("预热", 0, 2, false);
+        r.render(&f, f.w, f.h).expect("预热渲染");
+    }
+
     fn mk_frame(text: &str, align: u8, scroll: u8, debug: bool) -> Frame {
         let mut f = Frame::default();
         f.text = text.into();
@@ -914,6 +951,94 @@ mod tests {
         let n = (w * h) as usize;
         let px = unsafe { std::slice::from_raw_parts(ptr, n * 4) };
         (0..n).filter(|i| px[i * 4 + 3] > 40).count()
+    }
+
+    /// 最右侧有字的那一列（判断"这句到底占了多宽"）。
+    ///
+    /// 看的是 **alpha** 而不是 RGB：预乘 alpha 的像素在淡入淡出时
+    /// RGB 会跟着一起变小（alpha 0.4 的纯白存成 102,102,102），
+    /// 拿 RGB 判断会把"正在淡出"的字当成没画出来。
+    fn rightmost_ink(ptr: *const u8, w: i32, h: i32) -> i32 {
+        let px = unsafe { std::slice::from_raw_parts(ptr, (w * h) as usize * 4) };
+        for x in (0..w).rev() {
+            for y in 0..h {
+                let i = ((y * w + x) * 4) as usize;
+                if px[i + 3] > 40 {
+                    return x;
+                }
+            }
+        }
+        -1
+    }
+
+    /// 淡入必须是"旧句先走、新句再来"，不能两句叠在同一个位置一起淡。
+    ///
+    /// 这里旧句很短、新句很长：动画前半段画面上只该有那句短的，
+    /// 后半段只该有长的那句。交叉淡入时前半段就会看到长句，也就是用户报的
+    /// "下一句先出来、上一句才消失"。
+    #[test]
+    fn fade_is_sequential_not_crossfade() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let (w, h) = (420, 32);
+
+        // 前半段（p≈0.30）：新的长句还不该出现，只看得见旧的那两个字
+        let mut f = mk_frame("新的一句特别特别长的歌词内容在这里", 0, 2, false);
+        f.prev = "短".into();
+        f.anim_at = Some(Instant::now() - std::time::Duration::from_millis((ANIM_MS * 0.3) as u64));
+        r.render(&f, w, h).expect("渲染");
+        let right = rightmost_ink(r.dib_ptr, w, h);
+        assert!(right >= 0, "前半段什么都没画出来");
+        assert!(right < 80, "淡出阶段不该看见新句子（最右墨迹 {right}px）");
+        let _ = save_bmp("target/tray-test-fade-out.bmp", r.dib_ptr, w, h);
+
+        // 后半段（p≈0.85）：旧句已经走完，只剩新的长句
+        let mut f2 = mk_frame("新的一句特别特别长的歌词内容在这里", 0, 2, false);
+        f2.prev = "短".into();
+        f2.anim_at =
+            Some(Instant::now() - std::time::Duration::from_millis((ANIM_MS * 0.85) as u64));
+        r.render(&f2, w, h).expect("渲染");
+        let right2 = rightmost_ink(r.dib_ptr, w, h);
+        assert!(right2 > 200, "淡入阶段新句子没画出来（最右墨迹 {right2}px）");
+        let _ = save_bmp("target/tray-test-fade-in.bmp", r.dib_ptr, w, h);
+    }
+
+    /// 滑动方向：中段从"上半屏还是下半屏"就能看出新句是从哪边推进来的
+    #[test]
+    fn slide_directions_move_new_line() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let (w, h) = (420, 32);
+        // dir 0 = 向上（新句从下面来，中段在下半屏）；dir 1 = 向下（在上半屏）
+        for (dir, want_low) in [(0u8, true), (1u8, false)] {
+            // 旧句很短、放在左边，右半屏只会有新句，方便单独量它的位置
+            let mut f = mk_frame("这是一句要滑进来的很长很长的歌词内容，长到右半屏也有字", 0, 2, false);
+            f.prev = "短".into();
+            f.style.anim = 1;
+            f.style.anim_dir = dir;
+            f.anim_at = Some(Instant::now() - std::time::Duration::from_millis(ANIM_MS as u64 / 2));
+            r.render(&f, w, h).expect("渲染");
+            let px = unsafe { std::slice::from_raw_parts(r.dib_ptr, (w * h) as usize * 4) };
+            let (mut sum, mut n) = (0i64, 0i64);
+            for x in (w / 2)..(w / 2 + 80) {
+                for y in 0..h {
+                    let i = ((y * w + x) * 4) as usize;
+                    // 同样看 alpha：动画中段新句子的不透明度只有一半
+                    if px[i + 3] > 40 {
+                        sum += y as i64;
+                        n += 1;
+                    }
+                }
+            }
+            assert!(n > 20, "方向 {dir}：新句子没画出来");
+            let mid = sum / n;
+            if want_low {
+                assert!(mid > h as i64 / 2, "向上时新句子中段该在下半屏，实测 y={mid}");
+            } else {
+                assert!(mid < h as i64 / 2, "向下时新句子中段该在上半屏，实测 y={mid}");
+            }
+            let _ = save_bmp(&format!("target/tray-test-slide-{dir}.bmp"), r.dib_ptr, w, h);
+        }
     }
 
     #[test]

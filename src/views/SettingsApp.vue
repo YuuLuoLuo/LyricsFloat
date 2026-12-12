@@ -26,6 +26,7 @@ import { initPlayer, reapplyOffset } from '../core/player'
 import { exportSettingsFile, importSettingsFile, initSettingsFile } from '../core/persist'
 import { ABOUT } from '../core/about'
 import { lyricColors } from '../core/theme'
+import { trayColor, trayText } from '../core/trayLine'
 import type { LyricLine } from '../core/types'
 import type { GameApp, GameOverrides } from '../core/store'
 import type { PlayerInfo } from '../core/bridge'
@@ -170,12 +171,17 @@ const LOOK_TABS = [
 ] as const
 const lookTab = ref<(typeof LOOK_TABS)[number]['k']>('general')
 
-/** 任务栏歌词的二级页签：和词板样式同构，四个 */
+/**
+ * 任务栏歌词的二级页签：三个。
+ *
+ * 原来是 常规 / 文本 / 内容 / 避让 四个，其中"位置"和"对齐"分在两个页里，
+ * 调的时候要来回切 —— 现在把跟"摆哪儿、占多宽、字怎么排"有关的全收到「位置」，
+ * 「常规」只留真正属于常规的（屏幕、空闲隐藏、预览），其余归「文本」。
+ */
 const TRAY_TABS = [
   { k: 'general', label: '常规' },
-  { k: 'text', label: '文本' },
-  { k: 'content', label: '内容' },
-  { k: 'avoid', label: '避让' },
+  { k: 'place', label: '位置' },
+  { k: 'look', label: '文本' },
 ] as const
 const trayTab = ref<(typeof TRAY_TABS)[number]['k']>('general')
 
@@ -185,6 +191,20 @@ const TRAY_POS = [
   { k: 'center', label: '中' },
   { k: 'right', label: '右' },
 ] as const
+
+/** 滑动方向：上 = 新句从下面推上来 */
+const TRAY_DIRS = [
+  { k: 'up', label: '向上' },
+  { k: 'down', label: '向下' },
+  { k: 'left', label: '向左' },
+  { k: 'right', label: '向右' },
+] as const
+
+const DIR_LABEL: Record<string, string> = { up: '向上', down: '向下', left: '向左', right: '向右' }
+
+function labelOfPos(k: string): string {
+  return k === 'left' ? '左' : k === 'right' ? '右' : '中'
+}
 
 /**
  * 总开关关掉时把二级页签收回「常规」：
@@ -329,6 +349,66 @@ function setOverflow(mode: 'shrink' | 'wrap'): void {
  */
 /** 没在播放时预览用的示例文本：按当前样式排满三行，字体字号照样能看出来 */
 const PREVIEW_TEXT = '这是一行示例文本'
+
+/**
+ * 任务栏歌词预览。
+ *
+ * 只画"这一条摆在任务栏上是什么样"：位置用 position 决定、宽度按最大宽度
+ * 折算成预览条的百分比、字色/字号/对齐都照设置来 —— 这几项互相影响，
+ * 光看数字判断不了（尤其"居中 + 最大宽度"和"右侧 + 加宽"）。
+ */
+const trayPrevSlot = computed(() => {
+  const t = settings.tray
+  // 1920 逻辑像素当参考屏宽：最大宽度占屏宽的比例，落到预览条上就是宽度比例
+  const pct = Math.max(20, Math.min(94, Math.round((t.maxWidth / 1920) * 100)))
+  const margin =
+    t.position === 'left' ? '0 auto 0 0' : t.position === 'right' ? '0 0 0 auto' : '0 auto'
+  return { width: `${pct}%`, margin }
+})
+
+/** `#aarrggbb`（Rust 那套）→ CSS 认的 rgba() */
+function cssColor(hex: string): string {
+  const t = hex.trim().replace('#', '')
+  if (t.length === 8) {
+    const a = parseInt(t.slice(0, 2), 16) / 255
+    const r = parseInt(t.slice(2, 4), 16)
+    const g = parseInt(t.slice(4, 6), 16)
+    const b = parseInt(t.slice(6, 8), 16)
+    return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`
+  }
+  return hex
+}
+
+const trayPrevStyle = computed(() => {
+  const t = settings.tray
+  return {
+    fontFamily: `"${t.fontFamily}", "Microsoft YaHei UI", system-ui, sans-serif`,
+    fontSize: `${t.fontSize}px`,
+    fontWeight: String(t.fontWeight),
+    // 封面取色时直接用真画出来的那个颜色（含提亮和间奏淡化），不然预览会偏暗
+    color: t.colorMode === 'cover' ? cssColor(trayColor.value) : t.color,
+    textAlign: t.align,
+  }
+})
+
+const trayPrevText = computed(() => trayText.value || '这一句歌词会显示在这里')
+
+const trayPrevHint = computed(() => {
+  const t = settings.tray
+  const where = t.autoAvoid ? `自动避让 · 偏${labelOfPos(t.position)}` : `固定${labelOfPos(t.position)}`
+  const anim =
+    t.anim === 'fade'
+      ? '淡入'
+      : t.anim === 'slide'
+        ? `滑动（${DIR_LABEL[t.animDir]}）`
+        : '无动画'
+  return `宽度上限 ${t.maxWidth}px · ${where} · 文字${labelOfPos(t.align)} · ${anim}`
+})
+
+const trayPrevClock = computed(() => {
+  const d = new Date()
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+})
 
 const previewDoc = computed<{ lines: LyricLine[]; time: number } | null>(() => {
   const doc = runtime.doc
@@ -1836,7 +1916,7 @@ onBeforeUnmount(() => {
       </nav>
 
       <div class="body">
-        <!-- 预览只在「词板样式」页出现：其它页没有样式可调，占着位置反而干扰 -->
+        <!-- 预览只在要调样式的页面出现：其它页没有样式可调，占着位置反而干扰 -->
         <transition name="prev">
           <div
             v-if="tab === 'look' && settings.board.on"
@@ -1853,6 +1933,31 @@ onBeforeUnmount(() => {
               />
               <div v-else class="paper-empty">{{ runtime.notice || '等待播放器' }}</div>
             </div>
+          </div>
+        </transition>
+
+        <!-- 任务栏歌词：把"这一条摆在任务栏上是什么样"直接画出来。
+             设置项里"位置 / 宽度 / 对齐"三个是互相影响的，光看数字猜不出来。 -->
+        <transition name="prev">
+          <div
+            v-if="tab === 'tray' && settings.tray.on"
+            class="preview tbpv"
+            :style="{ '--ph': '110px' }"
+          >
+            <div class="tbprev">
+              <span class="tbico"></span>
+              <span class="tbico"></span>
+              <div
+                class="tbslot"
+                :class="{ dbg: settings.tray.debug }"
+                :style="trayPrevSlot"
+              >
+                <span class="tbtext" :style="trayPrevStyle">{{ trayPrevText }}</span>
+              </div>
+              <span class="tbico"></span>
+              <span class="tbclock">{{ trayPrevClock }}</span>
+            </div>
+            <p class="tbprev-hint">{{ trayPrevHint }}</p>
           </div>
         </transition>
 
@@ -3470,56 +3575,6 @@ onBeforeUnmount(() => {
                         </div>
                         <span class="val"></span>
                       </div>
-                      <div class="swrow single">
-                        <label class="switch">
-                          <span>自动避让任务栏图标</span>
-                          <input v-model="settings.tray.autoAvoid" type="checkbox" />
-                          <i></i>
-                        </label>
-                      </div>
-                      <div class="row">
-                        <span class="lbl">摆放位置</span>
-                        <div class="seg grow">
-                          <button
-                            v-for="p in TRAY_POS"
-                            :key="p.k"
-                            :class="{ on: settings.tray.position === p.k }"
-                            @click="settings.tray.position = p.k"
-                          >
-                            {{ p.label }}
-                          </button>
-                        </div>
-                        <span class="val"></span>
-                      </div>
-                      <div class="cols">
-                        <div class="row">
-                          <span class="lbl">最大宽度</span>
-                          <RangeNum
-                            v-model="settings.tray.maxWidth"
-                            :min="200"
-                            :max="800"
-                            :step="20"
-                            unit="px"
-                          />
-                        </div>
-                        <div class="row">
-                          <span class="lbl">水平微调</span>
-                          <RangeNum
-                            v-model="settings.tray.offsetX"
-                            :min="-200"
-                            :max="200"
-                            :step="2"
-                            unit="px"
-                          />
-                        </div>
-                      </div>
-                      <div class="swrow single">
-                        <label class="switch">
-                          <span>显示范围预览</span>
-                          <input v-model="settings.tray.debug" type="checkbox" />
-                          <i></i>
-                        </label>
-                      </div>
                       <div class="swrow">
                         <label class="switch">
                           <span>无播放时关闭</span>
@@ -3547,7 +3602,109 @@ onBeforeUnmount(() => {
                     </Collapse>
                   </template>
 
-                  <template v-else-if="trayTab === 'text'">
+                  <template v-else-if="trayTab === 'place'">
+                    <h3>摆放</h3>
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>自动避让任务栏图标</span>
+                        <input v-model="settings.tray.autoAvoid" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">摆放位置</span>
+                      <div class="seg grow">
+                        <button
+                          v-for="p in TRAY_POS"
+                          :key="p.k"
+                          :class="{ on: settings.tray.position === p.k }"
+                          @click="settings.tray.position = p.k"
+                        >
+                          {{ p.label }}
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">文本对齐</span>
+                      <div class="seg grow">
+                        <button
+                          v-for="p in TRAY_POS"
+                          :key="p.k"
+                          :class="{ on: settings.tray.align === p.k }"
+                          @click="settings.tray.align = p.k"
+                        >
+                          {{ p.label }}
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <p class="hint">
+                      避让开着时「摆放位置」是倾向：先在那一带附近找空档，实在没有才退回那一段。
+                    </p>
+
+                    <h3>尺寸</h3>
+                    <div class="cols">
+                      <div class="row">
+                        <span class="lbl">最大宽度</span>
+                        <RangeNum
+                          v-model="settings.tray.maxWidth"
+                          :min="200"
+                          :max="800"
+                          :step="20"
+                          unit="px"
+                        />
+                      </div>
+                      <div class="row">
+                        <span class="lbl">水平微调</span>
+                        <RangeNum
+                          v-model="settings.tray.offsetX"
+                          :min="-200"
+                          :max="200"
+                          :step="2"
+                          unit="px"
+                        />
+                      </div>
+                    </div>
+                    <div class="cols">
+                      <div class="row">
+                        <span class="lbl">左右留白</span>
+                        <RangeNum
+                          v-model="settings.tray.padX"
+                          :min="0"
+                          :max="80"
+                          :step="2"
+                          unit="px"
+                        />
+                      </div>
+                      <div class="row">
+                        <span class="lbl">最小宽度</span>
+                        <RangeNum
+                          v-model="settings.tray.minWidth"
+                          :min="60"
+                          :max="400"
+                          :step="10"
+                          unit="px"
+                        />
+                      </div>
+                    </div>
+                    <div class="row">
+                      <span class="lbl">重新识别</span>
+                      <div class="grow"></div>
+                      <button class="mini" @click="retryTray">立即识别一次</button>
+                    </div>
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>显示范围预览</span>
+                        <input v-model="settings.tray.debug" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <p class="hint">打开预览会给这一条垫上深色底，方便确认实际宽度和位置。</p>
+                  </template>
+
+                  <template v-else>
+                    <h3>字体</h3>
                     <div class="row">
                       <span class="lbl">字体</span>
                       <FontSelect
@@ -3578,8 +3735,10 @@ onBeforeUnmount(() => {
                         />
                       </div>
                     </div>
+
+                    <h3>颜色</h3>
                     <div class="row">
-                      <span class="lbl">颜色</span>
+                      <span class="lbl">字色</span>
                       <div class="seg grow">
                         <button
                           :class="{ on: settings.tray.colorMode === 'fixed' }"
@@ -3608,33 +3767,8 @@ onBeforeUnmount(() => {
                       </label>
                       <span class="val"></span>
                     </div>
-                    <div class="row">
-                      <span class="lbl">对齐</span>
-                      <div class="seg grow">
-                        <button
-                          :class="{ on: settings.tray.align === 'left' }"
-                          @click="settings.tray.align = 'left'"
-                        >
-                          左
-                        </button>
-                        <button
-                          :class="{ on: settings.tray.align === 'center' }"
-                          @click="settings.tray.align = 'center'"
-                        >
-                          中
-                        </button>
-                        <button
-                          :class="{ on: settings.tray.align === 'right' }"
-                          @click="settings.tray.align = 'right'"
-                        >
-                          右
-                        </button>
-                      </div>
-                      <span class="val"></span>
-                    </div>
-                  </template>
 
-                  <template v-else-if="trayTab === 'content'">
+                    <h3>内容</h3>
                     <div class="swrow three">
                       <label class="switch">
                         <span>歌名</span>
@@ -3652,6 +3786,26 @@ onBeforeUnmount(() => {
                         <i></i>
                       </label>
                     </div>
+                    <div class="row">
+                      <span class="lbl">没有歌词时</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.noLyric === 'hide' }"
+                          @click="settings.tray.noLyric = 'hide'"
+                        >
+                          隐藏
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.noLyric === 'title' }"
+                          @click="settings.tray.noLyric = 'title'"
+                        >
+                          只显示歌名
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+
+                    <h3>排版</h3>
                     <div class="row">
                       <span class="lbl">超长处理</span>
                       <div class="seg grow">
@@ -3700,54 +3854,23 @@ onBeforeUnmount(() => {
                       </div>
                       <span class="val"></span>
                     </div>
-                    <div class="row">
-                      <span class="lbl">没有歌词时</span>
-                      <div class="seg grow">
-                        <button
-                          :class="{ on: settings.tray.noLyric === 'hide' }"
-                          @click="settings.tray.noLyric = 'hide'"
-                        >
-                          隐藏
-                        </button>
-                        <button
-                          :class="{ on: settings.tray.noLyric === 'title' }"
-                          @click="settings.tray.noLyric = 'title'"
-                        >
-                          只显示歌名
-                        </button>
-                      </div>
-                      <span class="val"></span>
-                    </div>
-                  </template>
-
-                  <template v-else>
-                    <div class="cols">
+                    <Collapse :show="settings.tray.anim === 'slide'">
                       <div class="row">
-                        <span class="lbl">左右留白</span>
-                        <RangeNum
-                          v-model="settings.tray.padX"
-                          :min="0"
-                          :max="80"
-                          :step="2"
-                          unit="px"
-                        />
+                        <span class="lbl">滑动方向</span>
+                        <div class="seg grow">
+                          <button
+                            v-for="d in TRAY_DIRS"
+                            :key="d.k"
+                            :class="{ on: settings.tray.animDir === d.k }"
+                            @click="settings.tray.animDir = d.k"
+                          >
+                            {{ d.label }}
+                          </button>
+                        </div>
+                        <span class="val"></span>
                       </div>
-                      <div class="row">
-                        <span class="lbl">最小宽度</span>
-                        <RangeNum
-                          v-model="settings.tray.minWidth"
-                          :min="60"
-                          :max="400"
-                          :step="10"
-                          unit="px"
-                        />
-                      </div>
-                    </div>
-                    <div class="row">
-                      <span class="lbl">重新识别</span>
-                      <div class="grow"></div>
-                      <button class="mini" @click="retryTray">立即识别一次</button>
-                    </div>
+                      <p class="hint">「向上」= 新的一句从下面推上来。</p>
+                    </Collapse>
                   </template>
                 </div>
               </transition>
@@ -4947,6 +5070,72 @@ section > h3:first-child {
 
 .mono {
   font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------- 任务栏歌词预览
+   一条画出来的假任务栏：左边两个图标位、右边时钟，中间就是歌词该待的地方。
+   "位置 + 最大宽度 + 对齐"三项互相牵制，只有画出来才知道摆成什么样。 */
+.tbpv {
+  padding: 14px 22px 12px;
+}
+
+.tbprev {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 46px;
+  padding: 0 10px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: linear-gradient(#2c3138, #22262c);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.07),
+    0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+.tbico {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.tbslot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 5px;
+}
+
+/* 「显示范围预览」打开时垫底色 + 一圈描边，跟真实窗口一个样子 */
+.tbslot.dbg {
+  background: rgba(0, 0, 0, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(127, 212, 255, 0.35);
+}
+
+.tbtext {
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+}
+
+.tbclock {
+  flex: none;
+  margin-left: 4px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.6);
+  font-variant-numeric: tabular-nums;
+}
+
+.tbprev-hint {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.36);
 }
 
 /* 色块本身就是原生 color input：点它直接弹系统调色板 */

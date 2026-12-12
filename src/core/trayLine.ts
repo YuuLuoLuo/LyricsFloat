@@ -66,13 +66,17 @@ export const trayText = computed(() => {
   const d = runtime.doc
   const i = trayIdx.value
   const line = d && i >= 0 && i < d.lines.length ? d.lines[i].text.trim() : ''
+  const t = settings.tray
+  // 这一句没有词（还没唱到第一句 / 间奏空行 / 整首没词）时，**只看「没有歌词时」**：
+  // 以前会把「歌名」开关拼进来，于是选了「隐藏」照样显示歌名，等于这一项没作用。
+  if (t.showLyric && !line) {
+    return t.noLyric === 'title' ? runtime.trackTitle || '' : ''
+  }
   const parts: string[] = []
-  if (settings.tray.showTitle && runtime.trackTitle) parts.push(runtime.trackTitle)
-  if (settings.tray.showArtist && runtime.trackArtist) parts.push(runtime.trackArtist)
-  if (settings.tray.showLyric && line) parts.push(line)
-  if (parts.length) return parts.join('  ·  ')
-  if (settings.tray.noLyric === 'title') return runtime.trackTitle || ''
-  return ''
+  if (t.showTitle && runtime.trackTitle) parts.push(runtime.trackTitle)
+  if (t.showArtist && runtime.trackArtist) parts.push(runtime.trackArtist)
+  if (t.showLyric && line) parts.push(line)
+  return parts.join('  ·  ')
 })
 
 /**

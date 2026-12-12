@@ -55,6 +55,13 @@ pub struct TrayCfg {
     pub scroll: String,
     /// fade / slide / none
     pub anim: String,
+    /// 滑动方向：up / down / left / right（anim = slide 时才有意义）
+    #[serde(default = "default_anim_dir")]
+    pub anim_dir: String,
+}
+
+fn default_anim_dir() -> String {
+    "up".into()
 }
 
 impl Default for TrayCfg {
@@ -79,6 +86,7 @@ impl Default for TrayCfg {
             align: "left".into(),
             scroll: "scroll".into(),
             anim: "fade".into(),
+            anim_dir: default_anim_dir(),
         }
     }
 }
@@ -118,6 +126,32 @@ static PAUSE_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 static LAST_GAP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 上一次真正落地的矩形，用来判断"位置有没有变"，避免每句都刷日志
 static LAST_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+/// 上一次算位置时看到的任务栏矩形（物理像素 left/top/right/bottom）。
+/// 任务栏被挪位置 / 改缩放 / 换边以后，这个值就变了 —— 守护线程据此立刻重摆。
+static LAST_TB: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+/// 任务栏矩形的当前值（读不到返回 None）
+#[cfg(windows)]
+fn taskbar_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+    use windows::core::w;
+
+    unsafe {
+        let hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+}
+
+/// 任务栏相对上一次摆放有没有变过（读不到就当没变，别乱动）
+#[cfg(windows)]
+fn taskbar_moved() -> bool {
+    let Some(now) = taskbar_rect() else { return false };
+    let g = LAST_TB.lock().unwrap_or_else(|e| e.into_inner());
+    g.map(|o| o != now).unwrap_or(false)
+}
 
 /// 任务栏按钮的 UI Automation 控件类型 ID（UIA_ButtonControlTypeId / SplitButton）
 const UIA_BUTTON: i32 = 50000;
@@ -242,14 +276,20 @@ pub async fn tray_reposition(app: tauri::AppHandle) -> Result<Option<TrayPlaceme
 /// `color` 是这一句最终要用的颜色（`#rrggbb` 或 `#aarrggbb`），
 /// 封面取色 / 间奏淡化都在前端算完再传，Rust 不再二次推断。
 #[tauri::command]
-pub fn tray_line(text: String, key: u64, color: String) {
+pub async fn tray_line(app: tauri::AppHandle, text: String, key: u64, color: String) {
     if !tray_native::alive() {
         return;
     }
     if !color.trim().is_empty() {
         tray_native::set_color(parse_hex_color(&color));
     }
-    tray_native::set_text(text, key);
+    let changed = tray_native::set_text(text, key);
+    // 换句顺手重算一次位置：任务栏上的图标是会变的（开新程序、图标重排、
+    // 通知区冒出来），只在"改设置"时算一次的话，避让就会一直按老空档摆 ——
+    // 看着就是"切换句子时自动避让不生效，压在图标上"。
+    if changed && is_running() {
+        let _ = place(&app).await;
+    }
 }
 
 /// 没有窗口就按需创建一个 —— 不开这个功能时连窗口都不建，内存占用为零。
@@ -282,6 +322,12 @@ fn style_of(c: &TrayCfg, scale: f32) -> tray_native::Style {
         anim: match c.anim.as_str() {
             "slide" => 1,
             "none" => 2,
+            _ => 0,
+        },
+        anim_dir: match c.anim_dir.as_str() {
+            "down" => 1,
+            "left" => 2,
+            "right" => 3,
             _ => 0,
         },
         debug: c.debug,
@@ -317,13 +363,16 @@ fn start_keeper(app: tauri::AppHandle) {
         return;
     }
     std::thread::spawn(move || {
+        let mut tick: u32 = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(600));
+            tick = tick.wrapping_add(1);
             if !tray_native::alive() {
                 // 窗口没了：explorer 重启会把任务栏连同子窗口一起销毁。
-                // 该显示的话就重建一个，挂到新的任务栏上。
-                if is_running() {
-                    let _ = ensure_window(&app);
+                // 该显示的话就重建一个，挂到新的任务栏上 —— 新任务栏的位置/图标
+                // 全都变了，所以重建完必须重新摆一次，不能沿用老坐标。
+                if is_running() && ensure_window(&app).is_ok() {
+                    let _ = place_blocking(&app);
                 }
                 continue;
             }
@@ -356,6 +405,13 @@ fn start_keeper(app: tauri::AppHandle) {
             if HELD.swap(false, Ordering::Relaxed) {
                 let _ = place_blocking(&app);
                 continue;
+            }
+
+            // 任务栏自己会变：换屏 / 改缩放 / 任务栏换边，`Shell_TrayWnd` 的矩形就变了；
+            // 图标增减、通知区弹出则只有 UIA 才知道。前者 3 秒内跟一次，后者最多滞后
+            // 30 秒（换句时还会立刻重算，那是更常见的时机）。
+            if is_running() && (tick % 50 == 0 || (tick % 5 == 0 && taskbar_moved())) {
+                let _ = place_blocking(&app);
             }
         }
     });
@@ -415,6 +471,10 @@ fn place_blocking(_app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Stri
     if tb_w <= 0 || tb_h <= 0 {
         return Ok(None);
     }
+    // 记下这次看到的任务栏矩形：守护线程拿它比对"任务栏是不是自己动了"
+    if let Ok(mut g) = LAST_TB.lock() {
+        *g = Some((tb.left, tb.top, tb.right, tb.bottom));
+    }
     // 自动隐藏把任务栏收到屏幕外时，高度会变得很小
     let auto_hidden = tb_h < 8 || tb.top < -8;
     if auto_hidden {
@@ -446,7 +506,12 @@ fn place_blocking(_app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Stri
         // 空档从**整条任务栏**里找，再挑靠近目标区域的那一块。
         // 只在区域里找的话，区域边界会把连着的空白切断：右侧时窗口右边被时钟挡、
         // 左边被区域边界挡住，宽度永远长不上去（表现就是"加最大宽度把右边砍掉了"）。
-        pick_gap(tb, pad, &c.position, min_w)
+        match pick_gap(tb, pad, &c.position, min_w) {
+            GapPick::Fresh(a, b) => (a, b, false),
+            GapPick::Zone => (zone_start, zone_end, true),
+            // 这一拍读不到任务栏上的东西（刚重建 / 正在重排）：位置原地不动
+            GapPick::Keep => return Ok(None),
+        }
     } else {
         (zone_start, zone_end, false)
     };
@@ -583,25 +648,44 @@ fn place_blocking(_app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Stri
     Err("仅支持 Windows".into())
 }
 
-/// 自动避让：从整条任务栏的空档里挑一块，位置由「左 / 中 / 右」决定。
+/// 自动避让这一拍算出什么。
 ///
-/// 优先用这次 UIA 算出来的；没有合法空档时退上一次的；再不行退整条可用宽度
-/// （标记为降级：调用方会按区域摆，不再假装在避让）。
-/// 返回 (起, 止, 是否降级)。
+/// 三态分清楚是有必要的：以前"UIA 什么都没读到"和"读到了但没有够宽的空档"
+/// 都退到同一个地方，结果任务栏刚更新（explorer 重建、图标还在长）的那几拍
+/// 会把窗口摆到图标上 —— 用户看到的就是"避让不生效"。
+#[cfg(windows)]
+enum GapPick {
+    /// 找到一块现在就能用的空档
+    Fresh(i32, i32),
+    /// 读到了图标，但没有一块够宽的空档 —— 退到固定区域（老行为）
+    Zone,
+    /// 这一拍读不到有效信息 —— 保持原位，什么都别改
+    Keep,
+}
+
 #[cfg(windows)]
 fn pick_gap(
     tb: windows::Win32::Foundation::RECT,
     pad: i32,
     position: &str,
     min_w: i32,
-) -> (i32, i32, bool) {
+) -> GapPick {
     let left = tb.left + pad;
     let right = tb.right - pad;
     let mid = (left + right) / 2;
-    let gaps: Vec<(i32, i32)> = space_gaps(tb, pad)
-        .into_iter()
-        .filter(|(a, b)| b - a >= min_w)
-        .collect();
+
+    let mut all = space_gaps(tb, pad);
+    if all.is_empty() {
+        // 任务栏刚更新完的那几拍，UIA 常常一个元素都读不到；停一下再试一次。
+        // 仍然读不到就认定"这一拍没有信息"，宁可不动，也不要按老坐标硬塞。
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        all = space_gaps(tb, pad);
+    }
+    if all.is_empty() {
+        return GapPick::Keep;
+    }
+
+    let gaps: Vec<(i32, i32)> = all.into_iter().filter(|(a, b)| b - a >= min_w).collect();
     let picked = match position {
         "left" => gaps.iter().min_by_key(|(a, _)| *a).copied(),
         "right" => gaps.iter().max_by_key(|(_, b)| *b).copied(),
@@ -610,18 +694,19 @@ fn pick_gap(
             .min_by_key(|(a, b)| (((a + b) / 2) - mid).abs())
             .copied(),
     };
-    if let Some((a, b)) = picked {
-        if let Ok(mut g) = LAST_GAP.lock() {
-            *g = Some((a, b));
+    match picked {
+        Some((a, b)) => {
+            if let Ok(mut g) = LAST_GAP.lock() {
+                *g = Some((a, b));
+            }
+            GapPick::Fresh(a, b)
         }
-        return (a, b, false);
+        // 图标铺满了：上一次那块还能用就原地不动，否则按区域摆
+        None => match last_gap() {
+            Some((a, b)) if a >= left && b <= right && b - a >= min_w => GapPick::Keep,
+            _ => GapPick::Zone,
+        },
     }
-    if let Some((a, b)) = last_gap() {
-        if a >= left && b <= right && b - a >= min_w {
-            return (a, b, true);
-        }
-    }
-    (left, right, true)
 }
 
 fn last_gap() -> Option<(i32, i32)> {

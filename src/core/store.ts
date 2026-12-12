@@ -229,6 +229,8 @@ export interface AppSettings {
     scroll: 'scroll' | 'ellipsis' | 'shrink'
     /** 换句动画 */
     anim: 'fade' | 'slide' | 'none'
+    /** 滑动方向：up 向上（新句从下面进来）/ down / left / right */
+    animDir: 'up' | 'down' | 'left' | 'right'
     /** 没有歌词时 */
     noLyric: 'hide' | 'title'
     /** 左右留白（避开任务栏两端） */
@@ -430,6 +432,7 @@ export const DEFAULTS: AppSettings = {
     align: 'left',
     scroll: 'scroll',
     anim: 'fade',
+    animDir: 'up',
     noLyric: 'title',
     padX: 12,
     minWidth: 160,
@@ -725,6 +728,7 @@ function tame(s: AppSettings): AppSettings {
   if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'
   if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
   if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'
+  if (!['up', 'down', 'left', 'right'].includes(tr.animDir)) tr.animDir = 'up'
   if (tr.noLyric !== 'hide') tr.noLyric = 'title'
   if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'
   // 两张表都比上限长（老版本没上限、或用户调小了上限）就丢最早写进来的那几条。
