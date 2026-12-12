@@ -20,6 +20,7 @@ mod settings_io;
 mod startup;
 mod tray;
 mod tray_lyrics;
+mod tray_native;
 mod updater;
 mod viz;
 mod window;
@@ -148,6 +149,7 @@ pub fn run() {
             viz::viz_configure,
             tray_lyrics::tray_apply,
             tray_lyrics::tray_reposition,
+            tray_lyrics::tray_line,
             player::set_player_pin,
             fonts::list_fonts,
             settings_io::settings_path_cmd,

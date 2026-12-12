@@ -1,6 +1,6 @@
 [package]
 name = "lyricsfloat"
-version = "26.12.22"
+version = "26.12.23"
 description = "LyricsFloat — 桌面悬浮歌词：全透明、鼠标穿透、悬停显形"
 license = "MIT"
 authors = ["羽洛洛 (YuLuo)"]
@@ -29,6 +29,9 @@ windows = { version = "0.58", features = [
     "Win32_UI_HiDpi",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_UI_Accessibility",
     "Win32_UI_Shell",
@@ -45,6 +48,7 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Media_Control",
     "Foundation",
+    "Foundation_Numerics",
     "Foundation_Collections",
     "Storage_Streams",
 ] }

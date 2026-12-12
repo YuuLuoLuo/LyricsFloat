@@ -12,9 +12,10 @@
 //! 前台窗口是否盖住了所在显示器的整块画面，不依赖用户有没有在游戏模式里标记它。
 
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+use crate::tray_native;
 
 /// 前端下发的任务栏歌词配置。样式相关的（字体颜色）留在前端，这里只管几何。
 #[derive(Clone, Debug, Deserialize)]
@@ -42,6 +43,18 @@ pub struct TrayCfg {
     pub pause_hide: bool,
     /// 暂停后多久隐藏（毫秒）
     pub pause_delay_ms: f64,
+    // ---- 样式（自绘窗口要自己排字，全部下发给渲染层）----
+    pub font_family: String,
+    pub font_size: f64,
+    pub font_weight: i32,
+    /// #rrggbb
+    pub color: String,
+    /// left / center / right
+    pub align: String,
+    /// scroll / ellipsis / shrink
+    pub scroll: String,
+    /// fade / slide / none
+    pub anim: String,
 }
 
 impl Default for TrayCfg {
@@ -59,6 +72,13 @@ impl Default for TrayCfg {
             hide_idle: true,
             pause_hide: false,
             pause_delay_ms: 3000.0,
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 13.0,
+            font_weight: 500,
+            color: "#ffffff".into(),
+            align: "left".into(),
+            scroll: "scroll".into(),
+            anim: "fade".into(),
         }
     }
 }
@@ -173,27 +193,24 @@ fn hold_reason() -> Option<&'static str> {
     playback_gate()
 }
 
-/// 前端的设置变化都会走到这里：开关、宽度、位置模式。
+/// 前端的设置变化都会走到这里：开关、宽度、位置模式、样式。
 #[tauri::command]
 pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<TrayPlacement>, String> {
     let on = cfg.enabled;
-    // 开着「无播放时关闭」又没有在播：连窗口都不建，省那 ~50MB
+    // 开着「无播放时关闭」又没有在播：连窗口都不建，省那几 MB
     let idle_skip = !cfg.debug && cfg.hide_idle && crate::player::now_playing().is_none();
+    let style = style_of(&cfg, 1.0);
     if let Ok(mut g) = CFG.lock() {
         *g = Some(cfg);
     }
-    if !on {
+    if !on || idle_skip {
         RUNNING.store(false, Ordering::Relaxed);
-        if let Some(w) = app.get_webview_window("tray") {
-            let _ = w.hide();
+        if idle_skip && on {
+            HELD.store(true, Ordering::Relaxed);
         }
-        return Ok(None);
-    }
-    if idle_skip {
-        RUNNING.store(false, Ordering::Relaxed);
-        HELD.store(true, Ordering::Relaxed);
-        if let Some(w) = app.get_webview_window("tray") {
-            let _ = w.hide();
+        tray_native::set_visible(false);
+        if !on {
+            return Ok(None);
         }
         return Ok(Some(TrayPlacement {
             x: 0,
@@ -205,6 +222,7 @@ pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<Tr
         }));
     }
     ensure_window(&app)?;
+    tray_native::set_style(style);
     let place = place(&app).await?;
     Ok(place)
 }
@@ -218,53 +236,67 @@ pub async fn tray_reposition(app: tauri::AppHandle) -> Result<Option<TrayPlaceme
     place(&app).await
 }
 
-/// 没有窗口就按需创建一个 —— 不开这个功能时连 WebView2 都不建，内存占用为零。
-fn ensure_window(app: &tauri::AppHandle) -> Result<(), String> {
-    if app.get_webview_window("tray").is_some() {
-        return Ok(());
+/// 前端把「当前这一句」推过来。
+///
+/// 文本由前端算（它已经有时钟、有歌词文档、有封面取色），这里只负责画。
+/// `color` 是这一句最终要用的颜色（`#rrggbb` 或 `#aarrggbb`），
+/// 封面取色 / 间奏淡化都在前端算完再传，Rust 不再二次推断。
+#[tauri::command]
+pub fn tray_line(text: String, key: u64, color: String) {
+    if !tray_native::alive() {
+        return;
     }
-    use tauri::{WebviewUrl, WebviewWindowBuilder};
-    let win = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("index.html".into()))
-        .title("LyricsFloat 任务栏歌词")
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .focused(false)
-        .resizable(false)
-        .visible(false)
-        .inner_size(480.0, 40.0)
-        .build()
-        .map_err(|e| format!("创建任务栏歌词窗口失败：{e}"))?;
+    if !color.trim().is_empty() {
+        tray_native::set_color(parse_hex_color(&color));
+    }
+    tray_native::set_text(text, key);
+}
 
-    // 不抢焦点、点击穿透：任务栏那块地方本该留给用户的图标
-    //
-    // 这几步必须**在主线程**做：`SetWindowSubclass` 只能在窗口所属线程装，
-    // 从异步命令的工作线程调用会直接失败（返回 FALSE、我们又把结果吞了），
-    // 于是 WM_NCCALCSIZE 没人接管，DWM 照旧在窗口顶部画那条白底标题栏。
-    let w2 = win.clone();
-    let _ = app.run_on_main_thread(move || {
-        #[cfg(windows)]
-        {
-            crate::window::effects::set_click_through(&w2, true);
-            // 先设置顶（tao 会整份重写样式位，把摘掉的 WS_CAPTION 又写回去）
-            let _ = w2.set_always_on_top(true);
-            crate::window::effects::strip_caption(&w2, false);
-            let ok = crate::window::effects::subclass_frameless(&w2);
-            crate::window::effects::dwm_frameless(&w2);
-            crate::logbuf::info(&format!(
-                "任务栏歌词：窗口样式已清理（无边框子类={}）",
-                if ok { "装上" } else { "失败" }
-            ));
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = &w2;
-        }
-    });
-    start_keeper(app.clone());
+/// 没有窗口就按需创建一个 —— 不开这个功能时连窗口都不建，内存占用为零。
+///
+/// 窗口是原生 `Shell_TrayWnd` 子窗口（见 `tray_native`），不是 WebView2：
+/// 子窗口天生跟着任务栏走，不用抢置顶、不用自己判全屏，也省掉一整个渲染进程。
+fn ensure_window(_app: &tauri::AppHandle) -> Result<(), String> {
+    tray_native::ensure()?;
+    start_keeper(_app.clone());
     Ok(())
+}
+
+/// 把设置里的样式部分翻成绘制层要的东西
+fn style_of(c: &TrayCfg, scale: f32) -> tray_native::Style {
+    tray_native::Style {
+        font_family: c.font_family.clone(),
+        font_size: c.font_size,
+        font_weight: c.font_weight,
+        color: parse_hex_color(&c.color),
+        align: match c.align.as_str() {
+            "center" => 1,
+            "right" => 2,
+            _ => 0,
+        },
+        scroll: match c.scroll.as_str() {
+            "ellipsis" => 1,
+            "shrink" => 2,
+            _ => 0,
+        },
+        anim: match c.anim.as_str() {
+            "slide" => 1,
+            "none" => 2,
+            _ => 0,
+        },
+        debug: c.debug,
+        scale,
+    }
+}
+
+/// `#rrggbb` / `#aarrggbb` → 0xAARRGGBB，认不出来就当白色
+fn parse_hex_color(s: &str) -> u32 {
+    let t = s.trim().trim_start_matches('#');
+    match t.len() {
+        6 => u32::from_str_radix(t, 16).map(|v| 0xFF00_0000 | v).unwrap_or(0xFFFF_FFFF),
+        8 => u32::from_str_radix(t, 16).unwrap_or(0xFFFF_FFFF),
+        _ => 0xFFFF_FFFF,
+    }
 }
 
 /// 置顶守护。
@@ -273,114 +305,60 @@ fn ensure_window(app: &tauri::AppHandle) -> Result<(), String> {
 /// 前面，歌词立刻沉下去（透过亚克力只能看到一层模糊的字）。被压到后面的窗口还会
 /// 被 WebView2 判定为"被遮挡"，页面里的定时器跟着停 —— 连歌词都不再走。
 ///
-/// 所以每 0.6 秒重贴一次置顶。只在歌词窗口正显示时贴；开始菜单/通知中心/任务视图
-/// 这些系统浮层在前台时让开，否则歌词会盖在开始菜单上面。
+/// 状态守护。
+///
+/// 变成任务栏的子窗口以后，「点任务栏会沉下去」「无边框全屏不隐藏」这两个顽疾
+/// 由系统解决了 —— z-order 跟父窗口走，全屏程序盖住任务栏时子窗口一起被盖住。
+/// 所以这里不再抢置顶，只留两件事：
+/// - 全屏 / 播放状态门控（这些是**产品决定**，系统不会替我们做）；
+/// - 条件消失以后把窗口自己摆回来。
 fn start_keeper(app: tauri::AppHandle) {
     if KEEPER.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
-        let mut tick: u32 = 0;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            tick = tick.wrapping_add(1);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            if !tray_native::alive() {
+                // 窗口没了：explorer 重启会把任务栏连同子窗口一起销毁。
+                // 该显示的话就重建一个，挂到新的任务栏上。
+                if is_running() {
+                    let _ = ensure_window(&app);
+                }
+                continue;
+            }
 
-            // 全屏门控：每 ~600ms 看一眼，不依赖"换句"这个时机。
-            // 换句才判一次的话，全屏游戏刚开始的那几秒歌词还挂在那儿（用户实测）。
-            if tick % 4 == 0 {
-                let blocked = screen_blocked();
-                if blocked {
-                    if is_running() {
-                        if let Some(w) = app.get_webview_window("tray") {
-                            let _ = hide(&w, "hidden", "全屏程序在前台");
-                        }
-                        RUNNING.store(false, Ordering::Relaxed);
-                        GATED.store(true, Ordering::Relaxed);
-                    }
-                    continue;
+            // 全屏程序在前台：藏起来。退出后自己回来。
+            if screen_blocked() {
+                if is_running() {
+                    tray_native::set_visible(false);
+                    RUNNING.store(false, Ordering::Relaxed);
+                    GATED.store(true, Ordering::Relaxed);
+                    log_once("任务栏歌词：隐藏（全屏程序在前台）");
                 }
-                if GATED.swap(false, Ordering::Relaxed) {
-                    // 全屏程序退出了：原地重新摆一次，把它放回来
-                    let _ = place_blocking(&app);
-                    continue;
-                }
+                continue;
+            }
+            if GATED.swap(false, Ordering::Relaxed) {
+                let _ = place_blocking(&app);
+                continue;
+            }
 
-                // 播放状态 / 游戏要求关掉：每 600ms 看一眼，藏起来以后也能自己回来
-                if let Some(reason) = hold_reason() {
-                    if is_running() {
-                        if let Some(w) = app.get_webview_window("tray") {
-                            let _ = hide(&w, "hidden", reason);
-                        }
-                        RUNNING.store(false, Ordering::Relaxed);
-                    }
-                    HELD.store(true, Ordering::Relaxed);
-                    continue;
+            // 播放状态 / 游戏要求关掉
+            if let Some(reason) = hold_reason() {
+                if is_running() {
+                    tray_native::set_visible(false);
+                    RUNNING.store(false, Ordering::Relaxed);
+                    log_once(&format!("任务栏歌词：隐藏（{reason}）"));
                 }
-                if HELD.swap(false, Ordering::Relaxed) {
-                    let _ = place_blocking(&app);
-                    continue;
-                }
-            }
-            if !is_running() {
+                HELD.store(true, Ordering::Relaxed);
                 continue;
             }
-            let class = foreground_class();
-            // 开始菜单/搜索/通知中心/任务视图在前台时让开，盖上去很难看
-            if is_shell_overlay(&class) {
+            if HELD.swap(false, Ordering::Relaxed) {
+                let _ = place_blocking(&app);
                 continue;
-            }
-            tick = tick.wrapping_add(1);
-            // 前台是任务栏时每 150ms 贴一次：用户点任务栏的瞬间就抢回来，不会先消失半秒；
-            // 其余时候 1.2 秒一次就够，别每拍都动 z-order
-            let hot = is_taskbar(&class);
-            if !(hot || tick % 8 == 0) {
-                continue;
-            }
-            if let Some(w) = app.get_webview_window("tray") {
-                #[cfg(windows)]
-                crate::window::effects::topmost_only(&w);
-                #[cfg(not(windows))]
-                let _ = &w;
             }
         }
     });
-}
-
-/// 前台窗口的类名
-#[cfg(windows)]
-fn foreground_class() -> String {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return String::new();
-        }
-        let mut buf = [0u16; 128];
-        let n = GetClassNameW(fg, &mut buf);
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-}
-
-#[cfg(not(windows))]
-fn foreground_class() -> String {
-    String::new()
-}
-
-/// 系统浮层（开始菜单 / 搜索 / 通知中心 / 任务视图 / 小组件）
-fn is_shell_overlay(class: &str) -> bool {
-    matches!(
-        class,
-        "Windows.UI.Core.CoreWindow"
-            | "XamlExplorerHostIslandWindow"
-            | "MultitaskingViewFrame"
-            | "TopLevelWindowForOverflowXamlIsland"
-            | "ForegroundStaging"
-    )
-}
-
-/// 任务栏本体
-fn is_taskbar(class: &str) -> bool {
-    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
 /// 算位置、移动窗口、显示。整个流程都在阻塞线程里跑（UIA 可能几十毫秒）。
@@ -393,19 +371,19 @@ async fn place(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, String> 
 }
 
 #[cfg(windows)]
-fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, String> {
+fn place_blocking(_app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, String> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
     use windows::core::w;
 
-    let Some(win) = app.get_webview_window("tray") else {
+    if !tray_native::alive() {
         return Ok(None);
-    };
+    }
     let c = cfg();
 
     // 播放状态门控先判：没在播 / 暂停超时就别去跑 UIA 算位置了
     if let Some(reason) = playback_gate() {
-        return hide(&win, "hidden", reason);
+        return hide("hidden", reason);
     }
 
     // 任务栏矩形（物理像素）
@@ -423,13 +401,13 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     // 注意这里**不再**是"只要是标记过的游戏就关" —— 那一条改成设置了，
     // 默认不关（无边框游戏里歌词还留着，全屏游戏由下面几条兜住）。
     if crate::game::game_hides_tray() {
-        return hide(&win, "hidden", "前台是要求关闭任务栏歌词的程序");
+        return hide("hidden", "前台是要求关闭任务栏歌词的程序");
     }
     if taskbar_covered() {
-        return hide(&win, "hidden", "任务栏被全屏窗口盖住");
+        return hide("hidden", "任务栏被全屏窗口盖住");
     }
     if foreground_covers_screen() {
-        return hide(&win, "hidden", "前台窗口铺满整屏（全屏程序）");
+        return hide("hidden", "前台窗口铺满整屏（全屏程序）");
     }
 
     let tb_w = tb.right - tb.left;
@@ -440,12 +418,16 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     // 自动隐藏把任务栏收到屏幕外时，高度会变得很小
     let auto_hidden = tb_h < 8 || tb.top < -8;
     if auto_hidden {
-        return hide(&win, "hidden", "任务栏自动隐藏");
+        return hide("hidden", "任务栏自动隐藏");
     }
 
-    // 设置里是逻辑像素，SetWindowPos 要物理像素 —— 按窗口所在屏的缩放比换算，
+    // 设置里是逻辑像素，绘图层要物理像素 —— 按任务栏所在屏的缩放比换算，
     // 否则 125% / 150% 缩放下"最大宽度"会明显偏小。
-    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let scale = unsafe {
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        (if dpi == 0 { 96 } else { dpi }) as f64 / 96.0
+    }
+    .max(0.5);
     let pad = (c.pad.max(0.0) * scale).round() as i32;
     let min_w = (c.min_width.max(60.0) * scale).round() as i32;
     let max_w = (c.max_width.clamp(120.0, 1600.0) * scale).round() as i32;
@@ -488,7 +470,7 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     }
     if anchor_len < 60 {
         crate::logbuf::info(&format!("任务栏歌词：任务栏只有 {anchor_len}px 宽，这一句不显示"));
-        return hide(&win, "hidden", "任务栏太窄");
+        return hide("hidden", "任务栏太窄");
     }
     // 宽度 = min(最大宽度, 这一段真正给得出的宽度)。命中空档时绝不超过空档，
     // 超过了就压图标；空档太窄时上面已经退到整块区域了。
@@ -507,7 +489,7 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
     let y = (tb.top + (tb_h - height) / 2 + off_y).clamp(tb.top, (tb.bottom - height).max(tb.top));
 
     // 尺寸/位置对齐到整逻辑像素：150% 缩放下 355px 物理 = 236.67 逻辑像素，
-    // WebView2 按 1.5 倍渲染时那条 1px 边框就会一边 1px 一边 2px（"边框粗细不同"）。
+    // 自绘时那条 1px 边框就会一边 1px 一边 2px（"边框粗细不同"）。
     let snap = |v: f64| -> i32 { ((v / scale).round() * scale).round() as i32 };
     let (x, y, width, height) = (
         snap(x as f64),
@@ -516,16 +498,15 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
         snap(height as f64),
     );
 
-    // 一次 SetWindowPos 完成移动 + 尺寸 + 置顶 + 显示。
-    // 不能用 tao 的 set_position/set_size/show：它们会整份重写样式位，把置顶抹掉。
-    #[cfg(windows)]
-    {
-        crate::window::effects::place_topmost(&win, x, y, width, height);
-        crate::window::effects::set_click_through(&win, true);
-        // 每次显示再摘一次标题栏：任何一次样式重写都可能把 WS_CAPTION 带回来，
-        // 任务栏上就会冒出一条白底"LyricsFloat 任务栏歌词"的标题条
-        crate::window::effects::strip_caption(&win, false);
+    // 子窗口的坐标是**父窗口客户区**的，不是屏幕坐标：把算好的屏幕坐标转过去。
+    // 尺寸和位置一起交给绘图层，由 `UpdateLayeredWindow` 一次提交（同时完成
+    // 移动、缩放和内容更新，不会出现"先挪位置再画"的中间帧）。
+    let mut pt = windows::Win32::Foundation::POINT { x, y };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
     }
+    tray_native::set_scale(scale as f32);
+    tray_native::place(pt.x, pt.y, width, height, true);
     RUNNING.store(true, Ordering::Relaxed);
 
     // 位置真的变了才记日志：换句时位置通常一样，别把日志刷满
@@ -563,12 +544,8 @@ fn place_blocking(app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Strin
 
 /// 隐藏窗口并记一次原因（同样的原因连续出现时只记一次，免得刷屏）。
 #[cfg(windows)]
-fn hide(
-    win: &tauri::WebviewWindow,
-    mode: &str,
-    reason: &str,
-) -> Result<Option<TrayPlacement>, String> {
-    let _ = win.hide();
+fn hide(mode: &str, reason: &str) -> Result<Option<TrayPlacement>, String> {
+    tray_native::set_visible(false);
     log_once(&format!("任务栏歌词：隐藏（{reason}）"));
     Ok(Some(TrayPlacement {
         x: 0,

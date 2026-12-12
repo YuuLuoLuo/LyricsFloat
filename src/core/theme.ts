@@ -52,40 +52,99 @@ export function lumOf(hexColor: string): number {
   return luminance(parse(hexColor))
 }
 
-function mix(a: RGB, b: RGB, t: number): RGB {
-  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v
 }
 
-const BLACK: RGB = [0, 0, 0]
-const WHITE: RGB = [255, 255, 255]
+/** RGB → HSL（h 0~360，s/l 0~1） */
+function toHsl(c: RGB): [number, number, number] {
+  const r = c[0] / 255
+  const g = c[1] / 255
+  const b = c[2] / 255
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  const l = (max + min) / 2
+  const d = max - min
+  if (d < 1e-6) return [0, 0, l]
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  let h: number
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60
+  else if (max === g) h = ((b - r) / d + 2) * 60
+  else h = ((r - g) / d + 4) * 60
+  return [h, s, l]
+}
 
-/** t > 0 变浅、t < 0 加深（-1~1） */
-function shift(c: RGB, t: number): RGB {
-  if (t > 0) return mix(c, WHITE, Math.min(1, t) * 0.8)
-  if (t < 0) return mix(c, BLACK, Math.min(1, -t) * 0.72)
-  return c
+/** HSL → RGB */
+function fromHsl(h: number, s: number, l: number): RGB {
+  const hh = ((h % 360) + 360) % 360
+  const ss = clamp01(s)
+  const ll = clamp01(l)
+  const c = (1 - Math.abs(2 * ll - 1)) * ss
+  const x = c * (1 - Math.abs(((hh / 60) % 2) - 1))
+  const m = ll - c / 2
+  let r = 0
+  let g = 0
+  let b = 0
+  if (hh < 60) [r, g, b] = [c, x, 0]
+  else if (hh < 120) [r, g, b] = [x, c, 0]
+  else if (hh < 180) [r, g, b] = [0, c, x]
+  else if (hh < 240) [r, g, b] = [0, x, c]
+  else if (hh < 300) [r, g, b] = [x, 0, c]
+  else [r, g, b] = [c, 0, x]
+  return [(r + m) * 255, (g + m) * 255, (b + m) * 255]
 }
 
 /**
- * 把字色从背景亮度上拉开：背景亮就往黑推、背景暗就往白推，
- * 直到差出 `minDelta`（0~1 的亮度差）。
+ * 把封面主色搬到「玻璃底色上读得清、但仍然是它自己的颜色」的位置。
+ *
+ * 以前是往黑/白线性混合，一路混到亮度差够为止 —— 深色封面（十有八九是深色）
+ * 就被混成了接近纯白，于是用户看到的是"开了封面取色，字还是白的，没变"。
+ *
+ * 现在改成在 HSL 里只动亮度、保住色相，并给饱和度一个下限：
+ * - 深背景：亮度提到 0.62~0.86，观感是"这歌的颜色的浅色版"
+ * - 浅背景：亮度压到 0.22~0.40，观感是"深色版"
+ * 色相一动没动，所以即使亮度被拉，颜色的身份还在。
  */
-function separate(c: RGB, bgLum: number, minDelta: number): RGB {
-  let out = c
-  const away = bgLum > 0.5 ? BLACK : WHITE
-  for (let i = 0; i < 24 && Math.abs(luminance(out) - bgLum) < minDelta; i++) {
-    out = mix(out, away, 0.16)
-  }
-  return out
+function place(c: RGB, bgLum: number): RGB {
+  const [h, s0, l0] = toHsl(c)
+  const dark = bgLum < 0.5
+  // 封面本身很灰时给一点色，否则跟纯白/纯黑没区别
+  const s = Math.max(s0, dark ? 0.34 : 0.42)
+  const lo = dark ? 0.66 : 0.2
+  const hi = dark ? 0.86 : 0.42
+  const l = Math.min(hi, Math.max(lo, l0))
+  return fromHsl(h, s, l)
+}
+
+/** 在 place 的结果上按「加深 / 变浅」再挪一档（-1~1），挪完仍留在可读区间内 */
+function tint(c: RGB, t: number, bgLum: number): RGB {
+  if (!t) return c
+  const [h, s, l] = toHsl(c)
+  const dark = bgLum < 0.5
+  const span = t > 0 ? (dark ? 0.1 : 0.14) : dark ? 0.22 : 0.16
+  const lo = dark ? 0.5 : 0.14
+  const hi = dark ? 0.95 : 0.55
+  return fromHsl(h, s, Math.min(hi, Math.max(lo, l + t * span)))
 }
 
 /**
- * 高亮色：保持同一色相，但往字色的反方向拉一大步。
+ * 高亮色：色相往旁边挪一大步 + 亮度反方向。
  * 逐字高亮要的是"一眼看出点到了第几个字"，同色系微调根本看不出来。
  */
 function accent(c: RGB, bgLum: number): RGB {
-  const out = shift(c, luminance(c) > 0.5 ? -0.62 : 0.62)
-  return separate(out, bgLum, 0.5)
+  const [h, s0, l0] = toHsl(c)
+  const dark = bgLum < 0.5
+  const s = Math.max(s0, 0.7)
+  const l = dark ? Math.max(0.82, l0 + 0.18) : Math.min(0.3, l0 - 0.12)
+  return fromHsl(h + 150, s, Math.min(0.96, l))
+}
+
+/** 其余行：同色相，往背景方向退一档 */
+function dim(c: RGB, bgLum: number): RGB {
+  const [h, s, l] = toHsl(c)
+  const dark = bgLum < 0.5
+  const nl = dark ? Math.max(0.52, l - 0.16) : Math.min(0.52, l + 0.12)
+  return fromHsl(h, Math.max(0.22, s - 0.12), nl)
 }
 
 export const lyricColors = computed<LyricColors>(() => {
@@ -103,12 +162,12 @@ export const lyricColors = computed<LyricColors>(() => {
   const bgHex = settings.glass.autoColor ? runtime.coverColor || settings.glass.tint : settings.glass.tint
   const bgLum = lumOf(bgHex)
 
-  let base = parse(runtime.coverColor || FALLBACK)
-  base = shift(base, ap.coverTint / 100)
-  base = separate(base, bgLum, 0.42)
+  const raw = parse(runtime.coverColor || FALLBACK)
+  // 先按背景把亮度摆到能读的位置，再叠用户调的深浅
+  const base = tint(place(raw, bgLum), ap.coverTint / 100, bgLum)
 
   const current = hex(base)
-  const other = hex(separate(shift(base, bgLum > 0.5 ? -0.3 : 0.26), bgLum, 0.3))
+  const other = hex(dim(base, bgLum))
   const highlight = hex(accent(base, bgLum))
   // 浅色字配黑边、深色字配白边
   const stroke = luminance(base) > 0.5 ? '#000000' : '#ffffff'

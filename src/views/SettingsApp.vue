@@ -206,6 +206,59 @@ watch(
 /** 字色/描边色的最终值（封面取色时现场算）—— 色块和禁用态都看它 */
 const lc = lyricColors
 
+/**
+ * 结果框滚动：鼠标在框里停够 1 秒才把滚轮交给框内。
+ *
+ * 不做成"进框就接管"是因为这些框夹在很长的设置页里：用户从上往下翻页时
+ * 鼠标扫过框，滚轮一被吃掉，页面就卡在那儿不动了 —— 比不滚还烦。
+ * 反过来，想滚框就得把鼠标停一下，是明确的意图。
+ *
+ * 三种情况立刻把滚轮还回去（并重新计时）：
+ * 1. 滚到框的顶/底 —— 继续滚应该是滚页面；
+ * 2. 一次滚了很多（用户明显在翻页，不是逐行微调）；
+ * 3. 指针离开框。
+ */
+const BOX_HOVER_MS = 1000
+const BOX_BIG_DELTA = 120
+
+const vBoxScroll = {
+  mounted(el: HTMLElement) {
+    let since = 0
+    const enter = (): void => {
+      since = performance.now()
+    }
+    const leave = (): void => {
+      since = 0
+    }
+    const wheel = (e: WheelEvent): void => {
+      if (!since || performance.now() - since < BOX_HOVER_MS) return
+      if (Math.abs(e.deltaY) > BOX_BIG_DELTA || Math.abs(e.deltaX) > 40) {
+        since = performance.now()
+        return
+      }
+      const top = el.scrollTop <= 0
+      const bottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 1
+      if ((e.deltaY > 0 && bottom) || (e.deltaY < 0 && top)) {
+        since = performance.now()
+        return
+      }
+      e.preventDefault()
+      el.scrollTop += e.deltaY
+    }
+    el.addEventListener('pointerenter', enter)
+    el.addEventListener('pointerleave', leave)
+    el.addEventListener('wheel', wheel, { passive: false })
+    ;(el as unknown as Record<string, unknown>).__boxScroll = { enter, leave, wheel }
+  },
+  unmounted(el: HTMLElement) {
+    const h = (el as unknown as Record<string, { enter: () => void; leave: () => void; wheel: (e: WheelEvent) => void }>).__boxScroll
+    if (!h) return
+    el.removeEventListener('pointerenter', h.enter)
+    el.removeEventListener('pointerleave', h.leave)
+    el.removeEventListener('wheel', h.wheel)
+  },
+}
+
 /** 字色跟着封面走 */
 const coverColorOn = computed(() => settings.appearance.colorMode === 'cover')
 
@@ -2029,7 +2082,7 @@ onBeforeUnmount(() => {
                       <button v-if="currentMatch" class="mini" @click="clearMatch">清除匹配</button>
                     </div>
                     <p v-if="mSearched && !mResults.length" class="hint">没搜到，换个写法再试。</p>
-                    <div v-if="mResults.length" class="candbox">
+                    <div v-if="mResults.length" v-box-scroll class="candbox">
                       <div
                         v-for="(c, ci) in mResults"
                         :key="ci"
@@ -2055,7 +2108,7 @@ onBeforeUnmount(() => {
                   <div v-else key="auto">
                   <p v-if="runtime.searching" class="hint">正在搜索，稍等一下…</p>
 
-                  <div v-if="candList.length" class="candbox">
+                  <div v-if="candList.length" v-box-scroll class="candbox">
                     <div
                       v-for="(c, ci) in candList"
                       :key="ci"
@@ -2221,7 +2274,7 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
 
-                    <div v-if="dlResults.length" class="dlbox">
+                    <div v-if="dlResults.length" v-box-scroll class="dlbox">
                       <div v-for="(c, ci) in dlResults" :key="ci" class="dlrow">
                         <span class="csrc">{{ c.source }}</span>
                         <span class="dname" :title="c.title">{{ c.title || '未知曲目' }}</span>
@@ -2687,6 +2740,10 @@ onBeforeUnmount(() => {
                       </div>
                     </Collapse>
 
+                    </div>
+
+                    <!-- 描边宽度放在 .dimmed 外面：封面取色时颜色由算法自动配，
+                         但粗细是用户自己的审美选择，不该跟着一起被禁用 -->
                     <div class="row">
                       <span class="lbl">描边</span>
                       <RangeNum
@@ -2701,7 +2758,7 @@ onBeforeUnmount(() => {
                           v-if="settings.appearance.strokeWidth > 0"
                           class="color sw"
                           :class="{ off: coverColorOn }"
-                          :title="coverColorOn ? '封面取色时自动配描边色' : ''"
+                          :title="coverColorOn ? '封面取色时配色跟着字色自动走' : ''"
                         >
                           <input
                             type="color"
@@ -2713,7 +2770,6 @@ onBeforeUnmount(() => {
                           />
                         </label>
                       </transition>
-                    </div>
                     </div>
 
                     <div class="row">
@@ -4093,7 +4149,10 @@ section > h3:first-child {
   margin: 2px 0 8px;
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 7px;
-  overflow: hidden;
+  /* 与候选列表一致：固定 10 行，超出框内滚动 */
+  max-height: calc(28px * 10 + 2px);
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .dlrow {
@@ -4101,7 +4160,9 @@ section > h3:first-child {
   grid-template-columns: 50px minmax(0, 1.5fr) minmax(0, 1fr) 46px 44px;
   gap: 8px;
   align-items: center;
-  padding: 5px 9px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 9px;
   font-size: 11.5px;
   color: rgba(255, 255, 255, 0.54);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
@@ -4304,7 +4365,27 @@ section > h3:first-child {
   margin: 8px 0 4px;
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 7px;
-  overflow: hidden;
+  /* 固定 10 行，超出框内滚动（滚轮由 v-box-scroll 控制）
+     行高 28px 是 .cand 的固定高度，见下面 */
+  max-height: calc(28px * 10 + 2px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.candbox::-webkit-scrollbar,
+.dlbox::-webkit-scrollbar {
+  width: 6px;
+}
+
+.candbox::-webkit-scrollbar-thumb,
+.dlbox::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.candbox::-webkit-scrollbar-thumb:hover,
+.dlbox::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 
 .cand {
@@ -4312,7 +4393,9 @@ section > h3:first-child {
   grid-template-columns: 50px minmax(0, 1.5fr) minmax(0, 1fr) 46px 48px;
   gap: 8px;
   align-items: center;
-  padding: 5px 9px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 9px;
   font-size: 11.5px;
   line-height: 1.5;
   color: rgba(255, 255, 255, 0.54);

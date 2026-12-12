@@ -765,8 +765,25 @@ export function trayApply(cfg: {
   hideIdle: boolean
   pauseHide: boolean
   pauseDelayMs: number
+  fontFamily: string
+  fontSize: number
+  fontWeight: number
+  color: string
+  align: string
+  scroll: string
+  anim: string
 }) {
   return call<TrayPlacement | null>('tray_apply', { cfg })
+}
+
+/**
+ * 把「当前这一句」推给原生任务栏窗口。
+ *
+ * `color` 是 `#aarrggbb`；封面取色和间奏淡化都已经算在里面了。
+ * `key` 变了才播换句动画。
+ */
+export function trayLine(text: string, key: number, color: string) {
+  return call<void>('tray_line', { text, key, color })
 }
 
 /** 换一句歌词时调一次：重新识别任务栏空档并归位 */

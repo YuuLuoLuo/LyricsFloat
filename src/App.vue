@@ -20,7 +20,9 @@ import {
   setAlwaysOnTop,
   vizConfigure,
   trayApply,
+  trayLine,
 } from './core/bridge'
+import { trayShown, trayKey, trayColor } from './core/trayLine'
 
 /**
  * 调试出口：`--remote-debugging-port` 起来后可以在 CDP 里直接读状态。
@@ -84,8 +86,31 @@ function pushTray(): void {
       hideIdle: t.hideIdle,
       pauseHide: t.pauseHide,
       pauseDelayMs: t.pauseDelay,
+      // 样式也一起下发：任务栏那条是原生自绘窗口，字体/颜色/对齐都得它自己知道
+      fontFamily: t.fontFamily,
+      fontSize: t.fontSize,
+      fontWeight: t.fontWeight,
+      color: t.color,
+      align: t.align,
+      scroll: t.scroll,
+      anim: t.anim,
+    }).then(() => {
+      // 样式下发表里带的是单色，封面取色时那一步会把颜色重置回单色 ——
+      // 重新推一次"这一句真正要用的颜色"，顺序就有保证了
+      pushTrayLine()
     })
   }, 200)
+}
+
+/**
+ * 把「当前这一句」推给任务栏窗口（原生自绘，没有 JS，只能由词板窗口喂）。
+ *
+ * 换句、改字色、改歌词内容都会变；时钟每帧在走，但只有算出来的文本/颜色
+ * 真的不一样才会触发调用，所以这里不需要额外节流。
+ */
+function pushTrayLine(): void {
+  if (!isTauri) return
+  void trayLine(trayShown.value, trayKey.value, trayColor.value)
 }
 let poll: ReturnType<typeof setInterval> | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
@@ -267,6 +292,9 @@ onMounted(async () => {
       { deep: true },
     )
     pushTray()
+    // 任务栏那一行字：换句 / 换色 / 换内容时推一次
+    watch([trayShown, trayKey, trayColor], () => pushTrayLine())
+    pushTrayLine()
   } else {
     runtime.revealed = true
   }
