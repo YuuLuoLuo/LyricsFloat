@@ -1,0 +1,54 @@
+name: build
+
+# 只做**编译体检**：每推一次 main 就在干净的 Windows runner 上从头编一遍，
+# 编过了说明仓库里的代码是完整可构建的（本地能编不代表别人 clone 下来能编）。
+#
+# 刻意**不发 release**：产物只在失败的 run 里看日志，不产生任何 tag / 预发布。
+# 正式版本仍然手动构建、手动发布，`/releases/latest` 永远只有你发的那个。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      # 不走 scripts/pack.sh：那个脚本会 source msvc-env.sh 去找本机装的 VS，
+      # runner 上 MSVC 已经在 PATH 里，走原生两条命令就行
+      - name: 前端构建
+        run: npx vite build
+
+      - name: Rust 单元测试
+        run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+
+      - name: Rust 发布构建
+        run: cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+
+      - name: 确认产物
+        shell: bash
+        run: |
+          exe=src-tauri/target/release/lyricsfloat.exe
+          test -f "$exe" || { echo "没有产出 exe"; exit 1; }
+          ls -l "$exe"
+          grep -o 'APP_VERSION: &str = "[^"]*"' src-tauri/src/about.rs | head -1
