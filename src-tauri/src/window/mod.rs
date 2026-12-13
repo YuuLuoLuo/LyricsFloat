@@ -375,8 +375,18 @@ pub fn minimize_settings(app: AppHandle) {
 
 #[tauri::command]
 pub fn close_settings(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.hide();
+    let Some(win) = app.get_webview_window("settings") else {
+        crate::logbuf::warn("关闭设置：找不到设置窗口");
+        return;
+    };
+    let was = win.is_visible().unwrap_or(false);
+    let _ = win.hide();
+    if win.is_visible().unwrap_or(false) {
+        // hide() 没生效（拖动/尺寸循环里调用时会发生），直接走 Win32
+        crate::logbuf::warn("关闭设置：hide() 未生效，改用 ShowWindow(SW_HIDE)");
+        effects::force_hide(&win);
+    } else {
+        crate::logbuf::info(&format!("关闭设置（原来可见={was}）"));
     }
 }
 

@@ -184,7 +184,7 @@ const lookTab = ref<(typeof LOOK_TABS)[number]['k']>('general')
 const TRAY_TABS = [
   { k: 'general', label: '常规' },
   { k: 'place', label: '位置' },
-  { k: 'look', label: '文本' },
+  { k: 'look', label: '内容' },
 ] as const
 const trayTab = ref<(typeof TRAY_TABS)[number]['k']>('general')
 
@@ -2095,7 +2095,7 @@ onBeforeUnmount(() => {
                   :value="settings.lyric.cacheLimit"
                   @change="onCacheLimitInput"
                 />
-                <span class="val">首</span>
+                <span class="val unit">首</span>
               </div>
               <div class="row">
                 <span class="lbl">当前占用</span>
@@ -2637,7 +2637,7 @@ onBeforeUnmount(() => {
                           @input="onDelayDraftInput"
                           @change="onPauseDelayInput"
                         />
-                        <span class="val">秒</span>
+                        <span class="val unit">秒</span>
                       </template>
                       <span class="val"></span>
                     </div>
@@ -3630,7 +3630,7 @@ onBeforeUnmount(() => {
                             max="30"
                             step="0.1"
                           />
-                          <span v-if="settings.media.clickDelay" class="val">秒</span>
+                          <span v-if="settings.media.clickDelay" class="val unit">秒</span>
                         </template>
                         <span class="val"></span>
                       </div>
@@ -3743,7 +3743,7 @@ onBeforeUnmount(() => {
                             @input="onTrayDelayInput"
                             @change="onTrayDelayChange"
                           />
-                          <span class="val">秒</span>
+                          <span class="val unit">秒</span>
                         </template>
                         <span class="val"></span>
                       </div>
@@ -5222,6 +5222,13 @@ section > h3:first-child {
   background: rgba(255, 255, 255, 0.08);
   font-family: 'Cascadia Mono', Consolas, monospace;
   font-size: 11px;
+}
+
+/* 紧跟在数字框后面的单位：贴住输入框，不要按列右对齐 */
+.val.unit {
+  width: auto;
+  text-align: left;
+  padding-left: 2px;
 }
 
 .val {

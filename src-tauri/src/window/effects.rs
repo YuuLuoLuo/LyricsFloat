@@ -289,6 +289,28 @@ pub fn bring_to_front(win: &WebviewWindow) {
     }
 }
 
+/// 直接 `ShowWindow(SW_HIDE)`。
+///
+/// tao 的 `hide()` 在少数情况下不生效（窗口处于拖动/尺寸循环，或者它认为
+/// 已经不可见就不动手）。设置窗的关闭按钮走这里兜底，别让用户点了没反应。
+pub fn force_hide(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
 /// 窗口现在是不是前台（顶层窗口就是它）
 pub fn is_foreground(win: &WebviewWindow) -> bool {
     #[cfg(target_os = "windows")]

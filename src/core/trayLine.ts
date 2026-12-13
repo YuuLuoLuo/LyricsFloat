@@ -142,6 +142,14 @@ export const traySecond = computed(() => {
   if (!d || i < 0 || i >= d.lines.length) return ''
   const cur = d.lines[i]
   if (t.transSecond && cur.trans && cur.trans.trim()) return cur.trans.trim()
-  const nxt = d.lines[i + 1]
-  return nxt && nxt.text ? nxt.text.trim() : ''
+  // 跳过和这一句一模一样的后续行（副歌重复、复读的歌词条很常见）。
+  // 直接把下一行拿来会显示成"两行相同"，看着像出 bug 了。
+  const mine = cur.text.trim()
+  // 往下找第一句和当前**不一样**的；全都是重复的就干脆不显示第二行
+  for (let k = i + 1; k < d.lines.length && k <= i + 6; k++) {
+    const t2 = (d.lines[k].text || '').trim()
+    if (!t2 || t2 === mine) continue
+    return t2
+  }
+  return ''
 })

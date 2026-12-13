@@ -156,7 +156,12 @@ impl Default for Frame {
 impl Frame {
     fn anim_p(&self) -> f32 {
         match self.anim_at {
-            Some(t) => (t.elapsed().as_millis() as f32 / ANIM_MS).min(1.0),
+            Some(t) => {
+                // smoothstep：起手和收尾都慢一点，比线性"匀速推"自然。
+                // 必须保证 f(0.5)=0.5 —— 淡入淡出是按 0.5 分成两段画的。
+                let x = (t.elapsed().as_millis() as f32 / ANIM_MS).min(1.0);
+                x * x * (3.0 - 2.0 * x)
+            }
             None => 1.0,
         }
     }
@@ -197,7 +202,8 @@ const HOVER_TICK_MS: u32 = 80;
 /// （人手移到上面本来就有一两百毫秒，太短会误触）
 const HOT_DELAY_MS: f32 = 300.0;
 /// 60fps
-const FRAME_MS: u32 = 16;
+// 10ms ≈ 100fps：WM_TIMER 本身有 ~15ms 的量化误差，和 16ms 撞在一起会抖
+const FRAME_MS: u32 = 10;
 /// 换句动画时长（毫秒）
 const ANIM_MS: f32 = 220.0;
 /// 来回滚一个周期（毫秒）
@@ -817,11 +823,13 @@ impl Renderer {
         }
         let brush = self.brush.clone().ok_or("画刷创建失败")?;
 
-        // 图标与格子：间距比"三等分整条"紧得多，三个按钮挤在一起才像个控件组
-        let icon = (h as f32 * 0.42).clamp(9.0, 20.0);
-        let cell = (icon * 1.85).round();
-        let strip_w = (cell * 3.0).min(avail);
-        let cell = strip_w / 3.0;
+        // 每个按钮**各自一块底色**（不是一个通栏的底），挨得紧一点像一组控件
+        let icon = (h as f32 * 0.40).clamp(9.0, 18.0);
+        let btn = (icon * 1.95).round();
+        let gap = (3.0 * scale).round().max(2.0);
+        let strip_w = (btn * 3.0 + gap * 2.0).min(avail);
+        let btns = 3.0f32;
+        let real_gap = ((strip_w - btn * btns) / 2.0).max(0.0);
         let x0 = match f.style.align {
             2 => right - strip_w,
             1 => left + (avail - strip_w) / 2.0,
@@ -831,31 +839,26 @@ impl Renderer {
         if let Ok(mut g) = MEDIA_GEOM.lock() {
             *g = Some((x0, strip_w));
         }
-        let r = (7.0 * scale).max(3.0);
-        // 底：外面一圈浅白当描边，里面一层深色。任务栏本身可能是纯黑、也可能是
-        // 半透明的亚克力，只压一层纯黑（以前 0.42）根本看不出来。
-        rounded(rt, &brush, x0, 1.5, x0 + strip_w, h as f32 - 1.5, r, 0.22, true);
-        rounded(rt, &brush, x0 + 1.0, 2.5, x0 + strip_w - 1.0, h as f32 - 2.5, r - 1.0, 0.82, false);
-
+        let r = (6.0 * scale).max(3.0);
         let hit = MEDIA_HIT.load(Ordering::Relaxed);
+        let zone_hit = hit.div_euclid(10);
+        let state = hit.rem_euclid(10);
         let playing = MEDIA_PLAYING.load(Ordering::Relaxed);
         // Segoe MDL2：E892 上一曲 / E768 播放 / E769 暂停 / E893 下一曲
         let items = ["\u{E892}", if playing { "\u{E769}" } else { "\u{E768}" }, "\u{E893}"];
         for (i, s) in items.iter().enumerate() {
-            let bx = x0 + cell * i as f32;
-            let zone = hit.div_euclid(10);
-            let state = hit.rem_euclid(10);
-            if hit >= 0 && zone == i as i32 {
-                // 悬停 / 按下：按钮自己那一格里亮一下（按下更亮，颜色偏白才好认）
-                let (a, white) = if state >= 2 { (0.34, true) } else { (0.18, true) };
-                rounded(
-                    rt, &brush, bx + 2.0, 3.5, bx + cell - 2.0, h as f32 - 3.5, r * 0.7, a, white,
-                );
-            }
+            let bx = x0 + (btn + real_gap) * i as f32;
+            // 三档：常态 / 悬停 / 按下
+            let a = if hit >= 0 && zone_hit == i as i32 {
+                if state >= 2 { 0.30 } else { 0.16 }
+            } else {
+                0.08
+            };
+            rounded(rt, &brush, bx, 2.0, bx + btn, h as f32 - 2.0, r, a, true);
             let Some((lay, tw)) = self.symbol_layout(s, h, icon) else {
                 continue;
             };
-            let cx = bx + cell / 2.0;
+            let cx = bx + btn / 2.0;
             unsafe {
                 brush.SetColor(&D2D1_COLOR_F {
                     r: color.r,
@@ -1365,6 +1368,16 @@ pub fn ensure() -> Result<(), String> {
 }
 
 fn run_window_thread() {
+    // 把系统定时器精度提到 1ms：默认 15.6ms 的粒度会让 10ms 的动画帧被量化成
+    // 15/31ms 一跳，看着就是"一顿一顿"。（winmm 没开对应的 windows crate feature，
+    // 两个函数直接声明更省事；进程退出时精度自动失效，不用还原。）
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+    }
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
     unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else { return };
         let class_name = w!("LyricsFloatTrayLyric");

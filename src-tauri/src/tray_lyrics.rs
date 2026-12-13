@@ -264,6 +264,11 @@ pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<Tr
     if let Ok(mut g) = CFG.lock() {
         *g = Some(cfg);
     }
+    // 样式**先落地**再判显示：以前这段在 enabled 检查之后，赶上没在播的那一拍
+    // 整份样式就被丢了，之后也不会再推 —— 表现是"设置改了没用，得等换首歌"。
+    if tray_native::alive() {
+        tray_native::set_style(style.clone());
+    }
     if !on || idle_skip {
         RUNNING.store(false, Ordering::Relaxed);
         if idle_skip && on {
@@ -342,10 +347,9 @@ pub async fn tray_line(
     artist: Option<String>,
     playing: Option<bool>,
 ) {
-    if !tray_native::alive() {
-        return;
-    }
-    if !color.trim().is_empty() {
+    // 窗口还没建好也要先把内容存进 Frame：启动那一拍 `ensure()` 还没跑完，
+    // 直接 return 的话这一句就永远丢了（要等下一句才出现）。
+    if !color.trim().is_empty() && tray_native::alive() {
         tray_native::set_color(parse_hex_color(&color));
     }
     let changed = tray_native::set_line(
@@ -359,7 +363,7 @@ pub async fn tray_line(
     // 换句顺手重算一次位置：任务栏上的图标是会变的（开新程序、图标重排、
     // 通知区冒出来），只在"改设置"时算一次的话，避让就会一直按老空档摆 ——
     // 看着就是"切换句子时自动避让不生效，压在图标上"。
-    if changed && is_running() {
+    if changed && is_running() && tray_native::alive() {
         let _ = place(&app).await;
     }
 }
@@ -368,9 +372,6 @@ pub async fn tray_line(
 /// 宽高传 0 表示"这次没有封面，清掉"。
 #[tauri::command]
 pub fn tray_cover(width: u32, height: u32, px: Vec<u8>) {
-    if !tray_native::alive() {
-        return;
-    }
     if width == 0 || height == 0 {
         tray_native::clear_cover();
         return;
