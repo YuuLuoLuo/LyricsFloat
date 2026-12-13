@@ -64,12 +64,18 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
             // 词板平时是 TOPMOST，压在设置窗上面；但光标一落进设置窗的矩形，
             // cursor_over 会判"不在悬停词板"，词板随即变回点击穿透 ——
             // 于是出现"看得见词板、点下去却穿到设置里"。让出置顶位之后，
-            // 看见的顺序和点中的顺序就一致了：设置在上，点击归设置；
-            // 设置不在前台时立刻恢复置顶。
+            // 看见的顺序和点中的顺序就一致了：设置在上，点击归设置。
+            //
+            // **但词板正在显形（悬停中）且没锁定时不能让**：那正是用户要拖它、
+            // 点媒体控件的时候，降下去就把点击全让给设置了 —— 之前正是这么错的。
+            // 显形时它自己会挡住设置上的点击，这没问题：用户的手就在词板上。
             fg_checks += 1;
-            if fg_checks >= 8 {
+            if fg_checks >= 2 {
                 fg_checks = 0;
-                let want_top = ALWAYS_TOP.load(Ordering::Relaxed) && !settings_in_front(&app);
+                let interactive =
+                    REVEALED.load(Ordering::Relaxed) && !LOCKED.load(Ordering::Relaxed);
+                let want_top =
+                    ALWAYS_TOP.load(Ordering::Relaxed) && !(settings_in_front(&app) && !interactive);
                 if want_top != board_topmost {
                     board_topmost = want_top;
                     effects::set_topmost(&win, want_top);

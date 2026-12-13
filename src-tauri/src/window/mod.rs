@@ -341,6 +341,11 @@ pub fn open_settings(app: AppHandle) {
         return;
     };
     // 刻意不动词板的显形状态：设置页开着不等于词板在悬停
+    // 已经在最前（用户就在设置页里）时什么都不用做：再抬一次会把刚拖走的
+    // 焦点抢回来，重播入场动画还会让人以为窗口闪了一下。
+    if effects::is_foreground(&win) {
+        return;
+    }
     crate::logbuf::info("打开设置");
     // 最小化 / 被别的窗口压住时也要真的冒出来：show 对"已经可见但不在前台"
     // 的窗口基本只是刷一下任务栏按钮
@@ -349,8 +354,17 @@ pub fn open_settings(app: AppHandle) {
     // （保留最小化位，否则任务栏点一下没反应）
     effects::strip_caption(&win, true);
     let _ = win.set_focus();
-    // 设置窗是隐藏不是销毁，前端只能靠这个事件重播入场动画
+    // 设置窗是隐藏不是销毁，前端只能靠这个事件重播入场动画。
+    // 只有"真的从后台冒出来"才播 —— 已经在前台就跳过（上面已经 return）。
     let _ = app.emit_to("settings", "settings-shown", ());
+}
+
+/// 最小化到任务栏（前端那个「最小化」按钮走这里，不要用 JS 的 minimize）
+#[tauri::command]
+pub fn minimize_settings(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        effects::minimize_to_taskbar(&win);
+    }
 }
 
 #[tauri::command]

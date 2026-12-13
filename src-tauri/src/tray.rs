@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, Wry,
 };
 
@@ -67,11 +67,11 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            // 单击直接开设置。以前单击是切锁定、双击才开设置，还得靠一次
-            // 220ms 的等待窗口去区分两者 —— 手势越简单越好，锁定留在右键菜单里。
-            if let TrayIconEvent::Click {
+            // 双击打开设置，单击**什么都不做**。
+            // 单击要是在托盘图标和词板之间反复触发，很容易误触；
+            // 锁定 / 开关词板这些都在右键菜单里，单击留空最省心。
+            if let TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
                 ..
             } = event
             {

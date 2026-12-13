@@ -104,6 +104,7 @@ pub fn run() {
             window::apply_board,
             window::set_always_on_top,
             window::open_settings,
+            window::minimize_settings,
             tray::tray_menu_state,
             window::close_settings,
             window::quit_app,

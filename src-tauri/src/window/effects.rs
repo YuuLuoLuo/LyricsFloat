@@ -289,6 +289,42 @@ pub fn bring_to_front(win: &WebviewWindow) {
     }
 }
 
+/// 窗口现在是不是前台（顶层窗口就是它）
+pub fn is_foreground(win: &WebviewWindow) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            return imp::is_foreground(hwnd);
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        false
+    }
+}
+
+/// 最小化到任务栏。
+///
+/// 直接调 tao 的 `minimize()` 在本机表现是"窗口没了"：设置窗是
+/// `decorations: false` + 透明，`strip_caption` 又把 `WS_SYSMENU` 摘掉，
+/// 任务栏那边就不给我们留按钮了。所以这里先把它要的两位补上
+/// （`WS_MINIMIZEBOX` 才能被最小化、`WS_EX_APPWINDOW` 才会生成任务栏按钮），
+/// 再 `SW_MINIMIZE`。
+pub fn minimize_to_taskbar(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::minimize_to_taskbar(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn hwnd_of(win: &WebviewWindow) -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::HWND;
@@ -366,9 +402,48 @@ pub fn place_topmost(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
         }
     }
 
+    /// 现在是不是前台
+    pub fn is_foreground(hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            let target = GetAncestor(hwnd, GA_ROOT);
+            let target = if target.0.is_null() { hwnd } else { target };
+            fg == target || GetAncestor(fg, GA_ROOT) == target
+        }
+    }
+
+    /// 最小化到任务栏：补齐任务栏按钮需要的两位，再 SW_MINIMIZE
+    pub fn minimize_to_taskbar(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, GWL_EXSTYLE, GWL_STYLE, SW_MINIMIZE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            WS_MINIMIZEBOX,
+        };
+        unsafe {
+            // 摘掉 TOOLWINDOW / 加上 APPWINDOW：这样任务栏一定会有我们的按钮
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let next_ex =
+                (ex & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0;
+            if next_ex != ex {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+            }
+            // 没有 MINIMIZEBOX 的窗口，任务栏按钮和系统菜单里的"最小化"都是灰的
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if style & WS_MINIMIZEBOX.0 == 0 {
+                SetWindowLongW(hwnd, GWL_STYLE, (style | WS_MINIMIZEBOX.0) as i32);
+            }
+            crate::logbuf::info(&format!(
+                "设置窗最小化：style=0x{style:08x} ex=0x{ex:08x}"
+            ));
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+
     /// 置顶位开关（不进 TOPMOST 带，但排到同级最前）
-    pub fn set_topmost(hwnd: HWND, on: bool) {
-        use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE};
+    pub fn set_topmost(hwnd: HWND, on: bool) {        use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE};
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
