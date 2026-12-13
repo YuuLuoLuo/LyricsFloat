@@ -118,6 +118,7 @@ pub fn run() {
             window::set_glass_color,
             window::set_board_alpha,
             window::set_media_clickable,
+            window::set_click_delay,
             window::set_media_rects,
             updater::update_discard,
             splash_done,

@@ -340,6 +340,7 @@ pub async fn tray_line(
     second: Option<String>,
     title: Option<String>,
     artist: Option<String>,
+    playing: Option<bool>,
 ) {
     if !tray_native::alive() {
         return;
@@ -352,6 +353,7 @@ pub async fn tray_line(
         second.unwrap_or_default(),
         title.unwrap_or_default(),
         artist.unwrap_or_default(),
+        playing.unwrap_or(false),
         key,
     );
     // 换句顺手重算一次位置：任务栏上的图标是会变的（开新程序、图标重排、
@@ -379,9 +381,8 @@ pub fn tray_cover(width: u32, height: u32, px: Vec<u8>) {
 /// 播放状态：媒体控件的第三个按钮画 ▶ 还是 ⏸
 #[tauri::command]
 pub fn tray_playing(playing: bool) {
-    if !tray_native::alive() {
-        return;
-    }
+    // 窗口还没建好也要记下来：以前这里先判 alive() 就返回，首次状态直接丢掉，
+    // 结果播放中显示成暂停（图标和实际状态反着）。状态只是内存里的一个原子量。
     tray_native::set_media_playing(playing);
 }
 

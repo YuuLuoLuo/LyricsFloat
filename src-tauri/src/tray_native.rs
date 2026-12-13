@@ -222,18 +222,6 @@ fn cover_side(h: i32) -> f32 {
     s.min(h as f32 - 2.0).max(0.0)
 }
 
-/// 歌名 / 歌手拼成的一块：谁开着就带谁，两个都开用间隔点隔开
-fn info_text(f: &Frame) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if !f.title.trim().is_empty() {
-        parts.push(f.title.trim());
-    }
-    if !f.artist.trim().is_empty() {
-        parts.push(f.artist.trim());
-    }
-    parts.join("  ·  ")
-}
-
 /// 圆角矩形的像素覆盖率（0..1，边缘按距离线性过渡，等于一层 AA）。
 ///
 /// 封面的圆角是在 CPU 上做的：源图只有 48×48，直接改 alpha 比给
@@ -259,6 +247,7 @@ fn rounded(
     b: f32,
     radius: f32,
     alpha: f32,
+    white: bool,
 ) {
     if r - l <= 1.0 || b - t <= 1.0 {
         return;
@@ -269,8 +258,8 @@ fn rounded(
         radiusY: radius.min((b - t) / 2.0),
     };
     unsafe {
-        // 底色固定用黑色调透明度：任务栏底色不确定，压一层深色才看得清
-        brush.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: alpha });
+        let v = if white { 1.0 } else { 0.0 };
+        brush.SetColor(&D2D1_COLOR_F { r: v, g: v, b: v, a: alpha });
         let _ = rt.FillRoundedRectangle(&rect as *const _, brush);
     }
 }
@@ -584,15 +573,35 @@ impl Renderer {
 
         // 歌名 / 歌手：独立的一块，固定在文字区开头，**独占整条高度**、
         // 不参与换句动画 —— 换句时只有歌词在动，标题那一段是钉住的。
-        let info = info_text(f);
-        if !info.is_empty() {
+        let title = f.title.trim();
+        let artist = f.artist.trim();
+        if !title.is_empty() || !artist.is_empty() {
             let gap = (10.0 * scale).round();
-            let px_info = (base * 0.92).min(h as f32 * 0.58).max(6.0);
-            let need = self.measure(&f.style, &info, h, px_info) + gap;
-            // 最多让歌名占六成宽，剩下的必须留给歌词
+            // 两个都在：歌名一行、歌手一行（各自半高）；只剩一个就独占整条高度
+            let both = !title.is_empty() && !artist.is_empty();
+            let rows = if both { 2 } else { 1 };
+            let row_h = (h / rows).max(10);
+            let px_info =
+                (base * 0.92).min(row_h as f32 * 0.80).max(6.0);
+            let need = self
+                .measure(&f.style, if title.len() >= artist.len() { title } else { artist }, h, px_info)
+                .max(self.measure(&f.style, title, h, px_info))
+                .max(self.measure(&f.style, artist, h, px_info))
+                + gap;
+            // 最多让这一块占六成宽，剩下的必须留给歌词
             let info_w = need.min(((right - left) * 0.6).max(0.0));
             if info_w > 12.0 {
-                self.draw_plain(rt, f, &info, left, left + info_w - gap, h, 0.0, px_info, 0.66)?;
+                if both {
+                    self.draw_plain(rt, f, title, left, left + info_w - gap, row_h, 0.0, px_info, 0.66)?;
+                    self.draw_plain(
+                        rt, f, artist, left, left + info_w - gap, row_h, row_h as f32,
+                        px_info * 0.92, 0.54,
+                    )?;
+                } else {
+                    let only = if title.is_empty() { artist } else { title };
+                    let px = (base * 0.92).min(h as f32 * 0.58).max(6.0);
+                    self.draw_plain(rt, f, only, left, left + info_w - gap, h, 0.0, px, 0.62)?;
+                }
                 left += info_w;
             }
         }
@@ -653,7 +662,9 @@ impl Renderer {
     ) -> Result<(), String> {
         let avail = (right - left).max(8.0);
         let (mut layout, mut tw) = self.make_layout(&f.style, text, row_h, px).ok_or("排版失败")?;
-        if tw > avail {
+        // 留 1px 余量：量出来的宽度和可用宽度相等时（浮点误差）也会判成"放不下"，
+        // 于是"歌名"被截成"歌…"。
+        if tw > avail + 1.0 {
             let mut lo = 0usize;
             let mut hi = text.chars().count();
             let mut best = String::from("…");
@@ -820,8 +831,11 @@ impl Renderer {
         if let Ok(mut g) = MEDIA_GEOM.lock() {
             *g = Some((x0, strip_w));
         }
-        let r = (6.0 * scale).max(3.0);
-        rounded(rt, &brush, x0, 2.0, x0 + strip_w, h as f32 - 2.0, r, 0.42);
+        let r = (7.0 * scale).max(3.0);
+        // 底：外面一圈浅白当描边，里面一层深色。任务栏本身可能是纯黑、也可能是
+        // 半透明的亚克力，只压一层纯黑（以前 0.42）根本看不出来。
+        rounded(rt, &brush, x0, 1.5, x0 + strip_w, h as f32 - 1.5, r, 0.22, true);
+        rounded(rt, &brush, x0 + 1.0, 2.5, x0 + strip_w - 1.0, h as f32 - 2.5, r - 1.0, 0.82, false);
 
         let hit = MEDIA_HIT.load(Ordering::Relaxed);
         let playing = MEDIA_PLAYING.load(Ordering::Relaxed);
@@ -832,9 +846,11 @@ impl Renderer {
             let zone = hit.div_euclid(10);
             let state = hit.rem_euclid(10);
             if hit >= 0 && zone == i as i32 {
-                // 悬停 0.20 / 按下 0.34：就在按钮自己那一格里亮一下
-                let a = if state >= 2 { 0.34 } else { 0.20 };
-                rounded(rt, &brush, bx + 1.0, 3.0, bx + cell - 1.0, h as f32 - 3.0, r * 0.8, a);
+                // 悬停 / 按下：按钮自己那一格里亮一下（按下更亮，颜色偏白才好认）
+                let (a, white) = if state >= 2 { (0.34, true) } else { (0.18, true) };
+                rounded(
+                    rt, &brush, bx + 2.0, 3.5, bx + cell - 2.0, h as f32 - 3.5, r * 0.7, a, white,
+                );
             }
             let Some((lay, tw)) = self.symbol_layout(s, h, icon) else {
                 continue;
@@ -1481,7 +1497,17 @@ fn request_draw() {
 ///
 /// 返回"这一句是不是真的换了"：调用方要靠它决定要不要重新识别一次任务栏空档
 /// （图标增减、任务栏重排以后，位置得跟着变）。
-pub fn set_line(text: String, second: String, title: String, artist: String, key: u64) -> bool {
+pub fn set_line(
+    text: String,
+    second: String,
+    title: String,
+    artist: String,
+    playing: bool,
+    key: u64,
+) -> bool {
+    // 播放状态跟文字一起推：单独一条 `tray_playing` 在窗口还没建好的那几拍会被丢掉，
+    // 于是首次显示永远是「暂停」，图标和实际状态对不上（用户看到的就是"播放/暂停反了"）。
+    MEDIA_PLAYING.store(playing, Ordering::Relaxed);
     let mut changed = false;
     if let Ok(mut g) = FRAME.lock() {
         let f = g.get_or_insert_with(Frame::default);

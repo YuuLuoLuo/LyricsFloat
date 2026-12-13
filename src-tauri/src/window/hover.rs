@@ -5,8 +5,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use super::{
-    effects, now_ms, ALWAYS_TOP, GLASS_ALWAYS, GLASS_COLOR, LOCKED, MEDIA_CLICKABLE, PARKED,
-    PEEK_UNTIL, REVEALED,
+    effects, now_ms, ALWAYS_TOP, CLICK_DELAY_MS, GLASS_ALWAYS, GLASS_COLOR, LOCKED,
+    MEDIA_CLICKABLE, PARKED, PEEK_UNTIL, REVEALED,
 };
 
 /// 16ms ≈ 60Hz。鼠标穿透时 WebView 收不到 mousemove，只能读全局光标。
@@ -25,6 +25,8 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
         let mut leave_ticks: u64 = 0;
         let mut parked_checks: u64 = 0;
         let mut fg_checks: u64 = 0;
+        // 光标进入词板范围的时刻（锁定可点的延迟判定用）
+        let mut inside_since: Option<std::time::Instant> = None;
         // 词板当前是不是处在置顶位（tauri.conf 里 board 默认 alwaysOnTop）
         let mut board_topmost = true;
         // 锁定态下「背景常显」已经应用过没有 —— 只在状态变化时动窗口样式
@@ -92,8 +94,25 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
             // "控件能点，但整块词板都挡住了下面的点击"。
             // 改成"光标进控件 -> 窗口可点，离开 -> 立刻恢复穿透"，
             // 16ms 的切换延迟远小于人手移过去再按下的时间。
-            let media_hot =
-                locked_now && MEDIA_CLICKABLE.load(Ordering::Relaxed) && cursor_in_media(&win);
+            // 防误触延迟：锁定可点的时候，光标只是在词板上划过（或者顺手点了别处）
+            // 不该正好点到控件上。要求光标在词板范围里停够设定时间才放行。
+            let inside = cursor_inside(&win);
+            if inside {
+                if inside_since.is_none() {
+                    inside_since = Some(std::time::Instant::now());
+                }
+            } else {
+                inside_since = None;
+            }
+            let delay = CLICK_DELAY_MS.load(Ordering::Relaxed);
+            let armed = delay == 0
+                || inside_since
+                    .map(|t| t.elapsed().as_millis() as u64 >= delay)
+                    .unwrap_or(false);
+            let media_hot = locked_now
+                && MEDIA_CLICKABLE.load(Ordering::Relaxed)
+                && armed
+                && cursor_in_media(&win);
             // 同理，tao 的整份重写也会把 WS_EX_TRANSPARENT | WS_EX_LAYERED 抹掉。
             // 那两位是"静止态不显形 + 穿透点击"的全部实现 —— 启动即锁定时正好
             // 撞上前端 show()，词板就显了形还挡点击；而 REVEALED 从头到尾都是
@@ -242,6 +261,31 @@ fn cursor_in_media(win: &WebviewWindow) -> bool {
 
 #[cfg(not(windows))]
 fn cursor_in_media(_win: &WebviewWindow) -> bool {
+    false
+}
+
+/// 光标是不是在词板这块矩形里（不管设置窗有没有压在上面）
+#[cfg(windows)]
+fn cursor_inside(win: &WebviewWindow) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return false;
+    };
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let pad = PAD_IN;
+    pt.x >= pos.x - pad
+        && pt.x <= pos.x + size.width as i32 + pad
+        && pt.y >= pos.y - pad
+        && pt.y <= pos.y + size.height as i32 + pad
+}
+
+#[cfg(not(windows))]
+fn cursor_inside(_win: &WebviewWindow) -> bool {
     false
 }
 

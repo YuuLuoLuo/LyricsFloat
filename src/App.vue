@@ -116,6 +116,7 @@ function pushTrayLine(): void {
     traySecond.value,
     trayTitle.value,
     trayArtist.value,
+    runtime.playing,
   )
 }
 

@@ -30,6 +30,9 @@ pub(crate) static ALWAYS_TOP: AtomicBool = AtomicBool::new(true);
 /// 真正的做法是窗口照常收消息，但 `WM_NCHITTEST` 只让控件矩形返回 HTCLIENT，
 /// 其余返回 HTTRANSPARENT（穿透到下层）。
 pub(crate) static MEDIA_CLICKABLE: AtomicBool = AtomicBool::new(false);
+/// 锁定可点时的"防误触"延迟（毫秒）：光标停够这么久才让点击落到控件上。
+/// 0 = 不延迟（老行为）。
+pub(crate) static CLICK_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 /// 媒体控件在窗口内的物理像素矩形，可以有多块（按钮栏 + 进度条）
 pub(crate) static MEDIA_RECTS: Mutex<Vec<(i32, i32, i32, i32)>> = Mutex::new(Vec::new());
 
@@ -38,6 +41,12 @@ pub fn set_media_clickable(on: bool) {
     // 只存开关。窗口是否穿透由悬停线程按"光标在不在控件上"逐拍决定 ——
     // 不能在这里直接把整窗设成可点，那会挡住词板下面所有的点击。
     MEDIA_CLICKABLE.store(on, Ordering::Relaxed);
+}
+
+/// 锁定可点的延迟（毫秒）。前端把它和「锁定时可点击」一起下发。
+#[tauri::command]
+pub fn set_click_delay(ms: u64) {
+    CLICK_DELAY_MS.store(ms.min(60_000), Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -354,9 +363,6 @@ pub fn open_settings(app: AppHandle) {
     // （保留最小化位，否则任务栏点一下没反应）
     effects::strip_caption(&win, true);
     let _ = win.set_focus();
-    // 设置窗是隐藏不是销毁，前端只能靠这个事件重播入场动画。
-    // 只有"真的从后台冒出来"才播 —— 已经在前台就跳过（上面已经 return）。
-    let _ = app.emit_to("settings", "settings-shown", ());
 }
 
 /// 最小化到任务栏（前端那个「最小化」按钮走这里，不要用 JS 的 minimize）

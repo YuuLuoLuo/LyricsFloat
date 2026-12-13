@@ -190,6 +190,13 @@ export interface AppSettings {
     /** 锁定时控件仍可点（只有「一直显示」时可选） */
     lockedClickable: boolean
     /**
+     * 锁定可点时要求"光标在词板上停够时间"才放行点击，防止划过时误触。
+     * 关掉就是老行为：一碰到控件就能点。
+     */
+    clickDelay: boolean
+    /** 上面那个延迟，秒 */
+    clickDelaySec: number
+    /**
      * 控件底色跟随封面取色。关着时是固定的暗色底。
      * 开着时取封面主色，并自动与词板背景拉开明暗差，避免糊成一片。
      */
@@ -437,6 +444,8 @@ export const DEFAULTS: AppSettings = {
     mode: 'hover',
     side: 'right',
     lockedClickable: false,
+    clickDelay: true,
+    clickDelaySec: 0.6,
     tint: false,
     barTint: false,
     parts: { prev: true, toggle: true, next: true, bar: true },
@@ -649,6 +658,11 @@ function tame(s: AppSettings): AppSettings {
 
   // 下载命名格式只认两种，导入的配置里写了别的一律回默认
   if (s.download.nameFmt !== 'title-artist') s.download.nameFmt = 'artist-title'
+
+  // 锁定可点的防误触延迟：0~30 秒（0 = 不延迟）
+  s.media.clickDelay = s.media.clickDelay !== false
+  const cd = Number(s.media.clickDelaySec)
+  s.media.clickDelaySec = Number.isFinite(cd) ? Math.min(30, Math.max(0, cd)) : 0.6
 
   // 字色来源 / 加深程度
   if (!['fixed', 'cover'].includes(a.colorMode)) a.colorMode = 'fixed'

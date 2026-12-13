@@ -23,6 +23,7 @@ import {
   setLocked,
   setBoardAlpha,
   setGlassColor,
+  setClickDelay,
   setMediaClickable,
   setMediaRects,
   startDragging,
@@ -463,6 +464,15 @@ watch(
   (on) => {
     if (isTauri) void setMediaClickable(on)
     void nextTick(reportRects)
+  },
+  { immediate: true },
+)
+
+/** 锁定可点的防误触延迟：光标要在词板上停够这么久，点击才落到控件上 */
+watch(
+  () => [settings.media.clickDelay, settings.media.clickDelaySec] as const,
+  ([on, sec]) => {
+    if (isTauri) void setClickDelay(on ? Math.round(sec * 1000) : 0)
   },
   { immediate: true },
 )

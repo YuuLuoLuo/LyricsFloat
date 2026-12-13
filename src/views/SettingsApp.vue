@@ -56,7 +56,6 @@ import {
   gameSetMarked,
   pickExePath,
   listenUpdateProgress,
-  listenSettingsShown,
   listenUpdateAvailable,
   updateReady,
   discardUpdate,
@@ -254,8 +253,24 @@ const vBoxScroll = {
     const leave = (): void => {
       since = 0
     }
+    /** 这次滚轮的位置是不是落在框里（框可能刚被重建，enter 没来得及触发） */
+    const inside = (e: WheelEvent): boolean => {
+      const r = el.getBoundingClientRect()
+      return (
+        e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom
+      )
+    }
     const wheel = (e: WheelEvent): void => {
-      if (!since || performance.now() - since < BOX_HOVER_MS) return
+      // 自动候选列表是随搜索结果重建的：光标一直停在框里时 `pointerenter`
+      // 不会再触发，`since` 永远是 0 —— 表现就是"手动搜索能滚、自动搜索滚不动"。
+      // 所以第一次在框里滚的时候补一次计时，从现在开始算停留。
+      if (!since) {
+        if (!inside(e)) return
+        since = performance.now()
+        e.preventDefault()
+        return
+      }
+      if (performance.now() - since < BOX_HOVER_MS) return
       if (Math.abs(e.deltaY) > BOX_BIG_DELTA || Math.abs(e.deltaX) > 40) {
         since = performance.now()
         return
@@ -1376,39 +1391,15 @@ function resetPos() {
 }
 
 /**
- * 关设置：先把窗口淡出压小，再真的隐藏。
- * 以前是直接 hide，视觉上是"啪"一下消失。
- */
-const leaving = ref(false)
-/** 每次从托盘唤出时重播一次入场动画（窗口是隐藏不是销毁，挂载钩子只跑一次） */
-const entering = ref(false)
-/**
- * 入场动画的开关类。
+ * 关设置：直接隐藏。
  *
- * 短时间内被调两次（挂载一次 + 后端 settings-shown 一次）就会把类名
- * 摘掉再挂上，动画从头再来一遍 —— 用户看到的就是"开的时候闪好几下"。
- * 同一个淡入没走完就忽略新的请求。
+ * 试过"先淡出压小再隐藏"：WebView2 在透明窗口上对每一帧 opacity/transform
+ * 都要重新合成，开和关都会闪；而且关的时候窗口还没真隐藏就又收到一次
+ * `settings-shown`，动画从头播一遍 —— 看着就是"关不掉、又闪了一下"。
+ * 回到最朴素的 show/hide。
  */
-let enterBusy = false
-function playEnter(): void {
-  if (enterBusy || leaving.value) return
-  enterBusy = true
-  entering.value = false
-  requestAnimationFrame(() => {
-    entering.value = true
-    setTimeout(() => {
-      entering.value = false
-      enterBusy = false
-    }, 220)
-  })
-}
 function close() {
-  if (leaving.value) return
-  leaving.value = true
-  setTimeout(() => {
-    leaving.value = false
-    void closeSettingsWindow()
-  }, 130)
+  void closeSettingsWindow()
 }
 
 function quit() {
@@ -1470,7 +1461,6 @@ async function doImport(file: string): Promise<void> {
 
 let offDrop: (() => void) | null = null
 let offUpdateProgress: (() => void) | null = null
-let offShown: (() => void) | null = null
 let offUpdateAvailable: (() => void) | null = null
 
 /* --------------------------------------------------------------- 关于 */
@@ -1906,8 +1896,6 @@ onMounted(async () => {
   offUpdateProgress = await listenUpdateProgress((p) => {
     dlProgress.value = p
   })
-  offShown = await listenSettingsShown(playEnter)
-  playEnter()
   // 上次已经下好、但没重启：恢复成"立即重启"（Rust 侧也会把版本号一起给回来）
   const ready = isTauri ? await updateReady() : null
   if (ready) {
@@ -1960,7 +1948,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   offUpdateProgress?.()
-  offShown?.()
   offUpdateAvailable?.()
   if (procTimer) clearInterval(procTimer)
   cancelAnimationFrame(raf)
@@ -1976,7 +1963,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="win" :class="{ leaving, entering }">
+  <div class="win">
     <header class="titlebar" @pointerdown="onTitleDown" @dblclick="minimizeSelf">
       <div class="brand">
         <img src="/icon.svg" alt="" class="logo" />
@@ -2610,7 +2597,7 @@ onBeforeUnmount(() => {
                   <template v-if="lookTab === 'general'">
                     <Collapse :show="settings.board.on">
                     <h3>显示时机</h3>
-                    <div class="swrow">
+                    <div class="swrow single">
                       <label class="switch">
                         <span>无播放时关闭词板</span>
                         <input
@@ -2620,6 +2607,14 @@ onBeforeUnmount(() => {
                         />
                         <i></i>
                       </label>
+                    </div>
+                    <Collapse :show="settings.behavior.hideWhenIdle">
+                      <p class="hint">
+                        没有播放时词板整个关闭；有歌在放但没有歌词时会留着信息和控件。
+                      </p>
+                    </Collapse>
+                    <!-- 开关和它对应的秒数放一行：分开两行时总要多找一次 -->
+                    <div class="row">
                       <label class="switch">
                         <span>暂停后自动隐藏</span>
                         <input
@@ -2631,15 +2626,8 @@ onBeforeUnmount(() => {
                         />
                         <i></i>
                       </label>
-                    </div>
-                    <Collapse :show="settings.behavior.hideWhenIdle">
-                      <p class="hint">
-                        没有播放时词板整个关闭；有歌在放但没有歌词时会留着信息和控件。
-                      </p>
-                    </Collapse>
-                    <Collapse :show="settings.behavior.hideOnPause">
-                      <div class="row">
-                        <span class="lbl">隐藏延迟</span>
+                      <template v-if="settings.behavior.hideOnPause">
+                        <span class="lbl auto">延迟</span>
                         <input
                           class="num"
                           type="number"
@@ -2650,7 +2638,10 @@ onBeforeUnmount(() => {
                           @change="onPauseDelayInput"
                         />
                         <span class="val">秒</span>
-                      </div>
+                      </template>
+                      <span class="val"></span>
+                    </div>
+                    <Collapse :show="settings.behavior.hideOnPause">
                       <label class="switch">
                         <span>同时隐藏歌词信息与控件</span>
                         <input
@@ -3604,7 +3595,7 @@ onBeforeUnmount(() => {
                         <span class="val"></span>
                       </div>
 
-                      <div class="swrow">
+                      <div class="row">
                         <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
                           <span>锁定时可点击</span>
                           <input
@@ -3618,6 +3609,39 @@ onBeforeUnmount(() => {
                           />
                           <i></i>
                         </label>
+                        <template v-if="settings.media.lockedClickable && settings.media.mode !== 'hover'">
+                          <label class="switch">
+                            <span>延迟点击</span>
+                            <input
+                              type="checkbox"
+                              :checked="settings.media.clickDelay"
+                              @change="
+                                settings.media.clickDelay = ($event.target as HTMLInputElement).checked
+                              "
+                            />
+                            <i></i>
+                          </label>
+                          <input
+                            v-if="settings.media.clickDelay"
+                            v-model.number="settings.media.clickDelaySec"
+                            class="num"
+                            type="number"
+                            min="0"
+                            max="30"
+                            step="0.1"
+                          />
+                          <span v-if="settings.media.clickDelay" class="val">秒</span>
+                        </template>
+                        <span class="val"></span>
+                      </div>
+                      <p
+                        v-if="settings.media.lockedClickable && settings.media.clickDelay && settings.media.mode !== 'hover'"
+                        class="hint"
+                      >
+                        鼠标要在词板上停够这么久，点击才会落到控件上；路过时点不穿。
+                      </p>
+
+                      <div class="swrow single">
                         <label class="switch">
                           <span>控件底色跟随取色</span>
                           <input
@@ -3694,21 +3718,22 @@ onBeforeUnmount(() => {
                         </div>
                         <span class="val"></span>
                       </div>
-                      <div class="swrow">
+                      <div class="swrow single">
                         <label class="switch">
                           <span>无播放时关闭</span>
                           <input v-model="settings.tray.hideIdle" type="checkbox" />
                           <i></i>
                         </label>
+                      </div>
+                      <!-- 开关和它对应的秒数放一行 -->
+                      <div class="row">
                         <label class="switch">
                           <span>暂停后隐藏</span>
                           <input v-model="settings.tray.pauseHide" type="checkbox" />
                           <i></i>
                         </label>
-                      </div>
-                      <Collapse :show="settings.tray.pauseHide">
-                        <div class="row">
-                          <span class="lbl">隐藏延迟</span>
+                        <template v-if="settings.tray.pauseHide">
+                          <span class="lbl auto">延迟</span>
                           <input
                             class="num"
                             type="number"
@@ -3719,8 +3744,9 @@ onBeforeUnmount(() => {
                             @change="onTrayDelayChange"
                           />
                           <span class="val">秒</span>
-                        </div>
-                      </Collapse>
+                        </template>
+                        <span class="val"></span>
+                      </div>
                     </Collapse>
                   </template>
 
@@ -4397,6 +4423,16 @@ section > h3:first-child {
   gap: 12px;
   min-height: 30px;
   margin-bottom: 10px;
+}
+
+/* 行内的小标签（"延迟 3 秒"这种）：不占那一列 78px 的宽度 */
+.lbl.auto {
+  width: auto;
+}
+
+/* 开关放进 .row 时不要被拉伸 */
+.row > .switch {
+  flex: none;
 }
 
 .lbl {
@@ -5257,30 +5293,6 @@ section > h3:first-child {
   place-items: center;
   font-size: 12.5px;
   color: rgba(255, 255, 255, 0.34);
-}
-
-.win.entering {
-  animation: win-in 190ms cubic-bezier(0.22, 0.61, 0.36, 1);
-}
-
-.win.leaving {
-  opacity: 0;
-  transform: scale(0.985);
-  transition:
-    opacity 130ms ease,
-    transform 130ms ease;
-}
-
-/* 只做淡入。
-   以前带 transform: scale()，透明窗口 + WebView2 会对缩放中的每一帧
-   重新合成一遍，看着就是"开的时候闪好几下"。只改 opacity 不闪。 */
-@keyframes win-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
 }
 
 .mono {

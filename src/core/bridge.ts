@@ -586,6 +586,15 @@ export async function setMediaClickable(on: boolean): Promise<void> {
   await call('set_media_clickable', { on })
 }
 
+/**
+ * 锁定可点时的防误触延迟（毫秒）。
+ *
+ * 光标要在词板上停够这么久，点击才真的落到控件上；0 = 不延迟。
+ */
+export async function setClickDelay(ms: number): Promise<void> {
+  await call('set_click_delay', { ms })
+}
+
 /** 上报控件在窗口内的物理像素矩形（按钮栏 + 进度条），供 WM_NCHITTEST 判断 */
 export async function setMediaRects(rects: [number, number, number, number][]): Promise<void> {
   await call('set_media_rects', { rects })
@@ -802,8 +811,9 @@ export function trayLine(
   second = '',
   title = '',
   artist = '',
+  playing = false,
 ) {
-  return call<void>('tray_line', { text, key, color, second, title, artist })
+  return call<void>('tray_line', { text, key, color, second, title, artist, playing })
 }
 
 /** 封面：宽高传 0 表示这次没有封面 */

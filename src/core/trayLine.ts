@@ -102,15 +102,7 @@ export const trayArtist = computed(() => {
  *
  * 「显示范围预览」打开时即使没歌也要画一条 —— 用户就是要看这条多宽、摆在哪。
  */
-export const trayShown = computed(() => {
-  if (trayText.value) return trayText.value
-  if (trayTitle.value || trayArtist.value) return ''
-  if (!settings.tray.debug) return ''
-  const where = settings.tray.autoAvoid
-    ? '自动避让'
-    : `固定${settings.tray.position === 'left' ? '左' : settings.tray.position === 'right' ? '右' : '中'}`
-  return `最宽 ${settings.tray.maxWidth}px · ${where}`
-})
+export const trayShown = computed(() => trayText.value)
 
 /**
  * 这一句要用的颜色，`#aarrggbb`。
@@ -143,7 +135,8 @@ export const trayKey = computed(() =>
  */
 export const traySecond = computed(() => {
   const t = settings.tray
-  if (t.lines !== 'double') return ''
+  // 关掉「歌词」这一项时，第二行也不该冒出来
+  if (!t.showLyric || t.lines !== 'double') return ''
   const d = runtime.doc
   const i = trayIdx.value
   if (!d || i < 0 || i >= d.lines.length) return ''
