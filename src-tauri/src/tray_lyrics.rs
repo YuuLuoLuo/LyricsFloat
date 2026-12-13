@@ -70,7 +70,7 @@ pub struct TrayCfg {
     /// 封面在 left / right
     #[serde(default = "default_cover_side")]
     pub cover_side: String,
-    /// 鼠标停留 1 秒后显示媒体控件
+    /// 鼠标停留 0.3 秒后显示媒体控件
     #[serde(default)]
     pub media: bool,
 }
@@ -338,6 +338,8 @@ pub async fn tray_line(
     key: u64,
     color: String,
     second: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
 ) {
     if !tray_native::alive() {
         return;
@@ -345,10 +347,13 @@ pub async fn tray_line(
     if !color.trim().is_empty() {
         tray_native::set_color(parse_hex_color(&color));
     }
-    let changed = tray_native::set_text(text, key);
-    if let Some(second) = second {
-        tray_native::set_second(second);
-    }
+    let changed = tray_native::set_line(
+        text,
+        second.unwrap_or_default(),
+        title.unwrap_or_default(),
+        artist.unwrap_or_default(),
+        key,
+    );
     // 换句顺手重算一次位置：任务栏上的图标是会变的（开新程序、图标重排、
     // 通知区冒出来），只在"改设置"时算一次的话，避让就会一直按老空档摆 ——
     // 看着就是"切换句子时自动避让不生效，压在图标上"。
@@ -464,6 +469,16 @@ fn start_keeper(app: tauri::AppHandle) {
                 // 该显示的话就重建一个，挂到新的任务栏上 —— 新任务栏的位置/图标
                 // 全都变了，所以重建完必须重新摆一次，不能沿用老坐标。
                 if is_running() && ensure_window(&app).is_ok() {
+                    let _ = place_blocking(&app);
+                }
+                continue;
+            }
+            // 窗口还活着但已经不在当前任务栏下面：改任务栏对齐方式 / 图标缩放
+            // 都会重启 explorer，旧窗口会"留着但不是新的那根任务栏的子窗口"，
+            // 表现出来就是任务栏歌词凭空消失。重新挂一次父窗口就地救回来。
+            if !tray_native::attached() {
+                tray_native::reattach();
+                if is_running() {
                     let _ = place_blocking(&app);
                 }
                 continue;

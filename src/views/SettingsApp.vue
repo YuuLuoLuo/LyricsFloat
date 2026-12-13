@@ -28,7 +28,7 @@ import { ABOUT } from '../core/about'
 import { lyricColors } from '../core/theme'
 import { useNumDraft } from '../core/useNumDraft'
 import { applyBoardOn, applyTrayOn } from '../core/panelSync'
-import { trayColor, trayText } from '../core/trayLine'
+import { trayArtist, trayColor, trayText, trayTitle } from '../core/trayLine'
 import type { LyricLine } from '../core/types'
 import type { GameApp, GameOverrides } from '../core/store'
 import type { PlayerInfo } from '../core/bridge'
@@ -365,9 +365,13 @@ const trayPrevSlot = computed(() => {
   const t = settings.tray
   // 1920 逻辑像素当参考屏宽：最大宽度占屏宽的比例，落到预览条上就是宽度比例
   const pct = Math.max(20, Math.min(94, Math.round((t.maxWidth / 1920) * 100)))
+  // 带封面 / 歌名时这一条本来就要宽一些：按真实比例会有三分之一的地方被
+  // 封面的方块和歌名占掉，歌词只剩零宽、看着像坏了。给个下限，宁可比例不准
+  const floor = t.cover || t.showTitle || t.showArtist ? 46 : 20
+  const shown = Math.max(pct, floor)
   const margin =
     t.position === 'left' ? '0 auto 0 0' : t.position === 'right' ? '0 0 0 auto' : '0 auto'
-  return { width: `${pct}%`, margin }
+  return { width: `${shown}%`, margin }
 })
 
 /** `#aarrggbb`（Rust 那套）→ CSS 认的 rgba() */
@@ -396,6 +400,10 @@ const trayPrevStyle = computed(() => {
 })
 
 const trayPrevText = computed(() => trayText.value || '这一句歌词会显示在这里')
+/** 预览里的歌名 / 歌手：跟真实窗口一样，是独立的一块 */
+const trayPrevInfo = computed(() =>
+  [trayTitle.value, trayArtist.value].filter(Boolean).join('  ·  '),
+)
 
 const trayPrevHint = computed(() => {
   const t = settings.tray
@@ -1374,11 +1382,24 @@ function resetPos() {
 const leaving = ref(false)
 /** 每次从托盘唤出时重播一次入场动画（窗口是隐藏不是销毁，挂载钩子只跑一次） */
 const entering = ref(false)
+/**
+ * 入场动画的开关类。
+ *
+ * 短时间内被调两次（挂载一次 + 后端 settings-shown 一次）就会把类名
+ * 摘掉再挂上，动画从头再来一遍 —— 用户看到的就是"开的时候闪好几下"。
+ * 同一个淡入没走完就忽略新的请求。
+ */
+let enterBusy = false
 function playEnter(): void {
+  if (enterBusy || leaving.value) return
+  enterBusy = true
   entering.value = false
   requestAnimationFrame(() => {
     entering.value = true
-    setTimeout(() => (entering.value = false), 200)
+    setTimeout(() => {
+      entering.value = false
+      enterBusy = false
+    }, 220)
   })
 }
 function close() {
@@ -2030,6 +2051,8 @@ onBeforeUnmount(() => {
                 :class="{ dbg: settings.tray.debug }"
                 :style="trayPrevSlot"
               >
+                <span v-if="settings.tray.cover" class="tbcover"></span>
+                <span v-if="trayPrevInfo" class="tbinfo">{{ trayPrevInfo }}</span>
                 <span class="tbtext" :style="trayPrevStyle">{{ trayPrevText }}</span>
               </div>
               <span class="tbico"></span>
@@ -3479,7 +3502,6 @@ onBeforeUnmount(() => {
                         <i></i>
                       </label>
                     </div>
-                    <p class="hint">独立开关：不开「显示歌词信息」也能单独用。</p>
 
                     <Collapse :show="settings.media.show">
                       <div class="row">
@@ -3893,12 +3915,46 @@ onBeforeUnmount(() => {
                         <i></i>
                       </label>
                     </div>
-                    <div class="swrow single">
-                      <label class="switch">
-                        <span>显示封面</span>
-                        <input v-model="settings.tray.cover" type="checkbox" />
-                        <i></i>
-                      </label>
+                    <div class="row">
+                      <span class="lbl">显示部件</span>
+                      <div class="grow partchips">
+                        <button
+                          class="chipbtn"
+                          :class="{ on: settings.tray.cover }"
+                          @click="settings.tray.cover = !settings.tray.cover"
+                        >
+                          封面
+                        </button>
+                        <button
+                          class="chipbtn"
+                          :class="{ on: settings.tray.showLyric }"
+                          @click="settings.tray.showLyric = !settings.tray.showLyric"
+                        >
+                          歌词
+                        </button>
+                        <button
+                          class="chipbtn"
+                          :class="{ on: settings.tray.showTitle }"
+                          @click="settings.tray.showTitle = !settings.tray.showTitle"
+                        >
+                          歌名
+                        </button>
+                        <button
+                          class="chipbtn"
+                          :class="{ on: settings.tray.showArtist }"
+                          @click="settings.tray.showArtist = !settings.tray.showArtist"
+                        >
+                          歌手
+                        </button>
+                        <button
+                          class="chipbtn"
+                          :class="{ on: settings.tray.media }"
+                          @click="settings.tray.media = !settings.tray.media"
+                        >
+                          控件
+                        </button>
+                      </div>
+                      <span class="val"></span>
                     </div>
                     <div v-if="settings.tray.cover" class="row">
                       <span class="lbl">封面位置</span>
@@ -3917,35 +3973,6 @@ onBeforeUnmount(() => {
                         </button>
                       </div>
                       <span class="val"></span>
-                    </div>
-                    <div class="swrow single">
-                      <label class="switch">
-                        <span>悬停显示媒体控件</span>
-                        <input v-model="settings.tray.media" type="checkbox" />
-                        <i></i>
-                      </label>
-                    </div>
-                    <p class="hint">
-                      鼠标在任务栏歌词上停留 1 秒变成上一曲 / 播放 / 下一曲，移开恢复。
-                    </p>
-
-                    <h3>内容</h3>
-                    <div class="swrow three">
-                      <label class="switch">
-                        <span>歌名</span>
-                        <input v-model="settings.tray.showTitle" type="checkbox" />
-                        <i></i>
-                      </label>
-                      <label class="switch">
-                        <span>歌手</span>
-                        <input v-model="settings.tray.showArtist" type="checkbox" />
-                        <i></i>
-                      </label>
-                      <label class="switch">
-                        <span>歌词</span>
-                        <input v-model="settings.tray.showLyric" type="checkbox" />
-                        <i></i>
-                      </label>
                     </div>
                     <div class="row">
                       <span class="lbl">没有歌词时</span>
@@ -5244,14 +5271,15 @@ section > h3:first-child {
     transform 130ms ease;
 }
 
+/* 只做淡入。
+   以前带 transform: scale()，透明窗口 + WebView2 会对缩放中的每一帧
+   重新合成一遍，看着就是"开的时候闪好几下"。只改 opacity 不闪。 */
 @keyframes win-in {
   from {
     opacity: 0;
-    transform: scale(0.985);
   }
   to {
     opacity: 1;
-    transform: none;
   }
 }
 
@@ -5303,8 +5331,28 @@ section > h3:first-child {
   box-shadow: inset 0 0 0 1px rgba(127, 212, 255, 0.35);
 }
 
+/* 预览里的封面：跟真实窗口一个比例（高度七成八、圆角） */
+.tbcover {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  margin-right: 6px;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.08));
+}
+
+/* 歌名 / 歌手固定在最前面，淡一档 */
+.tbinfo {
+  flex: none;
+  margin-right: 8px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.62);
+  white-space: nowrap;
+}
+
 .tbtext {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;

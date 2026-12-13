@@ -241,7 +241,7 @@ export interface AppSettings {
     cover: boolean
     /** 封面在左 / 右 */
     coverSide: 'left' | 'right'
-    /** 鼠标停留 1 秒后显示媒体控件 */
+    /** 鼠标停留 0.3 秒后显示媒体控件 */
     media: boolean
     /** 超长处理 */
     scroll: 'scroll' | 'ellipsis' | 'shrink'

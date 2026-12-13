@@ -25,7 +25,7 @@ import {
   trayCover,
   trayPlaying,
 } from './core/bridge'
-import { trayShown, trayKey, trayColor, traySecond } from './core/trayLine'
+import { trayShown, trayKey, trayColor, traySecond, trayTitle, trayArtist } from './core/trayLine'
 import { vizCfg, applyBoardOn, applyTrayOn } from './core/panelSync'
 
 /**
@@ -109,7 +109,14 @@ function pushTray(): void {
  */
 function pushTrayLine(): void {
   if (!isTauri) return
-  void trayLine(trayShown.value, trayKey.value, trayColor.value, traySecond.value)
+  void trayLine(
+    trayShown.value,
+    trayKey.value,
+    trayColor.value,
+    traySecond.value,
+    trayTitle.value,
+    trayArtist.value,
+  )
 }
 
 /**
@@ -352,7 +359,7 @@ onMounted(async () => {
     )
     pushTray()
     // 任务栏那一行字：换句 / 换色 / 换内容时推一次
-    watch([trayShown, trayKey, trayColor, traySecond], () => pushTrayLine())
+    watch([trayShown, trayKey, trayColor, traySecond, trayTitle, trayArtist], () => pushTrayLine())
     pushTrayLine()
     // 封面 + 播放状态（媒体控件那个按钮要画对）
     watch(

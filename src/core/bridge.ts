@@ -476,8 +476,9 @@ export async function hideSelf(): Promise<void> {
 export async function minimizeSelf(): Promise<void> {
   if (!isTauri) return
   try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window')
-    await getCurrentWindow().minimize()
+    // 走 Rust：tao 的 minimize() 在无边框 + 透明窗口上会让窗口直接"消失"
+    // （没有任务栏按钮），后端会先补齐窗口样式位再最小化
+    await call<void>('minimize_settings')
   } catch {
     /* ignore */
   }
@@ -790,9 +791,19 @@ export function trayApply(cfg: {
  *
  * `color` 是 `#aarrggbb`；封面取色和间奏淡化都已经算在里面了。
  * `key` 变了才播换句动画。
+ *
+ * `title` / `artist` 单独给：歌名和歌手是**固定**的一块，不参与换句动画，
+ * 混进 `text` 里就没法分开画（以前是拼成一串的）。
  */
-export function trayLine(text: string, key: number, color: string, second = '') {
-  return call<void>('tray_line', { text, key, color, second })
+export function trayLine(
+  text: string,
+  key: number,
+  color: string,
+  second = '',
+  title = '',
+  artist = '',
+) {
+  return call<void>('tray_line', { text, key, color, second, title, artist })
 }
 
 /** 封面：宽高传 0 表示这次没有封面 */

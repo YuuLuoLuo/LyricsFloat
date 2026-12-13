@@ -61,31 +61,50 @@ export const trayIdle = computed(() => {
   return runtime.time - d.lines[i].start > 12000
 })
 
-/** 拼出这一行要显示的内容：按设置决定带不带歌名 / 歌手 */
+/** 这一句的歌词（纯歌词，不带歌名歌手）。没有歌词时是空串。 */
 export const trayText = computed(() => {
   const d = runtime.doc
   const i = trayIdx.value
   const line = d && i >= 0 && i < d.lines.length ? d.lines[i].text.trim() : ''
   const t = settings.tray
-  // 这一句没有词（还没唱到第一句 / 间奏空行 / 整首没词）时，**只看「没有歌词时」**：
-  // 以前会把「歌名」开关拼进来，于是选了「隐藏」照样显示歌名，等于这一项没作用。
-  if (t.showLyric && !line) {
-    return t.noLyric === 'title' ? runtime.trackTitle || '' : ''
-  }
-  const parts: string[] = []
-  if (t.showTitle && runtime.trackTitle) parts.push(runtime.trackTitle)
-  if (t.showArtist && runtime.trackArtist) parts.push(runtime.trackArtist)
-  if (t.showLyric && line) parts.push(line)
-  return parts.join('  ·  ')
+  if (!t.showLyric) return ''
+  return line
 })
 
 /**
- * 实际画出来的那一行。
+ * 歌名 / 歌手：**独立的一块**，固定在文字区开头，不跟着换句动画动。
+ *
+ * 以前是拼进 `trayText` 里的（`歌名 · 歌手 · 歌词`），于是每次换句整串一起淡出，
+ * 歌名跟着闪；现在分开放，原生窗口那边只让歌词那一行动。
+ */
+export const trayTitle = computed(() => {
+  const t = settings.tray
+  const d = runtime.doc
+  const i = trayIdx.value
+  const line = d && i >= 0 && i < d.lines.length ? d.lines[i].text.trim() : ''
+  // 没有歌词、「没有歌词时」选了只显示歌名：这时歌名就是主内容
+  if (t.showLyric && !line && t.noLyric === 'title') return runtime.trackTitle || ''
+  return t.showTitle ? runtime.trackTitle || '' : ''
+})
+
+export const trayArtist = computed(() => {
+  const t = settings.tray
+  const d = runtime.doc
+  const i = trayIdx.value
+  const line = d && i >= 0 && i < d.lines.length ? d.lines[i].text.trim() : ''
+  // 没有歌词时只显示歌名，不把歌手也堆上去
+  if (t.showLyric && !line && t.noLyric === 'title') return ''
+  return t.showArtist ? runtime.trackArtist || '' : ''
+})
+
+/**
+ * 实际画出来的那一行歌词。
  *
  * 「显示范围预览」打开时即使没歌也要画一条 —— 用户就是要看这条多宽、摆在哪。
  */
 export const trayShown = computed(() => {
   if (trayText.value) return trayText.value
+  if (trayTitle.value || trayArtist.value) return ''
   if (!settings.tray.debug) return ''
   const where = settings.tray.autoAvoid
     ? '自动避让'
