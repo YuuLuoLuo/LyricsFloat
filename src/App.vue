@@ -92,6 +92,7 @@ function pushTray(): void {
       lines: t.lines,
       cover: t.cover,
       coverSide: t.coverSide,
+      infoPos: t.infoPos,
       media: t.media,
     }).then(() => {
       // 样式下发表里带的是单色，封面取色时那一步会把颜色重置回单色 ——

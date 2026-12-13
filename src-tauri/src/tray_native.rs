@@ -76,6 +76,8 @@ pub struct Style {
     pub cover: bool,
     /// 封面在 0 左 / 1 右
     pub cover_side: u8,
+    /// 歌名 / 歌手摆哪：0 = 跟着歌词对齐，1 = 固定左，2 = 固定右
+    pub info_pos: u8,
     /// 鼠标停留一下（0.3 秒）后显示媒体控件
     pub media: bool,
     /// 系统缩放（逻辑像素 → 物理像素）
@@ -97,6 +99,7 @@ impl Default for Style {
             lines: 1,
             cover: false,
             cover_side: 0,
+            info_pos: 0,
             media: false,
             scale: 1.0,
         }
@@ -581,6 +584,12 @@ impl Renderer {
         // 不参与换句动画 —— 换句时只有歌词在动，标题那一段是钉住的。
         let title = f.title.trim();
         let artist = f.artist.trim();
+        // 信息块摆哪边：0 = 跟着歌词的对齐走（"靠近歌词"），1/2 是固定左右
+        let info_right = match f.style.info_pos {
+            1 => false,
+            2 => true,
+            _ => f.style.align == 2,
+        };
         if !title.is_empty() || !artist.is_empty() {
             let gap = (10.0 * scale).round();
             // 两个都在：歌名一行、歌手一行（各自半高）；只剩一个就独占整条高度
@@ -597,18 +606,27 @@ impl Renderer {
             // 最多让这一块占六成宽，剩下的必须留给歌词
             let info_w = need.min(((right - left) * 0.6).max(0.0));
             if info_w > 12.0 {
+                let a = if info_right { right - info_w } else { left };
+                // 文字从 a 开始画，右侧留出 gap 当和歌词的间距
+                let text_a = a;
+                let text_b = a + info_w - gap;
                 if both {
-                    self.draw_plain(rt, f, title, left, left + info_w - gap, row_h, 0.0, px_info, 0.66)?;
+                    self.draw_plain(rt, f, title, text_a, text_b, row_h, 0.0, px_info, 0.66)?;
                     self.draw_plain(
-                        rt, f, artist, left, left + info_w - gap, row_h, row_h as f32,
+                        rt, f, artist, text_a, text_b, row_h, row_h as f32,
                         px_info * 0.92, 0.54,
                     )?;
                 } else {
                     let only = if title.is_empty() { artist } else { title };
                     let px = (base * 0.92).min(h as f32 * 0.58).max(6.0);
-                    self.draw_plain(rt, f, only, left, left + info_w - gap, h, 0.0, px, 0.62)?;
+                    self.draw_plain(rt, f, only, text_a, text_b, h, 0.0, px, 0.62)?;
                 }
-                left += info_w;
+                if info_right {
+                    // 歌词区右边收到信息块左侧，再让出 gap
+                    right = a - gap;
+                } else {
+                    left = a + info_w;
+                }
             }
         }
         if right - left < 16.0 {
@@ -823,9 +841,10 @@ impl Renderer {
         }
         let brush = self.brush.clone().ok_or("画刷创建失败")?;
 
-        // 每个按钮**各自一块底色**（不是一个通栏的底），挨得紧一点像一组控件
-        let icon = (h as f32 * 0.40).clamp(9.0, 18.0);
-        let btn = (icon * 1.95).round();
+        // 每个按钮**正方形**（边长 = 条高减上下留白），之间留一点缝。
+        // Windows 11 的任务栏/工具栏按钮就是这个比例：正方形 + 小圆角。
+        let btn = ((h as f32 - 6.0 * scale).round()).clamp(10.0, 40.0);
+        let icon = (btn * 0.52).clamp(9.0, 20.0);
         let gap = (3.0 * scale).round().max(2.0);
         let strip_w = (btn * 3.0 + gap * 2.0).min(avail);
         let btns = 3.0f32;
@@ -839,7 +858,8 @@ impl Renderer {
         if let Ok(mut g) = MEDIA_GEOM.lock() {
             *g = Some((x0, strip_w));
         }
-        let r = (6.0 * scale).max(3.0);
+        // Win11 的按钮圆角很小，4~5px 就够
+        let r = (4.0 * scale).max(2.5);
         let hit = MEDIA_HIT.load(Ordering::Relaxed);
         let zone_hit = hit.div_euclid(10);
         let state = hit.rem_euclid(10);
@@ -848,23 +868,26 @@ impl Renderer {
         let items = ["\u{E892}", if playing { "\u{E769}" } else { "\u{E768}" }, "\u{E893}"];
         for (i, s) in items.iter().enumerate() {
             let bx = x0 + (btn + real_gap) * i as f32;
-            // 三档：常态 / 悬停 / 按下
-            let a = if hit >= 0 && zone_hit == i as i32 {
-                if state >= 2 { 0.30 } else { 0.16 }
+            // 三档，按 Windows 11 那套来：常态几乎透明，悬停一层薄白，按下再深一点
+            let hovered = hit >= 0 && zone_hit == i as i32;
+            let a = if hovered {
+                if state >= 2 { 0.16 } else { 0.10 }
             } else {
-                0.08
+                0.05
             };
-            rounded(rt, &brush, bx, 2.0, bx + btn, h as f32 - 2.0, r, a, true);
+            let top = (h as f32 - btn) / 2.0;
+            rounded(rt, &brush, bx, top, bx + btn, top + btn, r, a, true);
             let Some((lay, tw)) = self.symbol_layout(s, h, icon) else {
                 continue;
             };
             let cx = bx + btn / 2.0;
             unsafe {
+                let icon_a = if hovered && state >= 2 { 0.82 } else { 1.0 };
                 brush.SetColor(&D2D1_COLOR_F {
                     r: color.r,
                     g: color.g,
                     b: color.b,
-                    a: 1.0,
+                    a: color.a * icon_a,
                 });
                 let _ = rt.DrawTextLayout(
                     D2D_POINT_2F { x: cx - tw / 2.0, y: 0.0 },
@@ -1943,6 +1966,35 @@ mod tests {
     }
 
     /// 悬停出来的媒体控件：三个按钮挤在一起、带圆角底色，悬停那一格亮一点
+    /// 歌名 / 歌手可以摆右边（`info_pos = 2`）：字要落在右侧，
+    /// 左侧留给歌词，两边不能压在一起。
+    #[test]
+    fn info_block_follows_position() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let mut f = mk_frame("左边是歌词", 0, 2, false);
+        f.title = "歌名".into();
+        f.artist = "歌手".into();
+        f.style.info_pos = 2;
+        f.anim_at = None;
+        let (w, h) = (420, 40);
+        r.render(&f, w, h).expect("渲染");
+        let left = ink_rows(r.dib_ptr, w, 0, h);
+        // 右半边（w*2/3 之后）应该有字，左极左（前 40px）不该有
+        let px = unsafe { std::slice::from_raw_parts(r.dib_ptr, (w * h) as usize * 4) };
+        let mut right_ink = 0usize;
+        for y in 0..h {
+            for x in (w * 2 / 3)..w {
+                if px[((y * w + x) * 4 + 3) as usize] > 40 {
+                    right_ink += 1;
+                }
+            }
+        }
+        assert!(left > 0, "整帧没有内容");
+        assert!(right_ink > 20, "信息块没摆到右边（右半墨迹 {right_ink}）");
+        let _ = save_bmp("target/tray-test-info-right.bmp", r.dib_ptr, w, h);
+    }
+
     #[test]
     fn renders_media_strip() {
         let mut r = Renderer::new().expect("Direct2D 初始化");

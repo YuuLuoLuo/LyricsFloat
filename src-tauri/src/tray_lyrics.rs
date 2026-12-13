@@ -70,6 +70,9 @@ pub struct TrayCfg {
     /// 封面在 left / right
     #[serde(default = "default_cover_side")]
     pub cover_side: String,
+    /// 歌名 / 歌手摆哪：auto = 跟着歌词对齐，left / right = 固定
+    #[serde(default = "default_info_pos")]
+    pub info_pos: String,
     /// 鼠标停留 0.3 秒后显示媒体控件
     #[serde(default)]
     pub media: bool,
@@ -85,6 +88,10 @@ fn default_lines() -> String {
 
 fn default_cover_side() -> String {
     "left".into()
+}
+
+fn default_info_pos() -> String {
+    "auto".into()
 }
 
 impl Default for TrayCfg {
@@ -113,6 +120,7 @@ impl Default for TrayCfg {
             lines: default_lines(),
             cover: false,
             cover_side: default_cover_side(),
+            info_pos: default_info_pos(),
             media: false,
         }
     }
@@ -429,6 +437,11 @@ fn style_of(c: &TrayCfg, scale: f32) -> tray_native::Style {
         lines: if c.lines == "double" { 2 } else { 1 },
         cover: c.cover,
         cover_side: if c.cover_side == "right" { 1 } else { 0 },
+        info_pos: match c.info_pos.as_str() {
+            "left" => 1,
+            "right" => 2,
+            _ => 0,
+        },
         media: c.media,
         scale,
     }

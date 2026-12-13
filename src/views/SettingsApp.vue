@@ -3595,7 +3595,7 @@ onBeforeUnmount(() => {
                         <span class="val"></span>
                       </div>
 
-                      <div class="row">
+                      <div class="row wide">
                         <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
                           <span>锁定时可点击</span>
                           <input
@@ -3609,7 +3609,10 @@ onBeforeUnmount(() => {
                           />
                           <i></i>
                         </label>
-                        <template v-if="settings.media.lockedClickable && settings.media.mode !== 'hover'">
+                        <span
+                          v-if="settings.media.lockedClickable && settings.media.mode !== 'hover'"
+                          class="delaygrp"
+                        >
                           <label class="switch">
                             <span>延迟点击</span>
                             <input
@@ -3631,7 +3634,7 @@ onBeforeUnmount(() => {
                             step="0.1"
                           />
                           <span v-if="settings.media.clickDelay" class="val unit">秒</span>
-                        </template>
+                        </span>
                         <span class="val"></span>
                       </div>
                       <p
@@ -3978,6 +3981,30 @@ onBeforeUnmount(() => {
                           @click="settings.tray.media = !settings.tray.media"
                         >
                           控件
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <div v-if="settings.tray.showTitle || settings.tray.showArtist" class="row">
+                      <span class="lbl">歌名歌手</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.infoPos === 'auto' }"
+                          @click="settings.tray.infoPos = 'auto'"
+                        >
+                          靠近歌词
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.infoPos === 'left' }"
+                          @click="settings.tray.infoPos = 'left'"
+                        >
+                          左
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.infoPos === 'right' }"
+                          @click="settings.tray.infoPos = 'right'"
+                        >
+                          右
                         </button>
                       </div>
                       <span class="val"></span>
@@ -5222,6 +5249,19 @@ section > h3:first-child {
   background: rgba(255, 255, 255, 0.08);
   font-family: 'Cascadia Mono', Consolas, monospace;
   font-size: 11px;
+}
+
+/* 间隔加宽的普通行：用在"开关 + 它的数值"这种并列关系上，
+   间距跟 .swrow 里两个开关之间（26px）一致 */
+.row.wide {
+  gap: 26px;
+}
+
+/* 开关和它自己的数值挨紧一点，别跟旁边那一组混在一起 */
+.delaygrp {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 /* 紧跟在数字框后面的单位：贴住输入框，不要按列右对齐 */

@@ -248,6 +248,8 @@ export interface AppSettings {
     cover: boolean
     /** 封面在左 / 右 */
     coverSide: 'left' | 'right'
+    /** 歌名 / 歌手摆哪：auto = 靠近歌词（跟对齐走），left / right = 固定 */
+    infoPos: 'auto' | 'left' | 'right'
     /** 鼠标停留 0.3 秒后显示媒体控件 */
     media: boolean
     /** 超长处理 */
@@ -474,6 +476,7 @@ export const DEFAULTS: AppSettings = {
     transSecond: false,
     cover: false,
     coverSide: 'left',
+    infoPos: 'auto',
     media: false,
     noLyric: 'title',
     padX: 12,

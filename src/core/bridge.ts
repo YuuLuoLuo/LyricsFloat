@@ -790,6 +790,7 @@ export function trayApply(cfg: {
   lines: string
   cover: boolean
   coverSide: string
+  infoPos: string
   media: boolean
 }) {
   return call<TrayPlacement | null>('tray_apply', { cfg })
