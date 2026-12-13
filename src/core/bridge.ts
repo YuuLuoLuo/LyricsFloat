@@ -778,7 +778,6 @@ export function trayApply(cfg: {
   anim: string
   animDir: string
   lines: string
-  trans: boolean
   cover: boolean
   coverSide: string
   media: boolean

@@ -90,7 +90,6 @@ function pushTray(): void {
       anim: t.anim,
       animDir: t.animDir,
       lines: t.lines,
-      trans: t.transSecond,
       cover: t.cover,
       coverSide: t.coverSide,
       media: t.media,

@@ -59,11 +59,11 @@ pub struct TrayCfg {
     #[serde(default = "default_anim_dir")]
     pub anim_dir: String,
     /// single / double：双行 = 当前句 + 下一句（或翻译）
+    ///
+    /// 第二行**文字**由前端算好再传（`tray_line` 的 `second`），这里只留行数；
+    /// "优先翻译"是前端选内容时的事，后端不需要知道。
     #[serde(default = "default_lines")]
     pub lines: String,
-    /// 双行时第二行优先用翻译
-    #[serde(default)]
-    pub trans: bool,
     /// 显示封面
     #[serde(default)]
     pub cover: bool,
@@ -111,7 +111,6 @@ impl Default for TrayCfg {
             anim: "fade".into(),
             anim_dir: default_anim_dir(),
             lines: default_lines(),
-            trans: false,
             cover: false,
             cover_side: default_cover_side(),
             media: false,
