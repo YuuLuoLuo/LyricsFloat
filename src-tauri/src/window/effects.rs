@@ -185,6 +185,7 @@ pub fn set_click_through(win: &WebviewWindow, on: bool) {
 /// 层级一次做完，顺便 `SWP_NOACTIVATE` 保证不抢焦点。
 ///
 /// 坐标一律是**物理像素**（调用方自己按 scale_factor 换算）。
+#[allow(dead_code)]
 pub fn place_topmost(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
     #[cfg(target_os = "windows")]
     {
@@ -198,11 +199,27 @@ pub fn place_topmost(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+/// 置顶位的开关。设置窗在前台时要把词板降下来，
+/// 否则词板画在设置上面、点击却落到设置里（命中顺序和看到的顺序不一致）。
+pub fn set_topmost(win: &WebviewWindow, on: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::set_topmost(hwnd, on);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (win, on);
+    }
+}
+
 /// 只把窗口重新抬到最顶层，不动位置尺寸、不抢焦点。
 ///
 /// 任务栏（`Shell_TrayWnd`）自己就是 TOPMOST，用户点它一下，资源管理器会把它
 /// 抬到最顶层带里、排到我们前面 —— 表现就是「一点任务栏，歌词就沉到下面去了」。
 /// 所以要定期重贴一次，让歌词始终压在任务栏上。
+#[allow(dead_code)]
 pub fn topmost_only(win: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
@@ -243,11 +260,27 @@ pub fn subclass_frameless(win: &WebviewWindow) -> bool {
 /// 归零），帧一旦缓存下来，之后样式位再干净也不会自动重画 —— 任务栏上就留着一条
 /// 白底标题栏，PrintWindow 抓不到它、样式位查出来也是干净的，特别难查。
 /// 明确告诉 DWM"整窗都是客户区"，它的标题栏渲染路径就彻底关掉了。
+#[allow(dead_code)]
 pub fn dwm_frameless(win: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         if let Some(hwnd) = hwnd_of(win) {
             imp::dwm_frameless(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
+/// 把窗口抬到最前并抢焦点。设置窗被别的窗口压住（或最小化）时，
+/// 托盘点一下应该真的"叫出来"，而不是只让它在后面闪一下。
+pub fn bring_to_front(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = hwnd_of(win) {
+            imp::bring_to_front(hwnd);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -279,7 +312,8 @@ mod imp {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER,
         SWP_SHOWWINDOW, WS_BORDER,
         WS_CAPTION, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
         WS_EX_STATICEDGE, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
@@ -290,7 +324,8 @@ mod imp {
     pub const ACCENT_ACRYLIC: u32 = 4;
 
     /// 移动 + 改尺寸 + 置顶 + 显示，一次 SetWindowPos 做完。
-    pub fn place_topmost(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    #[allow(dead_code)]
+pub fn place_topmost(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -304,8 +339,52 @@ mod imp {
         }
     }
 
+    /// 抬到最前 + 抢焦点；最小化状态先还原。
+    ///
+    /// `SetForegroundWindow` 在后台进程上调会被系统拦（只闪任务栏），
+    /// 但从托盘点击进来的这一下算用户输入，允许通过；再配一次
+    /// `BringWindowToTop` 兜住"窗口在前台但被同类窗口压住"的情况。
+    pub fn bring_to_front(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// 置顶位开关（不进 TOPMOST 带，但排到同级最前）
+    pub fn set_topmost(hwnd: HWND, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE};
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     /// 只重贴置顶层，位置尺寸都不动。
-    pub fn topmost_only(hwnd: HWND) {
+    #[allow(dead_code)]
+pub fn topmost_only(hwnd: HWND) {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -601,7 +680,8 @@ mod imp {
         unsafe { SetWindowSubclass(hwnd, Some(frameless_proc), SUBCLASS_ID, 0).as_bool() }
     }
 
-    pub fn dwm_frameless(hwnd: HWND) {
+    #[allow(dead_code)]
+pub fn dwm_frameless(hwnd: HWND) {
         use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
         use windows::Win32::UI::Controls::MARGINS;
         let m = MARGINS {

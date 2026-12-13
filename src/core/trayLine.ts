@@ -116,3 +116,20 @@ export const trayColor = computed(() => {
 export const trayKey = computed(() =>
   lineKey(`${runtime.trackTitle}\u{2}${runtime.trackArtist}`, trayIdx.value),
 )
+
+/**
+ * 双行模式的第二行：有翻译就用翻译，否则显示下一句。
+ *
+ * 单行模式下是空串，原生窗口那边看到空串就只画一行。
+ */
+export const traySecond = computed(() => {
+  const t = settings.tray
+  if (t.lines !== 'double') return ''
+  const d = runtime.doc
+  const i = trayIdx.value
+  if (!d || i < 0 || i >= d.lines.length) return ''
+  const cur = d.lines[i]
+  if (t.transSecond && cur.trans && cur.trans.trim()) return cur.trans.trim()
+  const nxt = d.lines[i + 1]
+  return nxt && nxt.text ? nxt.text.trim() : ''
+})

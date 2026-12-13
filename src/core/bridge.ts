@@ -697,6 +697,8 @@ export interface NativeHandlers {
   onGameMode?: (p: GamePayload) => void
   onViz?: (p: VizFrame) => void
   onUpdateProgress?: (p: UpdateProgress) => void
+  /** 托盘菜单里的开关意图：'board' | 'tray' */
+  onTrayToggle?: (what: string) => void
 }
 
 export async function listenNative(h: NativeHandlers): Promise<() => void> {
@@ -713,6 +715,8 @@ export async function listenNative(h: NativeHandlers): Promise<() => void> {
       await listen<GamePayload>('game-mode', (e) => h.onGameMode?.(e.payload)),
       await listen<VizFrame>('viz', (e) => h.onViz?.(e.payload)),
       await listen<UpdateProgress>('update-progress', (e) => h.onUpdateProgress?.(e.payload)),
+      // 托盘右键里点的「歌词面板 / 任务栏歌词」开关：菜单只发意图，状态归设置
+      await listen<string>('tray-toggle', (e) => h.onTrayToggle?.(e.payload)),
     ]
     return () => offs.forEach((fn) => fn())
   } catch (err) {
@@ -773,6 +777,11 @@ export function trayApply(cfg: {
   scroll: string
   anim: string
   animDir: string
+  lines: string
+  trans: boolean
+  cover: boolean
+  coverSide: string
+  media: boolean
 }) {
   return call<TrayPlacement | null>('tray_apply', { cfg })
 }
@@ -783,8 +792,18 @@ export function trayApply(cfg: {
  * `color` 是 `#aarrggbb`；封面取色和间奏淡化都已经算在里面了。
  * `key` 变了才播换句动画。
  */
-export function trayLine(text: string, key: number, color: string) {
-  return call<void>('tray_line', { text, key, color })
+export function trayLine(text: string, key: number, color: string, second = '') {
+  return call<void>('tray_line', { text, key, color, second })
+}
+
+/** 封面：宽高传 0 表示这次没有封面 */
+export function trayCover(width: number, height: number, px: ArrayLike<number>) {
+  return call<void>('tray_cover', { width, height, px: Array.from(px) })
+}
+
+/** 播放状态：媒体控件的 ▶ / ⏸ */
+export function trayPlaying(playing: boolean) {
+  return call<void>('tray_playing', { playing })
 }
 
 /** 换一句歌词时调一次：重新识别任务栏空档并归位 */
@@ -795,6 +814,22 @@ export function trayReposition() {
 /** 只切任务栏歌词总开关（不重发整份配置）：关掉会拆窗口释放内存 */
 export function traySetEnabled(on: boolean) {
   return call<TrayPlacement | null>('tray_set_enabled', { on })
+}
+
+/** 设置窗每次从托盘唤出都会发一次，用来重播入场动画 */
+export async function listenSettingsShown(cb: () => void): Promise<() => void> {
+  if (!isTauri) return () => {}
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    return await listen('settings-shown', () => cb())
+  } catch {
+    return () => {}
+  }
+}
+
+/** 让右键菜单的「已开/已关」文案跟设置保持一致 */
+export function trayMenuState(boardOn: boolean, trayOn: boolean) {
+  return call<void>('tray_menu_state', { boardOn, trayOn })
 }
 
 /** 订阅更新下载进度（设置页单独用，不走 listenNative） */

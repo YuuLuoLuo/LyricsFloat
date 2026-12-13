@@ -12,19 +12,21 @@
 //! 共享状态里写文本/几何，然后 PostMessage 让窗口线程去动窗口 —— 跨线程不碰 HWND。
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_POINT_2F, D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED,
@@ -42,8 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowLongPtrW,
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetParent,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    GWL_STYLE, HTTRANSPARENT, HWND_TOP, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
+    GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOP, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE,
+    WM_NCHITTEST, WM_TIMER, WNDCLASSW,
     WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -67,6 +70,14 @@ pub struct Style {
     pub anim_dir: u8,
     /// 显示范围预览：画底色和边框
     pub debug: bool,
+    /// 1 单行 / 2 双行（当前句 + 下一句或翻译）
+    pub lines: u8,
+    /// 显示封面
+    pub cover: bool,
+    /// 封面在 0 左 / 1 右
+    pub cover_side: u8,
+    /// 鼠标停留 1 秒后显示媒体控件
+    pub media: bool,
     /// 系统缩放（逻辑像素 → 物理像素）
     pub scale: f32,
 }
@@ -83,6 +94,10 @@ impl Default for Style {
             anim: 0,
             anim_dir: 0,
             debug: false,
+            lines: 1,
+            cover: false,
+            cover_side: 0,
+            media: false,
             scale: 1.0,
         }
     }
@@ -92,6 +107,10 @@ impl Default for Style {
 #[derive(Clone)]
 struct Frame {
     text: String,
+    /// 双行时第二行：有翻译就是翻译，否则是下一句
+    second: String,
+    /// 鼠标停留够久，正在显示媒体控件
+    hot: bool,
     /// 换句标记（曲目 + 句索引），变了才做换句动画
     key: u64,
     /// 上一句（动画期间要一起画）
@@ -111,6 +130,8 @@ impl Default for Frame {
     fn default() -> Self {
         Self {
             text: String::new(),
+            second: String::new(),
+            hot: false,
             key: u64::MAX,
             prev: String::new(),
             anim_at: None,
@@ -139,8 +160,28 @@ static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 /// 窗口线程是否已经在跑（只起一次）
 static SPAWNED: Mutex<bool> = Mutex::new(false);
 
+/// 封面：前端已经把图缩到 48×48 左右再传过来，这里只负责贴上去。
+/// 存 RGBA（非预乘），画之前转成 D2D 要的 BGRA 预乘。
+struct CoverImg {
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
+}
+static COVER: Mutex<Option<CoverImg>> = Mutex::new(None);
+/// 当前是否在播放：媒体控件的第三个按钮据此画 ▶ 或 ⏸
+static MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
+/// 光标进入窗口的时刻（停留够久才切到媒体控件）
+static HOVER_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// 命中测试要读"现在是不是媒体控件状态"，用原子量避免在 wndproc 里抢 FRAME 的锁
+static HOT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const WM_TRAY_REDRAW: u32 = WM_APP + 11;
 const TIMER_ANIM: usize = 1;
+/// 悬停探测：80ms 看一次光标，够跟手也不费
+const TIMER_HOVER: usize = 2;
+const HOVER_TICK_MS: u32 = 80;
+/// 停留多久才算"要媒体控件"
+const HOT_DELAY_MS: f32 = 1000.0;
 /// 60fps
 const FRAME_MS: u32 = 16;
 /// 换句动画时长（毫秒）
@@ -434,15 +475,245 @@ impl Renderer {
         w: i32,
         h: i32,
     ) -> Result<PaintOut, String> {
-        let pad = (10.0 * f.style.scale).round() as i32;
-        let base_px = (f.style.font_size.max(6.0) * f.style.scale as f64).clamp(6.0, 200.0) as f32;
-        let text = if f.text.is_empty() { " ".to_string() } else { f.text.clone() };
+        let scale = f.style.scale;
+        let pad = (10.0 * scale).round();
+        let mut left = pad;
+        let mut right = w as f32 - pad;
 
-        // 先按基准字号量一次：决定要不要缩字号 / 用省略号
+        // 封面：正方形、垂直居中、贴左或贴右，右边那个从文字区里切走
+        if f.style.cover {
+            let side = (h as f32 - 2.0 * scale).round().max(0.0);
+            if side >= 8.0 {
+                if let Some(gap) = self.draw_cover(rt, f, h, side, left, right) {
+                    if f.style.cover_side == 1 {
+                        right -= side + gap;
+                    } else {
+                        left += side + gap;
+                    }
+                }
+            }
+        }
+        if right - left < 16.0 {
+            return Ok(PaintOut { marquee: 0.0, animating: false });
+        }
+
+        // 鼠标停留够久：这一条换成媒体控件
+        if f.hot && f.style.media {
+            self.draw_media(rt, f, left, right, h)?;
+            return Ok(PaintOut { marquee: 0.0, animating: false });
+        }
+
+        let base = (f.style.font_size.max(6.0) * scale as f64).clamp(6.0, 200.0) as f32;
+        // 双行：上下各占一半，字号一起缩到半行放得下（不缩就会上下互相压）
+        if f.style.lines == 2 && !f.second.trim().is_empty() {
+            let row_h = (h / 2).max(10);
+            let px1 = (base * 0.84).min(row_h as f32 * 0.80).max(6.0);
+            let px2 = (px1 * 0.86).max(6.0);
+            let out = self.draw_line(
+                rt, f, &f.text, &f.prev, left, right, row_h, 0.0, px1, 1.0, true,
+            )?;
+            // 第二行（下一句或翻译）不参与换句动画，淡一档
+            self.draw_line(
+                rt,
+                f,
+                &f.second,
+                "",
+                left,
+                right,
+                row_h,
+                row_h as f32,
+                px2,
+                0.62,
+                false,
+            )?;
+            return Ok(out);
+        }
+        self.draw_line(rt, f, &f.text, &f.prev, left, right, h, 0.0, base, 1.0, true)
+    }
+
+    /// 画封面。返回文字要给它让出的间距（逻辑像素），没有封面时 None。
+    fn draw_cover(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        f: &Frame,
+        h: i32,
+        side: f32,
+        left: f32,
+        right: f32,
+    ) -> Option<f32> {
+        let g = COVER.lock().ok()?;
+        let img = g.as_ref()?;
+        // 前端给的是 RGBA 非预乘，D2D 要 BGRA 预乘
+        let mut buf: Vec<u8> = Vec::with_capacity(img.px.len());
+        for c in img.px.chunks_exact(4) {
+            let a = c[3] as u32;
+            let r = (c[0] as u32 * a / 255) as u8;
+            let gg = (c[1] as u32 * a / 255) as u8;
+            let b = (c[2] as u32 * a / 255) as u8;
+            buf.extend_from_slice(&[b, gg, r, a as u8]);
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let bmp = unsafe {
+            rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: img.w,
+                    height: img.h,
+                },
+                Some(buf.as_ptr() as *const core::ffi::c_void),
+                img.w * 4,
+                &props as *const _,
+            )
+        }
+        .ok()?;
+
+        let x = if f.style.cover_side == 1 {
+            right - side
+        } else {
+            left
+        };
+        let y = (h as f32 - side) / 2.0;
+        let dst = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + side,
+            bottom: y + side,
+        };
+        unsafe {
+            let _ = rt.DrawBitmap(
+                &bmp,
+                Some(&dst as *const _),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Some((6.0 * f.style.scale).max(4.0))
+    }
+
+    /// 悬停时这一条变成「上一曲 / 播放暂停 / 下一曲」
+    fn draw_media(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        f: &Frame,
+        left: f32,
+        right: f32,
+        h: i32,
+    ) -> Result<(), String> {
+        let wf = right - left;
+        if wf < 30.0 {
+            return Ok(());
+        }
+        let color = argb(f.style.color);
+        if self.brush.is_none() {
+            self.brush = unsafe { rt.CreateSolidColorBrush(&color as *const _, None).ok() };
+        }
+        let brush = self.brush.clone().ok_or("画刷创建失败")?;
+
+        // 底板：任务栏底色不确定，压一层深色才看得清
+        unsafe {
+            brush.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.55 });
+            let r = D2D_RECT_F {
+                left,
+                top: 0.0,
+                right,
+                bottom: h as f32,
+            };
+            let _ = rt.FillRectangle(&r as *const _, &brush);
+        }
+
+        let playing = MEDIA_PLAYING.load(Ordering::Relaxed);
+        // Segoe MDL2：E892 上一曲 / E768 播放 / E769 暂停 / E893 下一曲
+        let items = ["\u{E892}", if playing { "\u{E769}" } else { "\u{E768}" }, "\u{E893}"];
+        let cell = wf / 3.0;
+        let px = (h as f32 * 0.40).clamp(9.0, 22.0);
+        for (i, s) in items.iter().enumerate() {
+            let Some((lay, tw)) = self.symbol_layout(s, h, px) else {
+                continue;
+            };
+            let cx = left + cell * (i as f32 + 0.5);
+            unsafe {
+                brush.SetColor(&D2D1_COLOR_F {
+                    r: color.r,
+                    g: color.g,
+                    b: color.b,
+                    a: 1.0,
+                });
+                let _ = rt.DrawTextLayout(
+                    D2D_POINT_2F { x: cx - tw / 2.0, y: 0.0 },
+                    &lay,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 图标字体（Segoe MDL2 Assets）的排版。不能走 format_for：
+    /// 那个带缓存、并且用的是歌词自己的字体。
+    fn symbol_layout(&mut self, text: &str, h: i32, px: f32) -> Option<(IDWriteTextLayout, f32)> {
+        let family: Vec<u16> = "Segoe MDL2 Assets\0".encode_utf16().collect();
+        unsafe {
+            let fmt: IDWriteTextFormat = self
+                .dwrite
+                .CreateTextFormat(
+                    PCWSTR(family.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT(400),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    px,
+                    w!("zh-cn"),
+                )
+                .ok()?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let t = wide(text);
+            let layout: IDWriteTextLayout = self
+                .dwrite
+                .CreateTextLayout(&t, &fmt, 100_000.0, h as f32)
+                .ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let tw = if layout.GetMetrics(&mut m).is_ok() {
+                m.width
+            } else {
+                px
+            };
+            Some((layout, tw))
+        }
+    }
+
+    /// 画一行（含超长处理和换句动画），在 [left, right] 里水平摆放、
+    /// 在自己的 row_h 里垂直居中，整体再偏移 y_off。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        f: &Frame,
+        text: &str,
+        prev: &str,
+        left: f32,
+        right: f32,
+        row_h: i32,
+        y_off: f32,
+        base_px: f32,
+        alpha: f32,
+        anim: bool,
+    ) -> Result<PaintOut, String> {
+        let avail = (right - left).max(8.0);
+        let text = if text.is_empty() { " " } else { text };
+
         let (mut layout, mut tw) = self
-            .make_layout(&f.style, &text, h, base_px)
+            .make_layout(&f.style, text, row_h, base_px)
             .ok_or("排版失败")?;
-        let avail = (w - pad * 2).max(8) as f32;
         let mut font_px = base_px;
 
         if f.style.scroll == 2 && tw > avail {
@@ -456,7 +727,7 @@ impl Renderer {
                 }
                 font_px = next;
                 let (l2, t2) = self
-                    .make_layout(&f.style, &text, h, font_px)
+                    .make_layout(&f.style, text, row_h, font_px)
                     .ok_or("排版失败")?;
                 layout = l2;
                 tw = t2;
@@ -476,7 +747,7 @@ impl Renderer {
                 let mid = (lo + hi + 1) / 2;
                 let cut: String = text.chars().take(mid).collect::<String>() + "…";
                 let (_, cw) = self
-                    .make_layout(&f.style, &cut, h, font_px)
+                    .make_layout(&f.style, &cut, row_h, font_px)
                     .ok_or("排版失败")?;
                 if cw <= avail {
                     best = cut;
@@ -486,15 +757,19 @@ impl Renderer {
                 }
             }
             let (l3, t3) = self
-                .make_layout(&f.style, &best, h, font_px)
+                .make_layout(&f.style, &best, row_h, font_px)
                 .ok_or("排版失败")?;
             layout = l3;
             tw = t3;
         }
 
-        let marquee = if f.style.scroll == 0 && tw > avail { tw - avail } else { 0.0 };
+        let marquee = if f.style.scroll == 0 && tw > avail {
+            tw - avail
+        } else {
+            0.0
+        };
         let p = if f.style.anim == 2 { 1.0 } else { f.anim_p() };
-        let animating = p < 1.0 && !f.prev.is_empty();
+        let animating = anim && p < 1.0 && !prev.is_empty();
         let color = argb(f.style.color);
         if self.brush.is_none() {
             self.brush = unsafe { rt.CreateSolidColorBrush(&color as *const _, None).ok() };
@@ -512,22 +787,31 @@ impl Renderer {
         };
         // 需要横向滚动时一律从左边起（居中的文字没法滚）
         let start_x = if marquee > 0.5 {
-            pad as f32 + dx
+            left + dx
         } else {
             match f.style.align {
-                2 => (w - pad) as f32 - tw,
-                1 => (w as f32 - tw) / 2.0,
-                _ => pad as f32,
+                2 => right - tw,
+                1 => left + (avail - tw) / 2.0,
+                _ => left,
             }
         };
 
         unsafe {
             // 一层淡影先画（压在字下面）：任务栏底色不确定，保证任何底色上都读得清
             let draw = |layout: &IDWriteTextLayout, x: f32, y: f32, a_mul: f32| {
-                let shadow = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.55 * a_mul };
+                let k = a_mul * alpha;
+                let shadow = D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.55 * k,
+                };
                 brush.SetColor(&shadow as *const _);
                 let _ = rt.DrawTextLayout(
-                    D2D_POINT_2F { x, y: y + 1.0 },
+                    D2D_POINT_2F {
+                        x,
+                        y: y + y_off + 1.0,
+                    },
                     layout,
                     &brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -536,11 +820,11 @@ impl Renderer {
                     r: color.r,
                     g: color.g,
                     b: color.b,
-                    a: color.a * a_mul,
+                    a: color.a * k,
                 };
                 brush.SetColor(&solid as *const _);
                 let _ = rt.DrawTextLayout(
-                    D2D_POINT_2F { x, y },
+                    D2D_POINT_2F { x, y: y + y_off },
                     layout,
                     &brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -558,9 +842,8 @@ impl Renderer {
                 let old_a = (1.0 - p / 0.5).clamp(0.0, 1.0);
                 let new_a = ((p - 0.42) / 0.58).clamp(0.0, 1.0);
                 if old_a > 0.01 {
-                    if let Some((old_layout, _)) = self.make_layout(&f.style, &f.prev, h, font_px) {
+                    if let Some((old_layout, _)) = self.make_layout(&f.style, prev, row_h, font_px) {
                         draw(&old_layout, start_x, 0.0, old_a);
-                        // 旧的先落地，新的再出现：两层不会同时在屏上抢位置
                     }
                 }
                 if new_a > 0.01 {
@@ -569,15 +852,15 @@ impl Renderer {
             } else {
                 // 滑动：新的从方向的反面推进来，旧的往方向那一侧退出去，
                 // 两者位置不同、可以同时画（不会叠字）。
-                let hf = h as f32;
-                let wf = w as f32;
+                let hf = row_h as f32;
+                let wf = avail;
                 let (ox_new, oy_new, ox_old, oy_old) = match f.style.anim_dir {
-                    1 => (0.0, -hf * (1.0 - p), 0.0, hf * p),  // 向下：新从上面来
-                    2 => (wf * (1.0 - p), 0.0, -wf * p, 0.0),  // 向左：新从右边来
-                    3 => (-wf * (1.0 - p), 0.0, wf * p, 0.0),  // 向右：新从左边来
-                    _ => (0.0, hf * (1.0 - p), 0.0, -hf * p),  // 向上（默认）：新从下面来
+                    1 => (0.0, -hf * (1.0 - p), 0.0, hf * p), // 向下：新从上面来
+                    2 => (wf * (1.0 - p), 0.0, -wf * p, 0.0), // 向左：新从右边来
+                    3 => (-wf * (1.0 - p), 0.0, wf * p, 0.0), // 向右：新从左边来
+                    _ => (0.0, hf * (1.0 - p), 0.0, -hf * p), // 向上（默认）：新从下面来
                 };
-                if let Some((old_layout, _)) = self.make_layout(&f.style, &f.prev, h, font_px) {
+                if let Some((old_layout, _)) = self.make_layout(&f.style, prev, row_h, font_px) {
                     draw(&old_layout, start_x + ox_old, oy_old, 1.0 - p);
                 }
                 draw(&layout, start_x + ox_new, oy_new, p);
@@ -586,10 +869,140 @@ impl Renderer {
 
         Ok(PaintOut { marquee, animating })
     }
+
+    fn _unused_end_marker(&self) {}
+
 }
 
 thread_local! {
     static RENDERER: RefCell<Option<Renderer>> = const { RefCell::new(None) };
+}
+
+/// 悬停探测：光标在窗口里停够 1 秒就切到媒体控件，离开立刻恢复文字。
+///
+/// 窗口平时是 `HTTRANSPARENT`（点击穿透），收不到鼠标消息，所以只能主动去问
+/// `GetCursorPos`。要切到控件时把 `WS_EX_TRANSPARENT` 摘掉并把命中测试改成
+/// `HTCLIENT`，这几百毫秒里那三个按钮才是能点的。
+fn hover_tick(hwnd: HWND) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+
+    let f = snapshot();
+    if !f.visible || !f.style.media || f.text.trim().is_empty() {
+        if f.hot {
+            set_hot(hwnd, false);
+        }
+        if let Ok(mut g) = HOVER_AT.lock() {
+            *g = None;
+        }
+        return;
+    }
+
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
+        return;
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    let inside = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+    if !inside {
+        if let Ok(mut g) = HOVER_AT.lock() {
+            *g = None;
+        }
+        if f.hot {
+            set_hot(hwnd, false);
+        }
+        return;
+    }
+
+    let mut g = match HOVER_AT.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let since = *g.get_or_insert_with(Instant::now);
+    if !f.hot && since.elapsed().as_millis() as f32 >= HOT_DELAY_MS {
+        drop(g);
+        set_hot(hwnd, true);
+    }
+}
+
+/// 切换"这一条是文字还是媒体控件"
+fn set_hot(hwnd: HWND, hot: bool) {
+    {
+        let mut g = match FRAME.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let f = g.get_or_insert_with(Frame::default);
+        if f.hot == hot {
+            return;
+        }
+        f.hot = hot;
+    }
+    HOT_NOW.store(hot, Ordering::Relaxed);
+    unsafe {
+        // 显示控件时不再穿透，否则按钮点不到
+        let cur = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+        );
+        let bit = WS_EX_TRANSPARENT.0 as i32;
+        let next = if hot { cur & !bit } else { cur | bit };
+        if next != cur {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                next,
+            );
+        }
+    }
+    request_draw();
+}
+
+/// 三个按钮均分整条：0 上一曲 / 1 播放暂停 / 2 下一曲
+fn media_zone(x: u32, w: i32) -> u32 {
+    let w = w.max(1) as u32;
+    match x * 3 / w {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    }
+}
+
+/// 点媒体控件。调用的是 player 里那几个命令后面的实现，异步的丢进运行时里跑。
+fn media_click(hwnd: HWND, x: u32) {
+    let f = snapshot();
+    if !f.hot {
+        return;
+    }
+    match media_zone(x, f.w) {
+        0 => {
+            tauri::async_runtime::spawn(async {
+                let _ = crate::player::media_prev().await;
+            });
+        }
+        1 => {
+            let playing = MEDIA_PLAYING.load(Ordering::Relaxed);
+            // 先把图标切过去，别等播放器回报（SMTC 有时几百毫秒才更新）
+            MEDIA_PLAYING.store(!playing, Ordering::Relaxed);
+            request_draw();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::player::media_set(!playing).await;
+            });
+        }
+        _ => {
+            tauri::async_runtime::spawn(async {
+                let _ = crate::player::media_next().await;
+            });
+        }
+    }
+    // 点完停留计时重新算，避免刚点完就切回文字
+    if let Ok(mut g) = HOVER_AT.lock() {
+        *g = Some(Instant::now());
+    }
+    let _ = hwnd;
 }
 
 /// 窗口过程
@@ -607,7 +1020,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NCCREATE => LRESULT(1),
         // 点击穿透：子窗口跟任务栏的按钮不在同一个线程，光靠 WS_EX_TRANSPARENT
         // 穿不过去（那个只对同线程窗口有效），必须在命中测试里直接说"我不在这"。
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        // 例外是悬停出媒体控件的那一会儿：那时候要能点。
+        WM_NCHITTEST => {
+            if HOT_NOW.load(Ordering::Relaxed) {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+        WM_LBUTTONUP => {
+            let x = (lp.0 as u32) & 0xFFFF;
+            media_click(hwnd, x);
+            LRESULT(0)
+        }
         // 父窗口（任务栏）销毁时我们会跟着销毁 —— explorer 重启就是这条路。
         // 记下来让守护线程重建，不能留着失效的句柄。
         WM_DESTROY => {
@@ -626,6 +1051,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == TIMER_ANIM => {
             paint_once(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_HOVER => {
+            hover_tick(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -764,8 +1193,15 @@ fn paint_once(hwnd: HWND) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = KillTimer(hwnd, TIMER_HOVER);
         }
         return;
+    }
+
+    // 悬停探测常驻：每 80ms 看一次光标（只在要显示媒体控件时才有意义，
+    // 但 timer 本身开销可以忽略，省得来回起停）
+    unsafe {
+        SetTimer(hwnd, TIMER_HOVER, HOVER_TICK_MS, None);
     }
 
     let mut busy = false;
@@ -830,6 +1266,56 @@ pub fn set_style(style: Style) {
         f.style = style;
     }
     request_draw();
+}
+
+/// 双行模式的第二行：有翻译就是翻译，否则是下一句（前端决定传哪个）
+pub fn set_second(second: String) {
+    let changed = {
+        let mut g = match FRAME.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let f = g.get_or_insert_with(Frame::default);
+        let changed = f.second != second;
+        f.second = second;
+        changed
+    };
+    if changed {
+        request_draw();
+    }
+}
+
+/// 封面：RGBA 原始像素（前端 canvas 缩好的小图）
+pub fn set_cover(w: u32, h: u32, px: Vec<u8>) {
+    if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
+        return;
+    }
+    let mut g = match COVER.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    *g = Some(CoverImg { w, h, px });
+    drop(g);
+    request_draw();
+}
+
+pub fn clear_cover() {
+    let mut g = match COVER.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if g.is_some() {
+        *g = None;
+        drop(g);
+        request_draw();
+    }
+}
+
+/// 播放状态变了：媒体控件的 ▶/⏸ 要跟着换
+pub fn set_media_playing(playing: bool) {
+    if MEDIA_PLAYING.swap(playing, Ordering::Relaxed) != playing {
+        request_draw();
+    }
 }
 
 /// 只改这一句的颜色（封面取色 / 间奏淡化都由前端算好再传）

@@ -233,6 +233,16 @@ export interface AppSettings {
     /** 字色来源：单色 / 跟着封面走 */
     colorMode: 'fixed' | 'cover'
     align: 'left' | 'center' | 'right'
+    /** 单行 / 双行（当前句 + 下一句） */
+    lines: 'single' | 'double'
+    /** 双行时第二行优先显示翻译（没有翻译就退回下一句） */
+    transSecond: boolean
+    /** 显示专辑封面 */
+    cover: boolean
+    /** 封面在左 / 右 */
+    coverSide: 'left' | 'right'
+    /** 鼠标停留 1 秒后显示媒体控件 */
+    media: boolean
     /** 超长处理 */
     scroll: 'scroll' | 'ellipsis' | 'shrink'
     /** 换句动画 */
@@ -451,6 +461,11 @@ export const DEFAULTS: AppSettings = {
     scroll: 'scroll',
     anim: 'fade',
     animDir: 'up',
+    lines: 'single',
+    transSecond: false,
+    cover: false,
+    coverSide: 'left',
+    media: false,
     noLyric: 'title',
     padX: 12,
     minWidth: 160,
@@ -766,6 +781,11 @@ function tame(s: AppSettings): AppSettings {
   if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
   if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'
   if (!['up', 'down', 'left', 'right'].includes(tr.animDir)) tr.animDir = 'up'
+  if (!['single', 'double'].includes(tr.lines)) tr.lines = 'single'
+  if (!['left', 'right'].includes(tr.coverSide)) tr.coverSide = 'left'
+  tr.transSecond = tr.transSecond === true
+  tr.cover = tr.cover === true
+  tr.media = tr.media === true
   tr.pauseDelaySec = Math.min(3600, Math.max(1, Math.round(Number(tr.pauseDelaySec) || 3)))
   if (tr.noLyric !== 'hide') tr.noLyric = 'title'
   if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'

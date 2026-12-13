@@ -56,6 +56,7 @@ import {
   gameSetMarked,
   pickExePath,
   listenUpdateProgress,
+  listenSettingsShown,
   listenUpdateAvailable,
   updateReady,
   discardUpdate,
@@ -1366,8 +1367,27 @@ function resetPos() {
   void resetBoardPosition()
 }
 
+/**
+ * 关设置：先把窗口淡出压小，再真的隐藏。
+ * 以前是直接 hide，视觉上是"啪"一下消失。
+ */
+const leaving = ref(false)
+/** 每次从托盘唤出时重播一次入场动画（窗口是隐藏不是销毁，挂载钩子只跑一次） */
+const entering = ref(false)
+function playEnter(): void {
+  entering.value = false
+  requestAnimationFrame(() => {
+    entering.value = true
+    setTimeout(() => (entering.value = false), 200)
+  })
+}
 function close() {
-  void closeSettingsWindow()
+  if (leaving.value) return
+  leaving.value = true
+  setTimeout(() => {
+    leaving.value = false
+    void closeSettingsWindow()
+  }, 130)
 }
 
 function quit() {
@@ -1429,6 +1449,7 @@ async function doImport(file: string): Promise<void> {
 
 let offDrop: (() => void) | null = null
 let offUpdateProgress: (() => void) | null = null
+let offShown: (() => void) | null = null
 let offUpdateAvailable: (() => void) | null = null
 
 /* --------------------------------------------------------------- 关于 */
@@ -1864,6 +1885,8 @@ onMounted(async () => {
   offUpdateProgress = await listenUpdateProgress((p) => {
     dlProgress.value = p
   })
+  offShown = await listenSettingsShown(playEnter)
+  playEnter()
   // 上次已经下好、但没重启：恢复成"立即重启"（Rust 侧也会把版本号一起给回来）
   const ready = isTauri ? await updateReady() : null
   if (ready) {
@@ -1916,6 +1939,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   offUpdateProgress?.()
+  offShown?.()
   offUpdateAvailable?.()
   if (procTimer) clearInterval(procTimer)
   cancelAnimationFrame(raf)
@@ -1931,7 +1955,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="win">
+  <div class="win" :class="{ leaving, entering }">
     <header class="titlebar" @pointerdown="onTitleDown" @dblclick="minimizeSelf">
       <div class="brand">
         <img src="/icon.svg" alt="" class="logo" />
@@ -2035,7 +2059,6 @@ onBeforeUnmount(() => {
                   <i></i>
                 </label>
               </div>
-              <p class="hint">登录 Windows 后自动启动，平时待在托盘里。</p>
 
               <h3>数据与缓存</h3>
               <div class="row">
@@ -2045,7 +2068,6 @@ onBeforeUnmount(() => {
                 </div>
                 <button class="mini" @click="openDataFolder">打开</button>
               </div>
-              <p class="hint">设置、歌词缓存和日志都在这里。也可以把导出的设置文件拖进窗口导入。</p>
               <div class="danger-zone">
                 <button class="ghost" @click="doExport">导出设置文件</button>
                 <button class="ghost" @click="doPickImport">导入设置文件</button>
@@ -2053,7 +2075,6 @@ onBeforeUnmount(() => {
               </div>
 
               <h3>歌词缓存</h3>
-              <p class="hint">搜到的歌词存在本机，同一首歌下次不再联网。清掉后重新匹配。</p>
               <div class="row">
                 <span class="lbl">缓存上限</span>
                 <input
@@ -2259,7 +2280,6 @@ onBeforeUnmount(() => {
                         </span>
                       </div>
                     </div>
-                    <p v-if="mResults.length" class="hint">点一条即用这份歌词，下次播放这首还会用它。</p>
                     <p class="hint">手动匹配只影响当前这首，换到下一首会自动回到自动匹配。</p>
                   </div>
 
@@ -2287,12 +2307,6 @@ onBeforeUnmount(() => {
                   </div>
                   <p v-else-if="boardStale" class="hint">正在换成这首歌的搜索结果…</p>
                   <p v-else class="hint">还没有搜索结果。</p>
-                  <p v-if="candList.length" class="hint">
-                    点一条即可改用那份歌词，下次播放这首还会记着。
-                  </p>
-                  <p v-if="lyricSource" class="hint">
-                    歌词来自第三方曲库，可能存在错字、缺句或时间轴偏差；整体快了慢了可用下方「时间偏移」微调。
-                  </p>
                   </div>
                   </transition>
                   </AutoH>
@@ -3854,6 +3868,67 @@ onBeforeUnmount(() => {
                       <span class="val"></span>
                     </div>
 
+                    <div class="row">
+                      <span class="lbl">歌词行数</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.lines === 'single' }"
+                          @click="settings.tray.lines = 'single'"
+                        >
+                          单行
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.lines === 'double' }"
+                          @click="settings.tray.lines = 'double'"
+                        >
+                          双行
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <div v-if="settings.tray.lines === 'double'" class="swrow single">
+                      <label class="switch">
+                        <span>第二行优先显示翻译</span>
+                        <input v-model="settings.tray.transSecond" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>显示封面</span>
+                        <input v-model="settings.tray.cover" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <div v-if="settings.tray.cover" class="row">
+                      <span class="lbl">封面位置</span>
+                      <div class="seg grow">
+                        <button
+                          :class="{ on: settings.tray.coverSide === 'left' }"
+                          @click="settings.tray.coverSide = 'left'"
+                        >
+                          左
+                        </button>
+                        <button
+                          :class="{ on: settings.tray.coverSide === 'right' }"
+                          @click="settings.tray.coverSide = 'right'"
+                        >
+                          右
+                        </button>
+                      </div>
+                      <span class="val"></span>
+                    </div>
+                    <div class="swrow single">
+                      <label class="switch">
+                        <span>悬停显示媒体控件</span>
+                        <input v-model="settings.tray.media" type="checkbox" />
+                        <i></i>
+                      </label>
+                    </div>
+                    <p class="hint">
+                      鼠标在任务栏歌词上停留 1 秒变成上一曲 / 播放 / 下一曲，移开恢复。
+                    </p>
+
                     <h3>内容</h3>
                     <div class="swrow three">
                       <label class="switch">
@@ -4079,6 +4154,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .win {
   position: relative;
+  /* 从托盘唤出 / 关掉时的出入场。窗口是 hide/show 而不是销毁，
+     挂载钩子只跑一次，所以动画由 class 触发 */
+  transform-origin: 50% 42%;
   width: 100vw;
   height: 100vh;
   display: flex;
@@ -5154,6 +5232,29 @@ section > h3:first-child {
   color: rgba(255, 255, 255, 0.34);
 }
 
+.win.entering {
+  animation: win-in 190ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.win.leaving {
+  opacity: 0;
+  transform: scale(0.985);
+  transition:
+    opacity 130ms ease,
+    transform 130ms ease;
+}
+
+@keyframes win-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .mono {
   font-variant-numeric: tabular-nums;
 }
@@ -5416,6 +5517,7 @@ section > h3:first-child {
   transition:
     opacity 120ms ease,
     transform 120ms ease;
+  will-change: opacity, transform;
 }
 
 .lk-enter-from {
@@ -5485,9 +5587,13 @@ section > h3:first-child {
   transform: translateX(-7px);
 }
 
-/* 整页内容跟着换页过渡一起淡出淡入，滚动条不跟着抖 */
+/* 整页内容跟着换页过渡一起淡出淡入，滚动条不跟着抖。
+ *
+ * 注意别在 .pgpane 上常驻 will-change：整页被提成独立合成层之后，
+ * 页面里 Collapse 改高度（开关带出/收起设置项）时 WebView2 会把旧 tile
+ * 留着不重绘，文字就出现一层错位的影子。只在真的要过渡时提升图层。 */
 .pgpane {
-  will-change: opacity, transform;
+  will-change: auto;
 }
 
 /* 预览条只在「词板样式」页，展开/收起时高度一起收放，内容不会被"顶"一下 */

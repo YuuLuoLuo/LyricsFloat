@@ -21,6 +21,9 @@ pub(crate) static PEEK_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// 背景常显：锁定或鼠标离开时仍保留玻璃背景（只是点不到）。
 /// 关着的时候静止态是"完全透明 + 穿透"，开着就变成"看得见但穿透"。
 pub(crate) static GLASS_ALWAYS: AtomicBool = AtomicBool::new(false);
+/// 「总在最前」的用户偏好。设置窗在前台时悬停线程要把词板临时降下来，
+/// 之后恢复时得知道原来是不是置顶的，所以这份偏好要记在 Rust 这边。
+pub(crate) static ALWAYS_TOP: AtomicBool = AtomicBool::new(true);
 /// 锁定状态下媒体控件是否可以点。
 ///
 /// 不能靠"整窗不穿透"实现 —— 词板一块区域会挡住下面所有点击，锁定就失去意义了。
@@ -325,6 +328,7 @@ fn resize_exact(win: &WebviewWindow, width: f64, height: f64) {
 /// 置顶只作用于词板；设置窗口永远是普通窗口
 #[tauri::command]
 pub fn set_always_on_top(app: AppHandle, on: bool) {
+    ALWAYS_TOP.store(on, Ordering::Relaxed);
     if let Some(win) = board(&app) {
         let _ = win.set_always_on_top(on);
         effects::strip_caption(&win, false);
@@ -338,11 +342,15 @@ pub fn open_settings(app: AppHandle) {
     };
     // 刻意不动词板的显形状态：设置页开着不等于词板在悬停
     crate::logbuf::info("打开设置");
-    let _ = win.show();
+    // 最小化 / 被别的窗口压住时也要真的冒出来：show 对"已经可见但不在前台"
+    // 的窗口基本只是刷一下任务栏按钮
+    effects::bring_to_front(&win);
     // show 会让 tao 重写一次窗口样式，标题栏样式要再摘一次
     // （保留最小化位，否则任务栏点一下没反应）
     effects::strip_caption(&win, true);
     let _ = win.set_focus();
+    // 设置窗是隐藏不是销毁，前端只能靠这个事件重播入场动画
+    let _ = app.emit_to("settings", "settings-shown", ());
 }
 
 #[tauri::command]

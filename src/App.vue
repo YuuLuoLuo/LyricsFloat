@@ -21,9 +21,12 @@ import {
   vizConfigure,
   trayApply,
   trayLine,
+  trayMenuState,
+  trayCover,
+  trayPlaying,
 } from './core/bridge'
-import { trayShown, trayKey, trayColor } from './core/trayLine'
-import { vizCfg } from './core/panelSync'
+import { trayShown, trayKey, trayColor, traySecond } from './core/trayLine'
+import { vizCfg, applyBoardOn, applyTrayOn } from './core/panelSync'
 
 /**
  * 调试出口：`--remote-debugging-port` 起来后可以在 CDP 里直接读状态。
@@ -86,6 +89,11 @@ function pushTray(): void {
       scroll: t.scroll,
       anim: t.anim,
       animDir: t.animDir,
+      lines: t.lines,
+      trans: t.transSecond,
+      cover: t.cover,
+      coverSide: t.coverSide,
+      media: t.media,
     }).then(() => {
       // 样式下发表里带的是单色，封面取色时那一步会把颜色重置回单色 ——
       // 重新推一次"这一句真正要用的颜色"，顺序就有保证了
@@ -102,7 +110,55 @@ function pushTray(): void {
  */
 function pushTrayLine(): void {
   if (!isTauri) return
-  void trayLine(trayShown.value, trayKey.value, trayColor.value)
+  void trayLine(trayShown.value, trayKey.value, trayColor.value, traySecond.value)
+}
+
+/**
+ * 封面：原生窗口只认 RGBA 像素，这里用 canvas 缩到 48×48 再推过去。
+ * 同一张封面只解码一次（`coverPushed` 记着上次那串 data URL）。
+ */
+let coverPushed = ''
+async function pushTrayCover(): Promise<void> {
+  if (!isTauri) return
+  const t = settings.tray
+  const src = t.cover ? runtime.trackCover : ''
+  if (!src) {
+    if (coverPushed) {
+      coverPushed = ''
+      await trayCover(0, 0, [])
+    }
+    return
+  }
+  if (src === coverPushed) return
+  const img = new Image()
+  await new Promise<void>((res) => {
+    img.onload = () => res()
+    img.onerror = () => res()
+    img.src = src
+  })
+  if (!img.width || !img.height) return
+  const S = 48
+  const cv = document.createElement('canvas')
+  cv.width = S
+  cv.height = S
+  const ctx = cv.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return
+  // 居中裁成正方形，不然非方形封面会被拉扁
+  const side = Math.min(img.width, img.height)
+  ctx.drawImage(
+    img,
+    (img.width - side) / 2,
+    (img.height - side) / 2,
+    side,
+    side,
+    0,
+    0,
+    S,
+    S,
+  )
+  const data = ctx.getImageData(0, 0, S, S).data
+  coverPushed = src
+  await trayCover(S, S, data)
 }
 let poll: ReturnType<typeof setInterval> | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
@@ -248,6 +304,18 @@ onMounted(async () => {
         vizData.frame = f
         vizData.level = f.lv / 255
       },
+      onTrayToggle: (what) => {
+        // 托盘菜单只发意图，取反和落盘在这里做，跟设置页里的开关同一条路
+        if (what === 'board') {
+          settings.board.on = !settings.board.on
+          saveSettings()
+          void applyBoardOn(settings.board.on)
+        } else if (what === 'tray') {
+          settings.tray.on = !settings.tray.on
+          saveSettings()
+          void applyTrayOn(settings.tray.on)
+        }
+      },
     })
     offNative = () => {
       stopPlayer()
@@ -285,8 +353,26 @@ onMounted(async () => {
     )
     pushTray()
     // 任务栏那一行字：换句 / 换色 / 换内容时推一次
-    watch([trayShown, trayKey, trayColor], () => pushTrayLine())
+    watch([trayShown, trayKey, trayColor, traySecond], () => pushTrayLine())
     pushTrayLine()
+    // 封面 + 播放状态（媒体控件那个按钮要画对）
+    watch(
+      () => [settings.tray.cover, runtime.trackCover],
+      () => void pushTrayCover(),
+      { immediate: true },
+    )
+    watch(
+      () => runtime.playing,
+      (v) => void trayPlaying(v),
+      { immediate: true },
+    )
+
+    // 右键菜单里的开关文案跟着设置走
+    watch(
+      () => [settings.board.on, settings.tray.on],
+      () => void trayMenuState(settings.board.on, settings.tray.on),
+      { immediate: true },
+    )
   } else {
     runtime.revealed = true
   }

@@ -58,10 +58,33 @@ pub struct TrayCfg {
     /// 滑动方向：up / down / left / right（anim = slide 时才有意义）
     #[serde(default = "default_anim_dir")]
     pub anim_dir: String,
+    /// single / double：双行 = 当前句 + 下一句（或翻译）
+    #[serde(default = "default_lines")]
+    pub lines: String,
+    /// 双行时第二行优先用翻译
+    #[serde(default)]
+    pub trans: bool,
+    /// 显示封面
+    #[serde(default)]
+    pub cover: bool,
+    /// 封面在 left / right
+    #[serde(default = "default_cover_side")]
+    pub cover_side: String,
+    /// 鼠标停留 1 秒后显示媒体控件
+    #[serde(default)]
+    pub media: bool,
 }
 
 fn default_anim_dir() -> String {
     "up".into()
+}
+
+fn default_lines() -> String {
+    "single".into()
+}
+
+fn default_cover_side() -> String {
+    "left".into()
 }
 
 impl Default for TrayCfg {
@@ -87,6 +110,11 @@ impl Default for TrayCfg {
             scroll: "scroll".into(),
             anim: "fade".into(),
             anim_dir: default_anim_dir(),
+            lines: default_lines(),
+            trans: false,
+            cover: false,
+            cover_side: default_cover_side(),
+            media: false,
         }
     }
 }
@@ -305,7 +333,13 @@ pub async fn tray_set_enabled(app: tauri::AppHandle, on: bool) -> Result<Option<
 /// `color` 是这一句最终要用的颜色（`#rrggbb` 或 `#aarrggbb`），
 /// 封面取色 / 间奏淡化都在前端算完再传，Rust 不再二次推断。
 #[tauri::command]
-pub async fn tray_line(app: tauri::AppHandle, text: String, key: u64, color: String) {
+pub async fn tray_line(
+    app: tauri::AppHandle,
+    text: String,
+    key: u64,
+    color: String,
+    second: Option<String>,
+) {
     if !tray_native::alive() {
         return;
     }
@@ -313,12 +347,38 @@ pub async fn tray_line(app: tauri::AppHandle, text: String, key: u64, color: Str
         tray_native::set_color(parse_hex_color(&color));
     }
     let changed = tray_native::set_text(text, key);
+    if let Some(second) = second {
+        tray_native::set_second(second);
+    }
     // 换句顺手重算一次位置：任务栏上的图标是会变的（开新程序、图标重排、
     // 通知区冒出来），只在"改设置"时算一次的话，避让就会一直按老空档摆 ——
     // 看着就是"切换句子时自动避让不生效，压在图标上"。
     if changed && is_running() {
         let _ = place(&app).await;
     }
+}
+
+/// 封面：前端已经把图缩到 48×48 左右，这里只收 RGBA 原始像素。
+/// 宽高传 0 表示"这次没有封面，清掉"。
+#[tauri::command]
+pub fn tray_cover(width: u32, height: u32, px: Vec<u8>) {
+    if !tray_native::alive() {
+        return;
+    }
+    if width == 0 || height == 0 {
+        tray_native::clear_cover();
+        return;
+    }
+    tray_native::set_cover(width, height, px);
+}
+
+/// 播放状态：媒体控件的第三个按钮画 ▶ 还是 ⏸
+#[tauri::command]
+pub fn tray_playing(playing: bool) {
+    if !tray_native::alive() {
+        return;
+    }
+    tray_native::set_media_playing(playing);
 }
 
 /// 没有窗口就按需创建一个 —— 不开这个功能时连窗口都不建，内存占用为零。
@@ -360,6 +420,10 @@ fn style_of(c: &TrayCfg, scale: f32) -> tray_native::Style {
             _ => 0,
         },
         debug: c.debug,
+        lines: if c.lines == "double" { 2 } else { 1 },
+        cover: c.cover,
+        cover_side: if c.cover_side == "right" { 1 } else { 0 },
+        media: c.media,
         scale,
     }
 }
@@ -828,12 +892,18 @@ fn foreground_covers_screen() -> bool {
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowRect,
+        GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GWL_STYLE, WS_CAPTION,
     };
 
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
+            return false;
+        }
+        // 带标题栏的窗口不可能是"全屏程序"：最大化窗口在 1440p 上只让出任务栏那 48px，
+        // 覆盖率也有 96.7%，以前的比例判定会把它当全屏，于是最大化着听歌任务栏歌词就没了。
+        // 真正无边框全屏 / 独占全屏都是没有 WS_CAPTION 的。
+        if GetWindowLongW(fg, GWL_STYLE) & (WS_CAPTION.0 as i32) != 0 {
             return false;
         }
         // 桌面/任务栏本身不算全屏程序
@@ -867,8 +937,9 @@ fn foreground_covers_screen() -> bool {
         let cover_h = (wr.bottom.min(m.bottom) - wr.top.max(m.top)).max(0);
         let mon_w = (m.right - m.left).max(1);
         let mon_h = (m.bottom - m.top).max(1);
-        // 宽高都覆盖到 96% 以上才认：最大化窗口底部会让出任务栏，达不到
-        cover_w * 100 / mon_w >= 96 && cover_h * 100 / mon_h >= 96
+        // 宽高都要**铺满整块显示器**才算全屏。任务栏还露在外面时最大化窗口会让出一截，
+        // 达不到 99%；自动隐藏任务栏那种"铺满"由上面的标题栏判断拦掉。
+        cover_w * 100 / mon_w >= 99 && cover_h * 100 / mon_h >= 99
     }
 }
 

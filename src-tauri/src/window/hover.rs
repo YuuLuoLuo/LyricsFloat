@@ -5,8 +5,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use super::{
-    effects, now_ms, GLASS_ALWAYS, GLASS_COLOR, LOCKED, MEDIA_CLICKABLE, PARKED, PEEK_UNTIL,
-    REVEALED,
+    effects, now_ms, ALWAYS_TOP, GLASS_ALWAYS, GLASS_COLOR, LOCKED, MEDIA_CLICKABLE, PARKED,
+    PEEK_UNTIL, REVEALED,
 };
 
 /// 16ms ≈ 60Hz。鼠标穿透时 WebView 收不到 mousemove，只能读全局光标。
@@ -24,6 +24,9 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
     thread::spawn(move || {
         let mut leave_ticks: u64 = 0;
         let mut parked_checks: u64 = 0;
+        let mut fg_checks: u64 = 0;
+        // 词板当前是不是处在置顶位（tauri.conf 里 board 默认 alwaysOnTop）
+        let mut board_topmost = true;
         // 锁定态下「背景常显」已经应用过没有 —— 只在状态变化时动窗口样式
         let mut locked_always_done = false;
 
@@ -55,6 +58,23 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
             // set_always_on_top / show 之后都会整份重写一次），就地摘掉。
             // 样式没变时这里只做两次 GetWindowLongW，开销可以忽略。
             effects::strip_caption(&win, false);
+
+            // 设置窗在前台时把词板让到它下面。
+            //
+            // 词板平时是 TOPMOST，压在设置窗上面；但光标一落进设置窗的矩形，
+            // cursor_over 会判"不在悬停词板"，词板随即变回点击穿透 ——
+            // 于是出现"看得见词板、点下去却穿到设置里"。让出置顶位之后，
+            // 看见的顺序和点中的顺序就一致了：设置在上，点击归设置；
+            // 设置不在前台时立刻恢复置顶。
+            fg_checks += 1;
+            if fg_checks >= 8 {
+                fg_checks = 0;
+                let want_top = ALWAYS_TOP.load(Ordering::Relaxed) && !settings_in_front(&app);
+                if want_top != board_topmost {
+                    board_topmost = want_top;
+                    effects::set_topmost(&win, want_top);
+                }
+            }
 
             let always = GLASS_ALWAYS.load(Ordering::Relaxed);
             let current = REVEALED.load(Ordering::Relaxed);
@@ -137,6 +157,35 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
             }
         }
     });
+}
+
+#[cfg(windows)]
+fn settings_in_front(app: &AppHandle) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+
+    let Some(s) = app.get_webview_window("settings") else {
+        return false;
+    };
+    if !s.is_visible().unwrap_or(false) {
+        return false;
+    }
+    let Ok(raw) = s.hwnd() else { return false };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let me = HWND(raw.0 as *mut core::ffi::c_void);
+        let target = GetAncestor(me, GA_ROOT);
+        let target = if target.0.is_null() { me } else { target };
+        fg == target || GetAncestor(fg, GA_ROOT) == target
+    }
+}
+
+#[cfg(not(windows))]
+fn settings_in_front(_app: &AppHandle) -> bool {
+    false
 }
 
 fn reveal(win: &WebviewWindow, on: bool) {
