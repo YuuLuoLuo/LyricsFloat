@@ -24,9 +24,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    ID2D1StrokeStyle, D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED,
@@ -45,8 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetParent,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOP, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
+    WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
     WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -184,31 +186,52 @@ struct CoverImg {
     px: Vec<u8>,
 }
 static COVER: Mutex<Option<CoverImg>> = Mutex::new(None);
-/// 当前是否在播放：媒体控件的第三个按钮据此画 ▶ 或 ⏸
+/// 当前是否在播放：媒体控件的第二个按钮据此画 ▶ 或 ⏸
 static MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
 /// 光标进入窗口的时刻（停留够久才切到媒体控件）
 static HOVER_AT: Mutex<Option<Instant>> = Mutex::new(None);
-/// 命中测试要读"现在是不是媒体控件状态"，用原子量避免在 wndproc 里抢 FRAME 的锁
-static HOT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 媒体控件的三个按钮：光标悬停 / 按下的那一个。
+/// 现在是不是"媒体控件"状态（只写/读这一个原子量，别处不必抢 FRAME）
+static HOT_NOW: AtomicBool = AtomicBool::new(false);
+/// 媒体控件三个按钮的悬停 / 按下状态。
 /// 值 = 序号（0..2）+ 状态（0 无 / 1 悬停 / 2 按下 ×10），-1 = 没有
 static MEDIA_HIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-/// 媒体控件的实际几何（窗口内物理像素的起点与总宽），点击判定按它算
-static MEDIA_GEOM: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+/// 手上这一拍左键是不是按着（用于"按下 → 抬起"判定）
+#[derive(Clone, Copy)]
+struct MediaGeom {
+    /// 控件组左上角
+    x0: f32,
+    top: f32,
+    /// 每个按钮是正方形，边长 btn
+    btn: f32,
+    gap: f32,
+}
+/// 媒体控件这一帧的几何（窗口内物理像素）。命中判定必须按它来：
+/// 以前拿整条 strip 三等分，和按钮之间那几像素的间隙对不上，会"按错键"。
+static MEDIA_GEOM: Mutex<Option<MediaGeom>> = Mutex::new(None);
+/// 鼠标轮询状态：按下落在哪个键上（抬起必须在同一个键上才算点击）
+#[derive(Clone, Copy, Default)]
+struct HoverState {
+    press_zone: Option<u32>,
+    was_down: bool,
+}
+static HOVER_STATE: Mutex<Option<HoverState>> = Mutex::new(None);
 
 const WM_TRAY_REDRAW: u32 = WM_APP + 11;
 const TIMER_ANIM: usize = 1;
-/// 悬停探测：80ms 看一次光标，够跟手也不费
+/// 悬停 / 按键轮询：16ms 看一次光标和左键，够跟手
 const TIMER_HOVER: usize = 2;
-const HOVER_TICK_MS: u32 = 80;
+const HOVER_TICK_MS: u32 = 16;
 /// 停留多久才算"要媒体控件"。以前是 1 秒，用户反馈太慢，压到 300ms
 /// （人手移到上面本来就有一两百毫秒，太短会误触）
 const HOT_DELAY_MS: f32 = 300.0;
-/// 60fps
-// 10ms ≈ 100fps：WM_TIMER 本身有 ~15ms 的量化误差，和 16ms 撞在一起会抖
-const FRAME_MS: u32 = 10;
+/// 60fps（1ms 定时器精度下调完后 16ms 是稳的；100fps 反而让 UI 线程一直忙）
+const FRAME_MS: u32 = 16;
+/// 两个常驻定时器的开关标记：只在 false→true / true→false 时调 SetTimer / KillTimer。
+/// **不能每帧都 SetTimer**：对同一个 id 重复 SetTimer 会把到期时间重新往后推。
+static HOVER_TIMER_ON: AtomicBool = AtomicBool::new(false);
+static ANIM_TIMER_ON: AtomicBool = AtomicBool::new(false);
 /// 换句动画时长（毫秒）
-const ANIM_MS: f32 = 220.0;
+const ANIM_MS: f32 = 240.0;
 /// 来回滚一个周期（毫秒）
 const MARQUEE_MS: f32 = 12_000.0;
 
@@ -246,8 +269,8 @@ fn round_corner_coverage(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     (r + 0.5 - d).clamp(0.0, 1.0)
 }
 
-/// 填充一个圆角矩形（用当前画刷，只改 alpha）
-fn rounded(
+/// 填充一个圆角矩形（任意颜色）
+fn fill_round_color(
     rt: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     l: f32,
@@ -255,8 +278,7 @@ fn rounded(
     r: f32,
     b: f32,
     radius: f32,
-    alpha: f32,
-    white: bool,
+    color: D2D1_COLOR_F,
 ) {
     if r - l <= 1.0 || b - t <= 1.0 {
         return;
@@ -267,9 +289,40 @@ fn rounded(
         radiusY: radius.min((b - t) / 2.0),
     };
     unsafe {
-        let v = if white { 1.0 } else { 0.0 };
-        brush.SetColor(&D2D1_COLOR_F { r: v, g: v, b: v, a: alpha });
+        brush.SetColor(&color as *const _);
         let _ = rt.FillRoundedRectangle(&rect as *const _, brush);
+    }
+}
+
+/// 圆角矩形描边（线宽居中于路径，所以内缩半个线宽让边贴着框里侧）
+fn stroke_round(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    radius: f32,
+    color: D2D1_COLOR_F,
+    width: f32,
+) {
+    if r - l <= 2.0 || b - t <= 2.0 {
+        return;
+    }
+    let hw = width / 2.0;
+    let rect = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: l + hw,
+            top: t + hw,
+            right: r - hw,
+            bottom: b - hw,
+        },
+        radiusX: (radius - hw).max(0.0),
+        radiusY: (radius - hw).max(0.0),
+    };
+    unsafe {
+        brush.SetColor(&color as *const _);
+        let _ = rt.DrawRoundedRectangle(&rect as *const _, brush, width, None::<&ID2D1StrokeStyle>);
     }
 }
 
@@ -290,6 +343,15 @@ struct Renderer {
     format: Option<IDWriteTextFormat>,
     /// 当前 format 对应的 (字体, 字号, 粗细)
     format_key: (String, i32, i32),
+    /// 文字 layout 缓存：换句动画每帧都要画新旧两行，每帧重新 shaping 是主要卡顿源。
+    /// key = (文字, 行高, 字号×10, 粗细)。换字体 / 字号时候选失效（见 format_for）。
+    layouts: Vec<LayoutCache>,
+    /// 媒体控件是否在上一次绘制里出现（用于重置按钮过渡进度）
+    media_on: bool,
+    /// 三个按钮的过渡进度：0 = 常态，1 = 悬停，2 = 按下（连续取值，绘制时插值）
+    btn_anim: [f32; 3],
+    /// 上一帧绘制控件的时刻（算过渡的 dt）
+    media_at: Option<Instant>,
     mem_dc: HDC,
     bitmap: HGDIOBJ,
     old_bitmap: HGDIOBJ,
@@ -298,6 +360,24 @@ struct Renderer {
     dib_h: i32,
     /// 窗口是不是已经显示过
     shown: bool,
+}
+
+/// 一条缓存的文字排版
+struct LayoutCache {
+    text: String,
+    row_h: i32,
+    px10: i32,
+    weight: i32,
+    layout: IDWriteTextLayout,
+    tw: f32,
+}
+
+/// 排版完的一行（超长处理之后的结果）
+struct Fitted {
+    layout: IDWriteTextLayout,
+    tw: f32,
+    /// 横向滚动还有多少余量（0 = 不滚）
+    marquee: f32,
 }
 
 impl Renderer {
@@ -317,6 +397,10 @@ impl Renderer {
                 brush: None,
                 format: None,
                 format_key: (String::new(), 0, 0),
+                layouts: Vec::new(),
+                media_on: false,
+                btn_anim: [0.0; 3],
+                media_at: None,
                 mem_dc,
                 bitmap: HGDIOBJ::default(),
                 old_bitmap: HGDIOBJ::default(),
@@ -410,12 +494,24 @@ impl Renderer {
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             self.format = Some(fmt.clone());
             self.format_key = key;
+            // 字体 / 字号 / 粗细 变了：旧 layout 是用旧 format 排的，全部作废
+            self.layouts.clear();
             Some(fmt)
         }
     }
 
     fn make_layout(&mut self, st: &Style, text: &str, h: i32, px: f32) -> Option<(IDWriteTextLayout, f32)> {
+        // 先走 format_for：字体 / 字号变了它会清掉旧 layout 缓存
         let fmt = self.format_for(st, px)?;
+        let px10 = (px * 10.0).round() as i32;
+        // 同一个 (文字, 行高, 字号, 粗细) 直接复用上一次的 layout
+        if let Some(c) = self
+            .layouts
+            .iter()
+            .find(|c| c.text == text && c.row_h == h && c.px10 == px10 && c.weight == st.font_weight)
+        {
+            return Some((c.layout.clone(), c.tw));
+        }
         unsafe {
             // 对齐**只在这里定一次**：layout 的宽度就是窗口宽度，文字在它里面
             // 靠 DWrite 对齐；绘制时 origin.x 固定从 0 起，不能再手工偏移一遍
@@ -435,6 +531,17 @@ impl Renderer {
             } else {
                 h as f32
             };
+            if self.layouts.len() >= 32 {
+                self.layouts.remove(0);
+            }
+            self.layouts.push(LayoutCache {
+                text: text.to_string(),
+                row_h: h,
+                px10,
+                weight: st.font_weight,
+                layout: layout.clone(),
+                tw,
+            });
             Some((layout, tw))
         }
     }
@@ -520,21 +627,6 @@ impl Renderer {
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         }
 
-        // 预览底色
-        if f.style.debug {
-            if self.brush.is_none() {
-                let c = argb(0xFF000000);
-                self.brush = unsafe { rt.CreateSolidColorBrush(&c as *const _, None).ok() };
-            }
-            if let Some(br) = &self.brush {
-                unsafe {
-                    br.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.55 });
-                    let r = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
-                    let _ = rt.FillRectangle(&r as *const _, br);
-                }
-            }
-        }
-
         let out = self.draw_text(&rt, f, w, h)?;
 
         unsafe {
@@ -550,6 +642,9 @@ impl Renderer {
         w: i32,
         h: i32,
     ) -> Result<PaintOut, String> {
+        // Win11 风格的整条底板：深色半透明圆角块 + 细描边（浅色任务栏上按字色反过来）
+        self.draw_backdrop(rt, f, w, h);
+
         let scale = f.style.scale;
         let pad = (10.0 * scale).round();
         let mut left = pad;
@@ -571,12 +666,14 @@ impl Renderer {
         }
 
         // 鼠标停留够久：这一条换成媒体控件。
-        // **没有歌词时不换**：那会儿显示的只是歌名，换成控件没有任何意义，
-        // 反而让人以为歌词没了。
+        // **没有歌词时不换**：那会儿显示的只是歌名，换成控件没有任何意义。
         if f.hot && f.style.media && !f.text.trim().is_empty() {
-            self.draw_media(rt, f, left, right, h)?;
-            return Ok(PaintOut { marquee: 0.0, animating: false });
+            return self.draw_media(rt, f, left, right, h);
         }
+        // 这次没有画控件：按钮过渡进度归零，下次出现时从常态重新开始
+        self.media_on = false;
+        self.media_at = None;
+        self.btn_anim = [0.0; 3];
 
         let base = (f.style.font_size.max(6.0) * scale as f64).clamp(6.0, 200.0) as f32;
 
@@ -596,10 +693,14 @@ impl Renderer {
             let both = !title.is_empty() && !artist.is_empty();
             let rows = if both { 2 } else { 1 };
             let row_h = (h / rows).max(10);
-            let px_info =
-                (base * 0.92).min(row_h as f32 * 0.80).max(6.0);
+            let px_info = (base * 0.92).min(row_h as f32 * 0.80).max(6.0);
             let need = self
-                .measure(&f.style, if title.len() >= artist.len() { title } else { artist }, h, px_info)
+                .measure(
+                    &f.style,
+                    if title.len() >= artist.len() { title } else { artist },
+                    h,
+                    px_info,
+                )
                 .max(self.measure(&f.style, title, h, px_info))
                 .max(self.measure(&f.style, artist, h, px_info))
                 + gap;
@@ -607,22 +708,27 @@ impl Renderer {
             let info_w = need.min(((right - left) * 0.6).max(0.0));
             if info_w > 12.0 {
                 let a = if info_right { right - info_w } else { left };
-                // 文字从 a 开始画，右侧留出 gap 当和歌词的间距
                 let text_a = a;
                 let text_b = a + info_w - gap;
                 if both {
-                    self.draw_plain(rt, f, title, text_a, text_b, row_h, 0.0, px_info, 0.66)?;
+                    self.draw_plain(rt, f, title, text_a, text_b, row_h, 0.0, px_info, 0.72)?;
                     self.draw_plain(
-                        rt, f, artist, text_a, text_b, row_h, row_h as f32,
-                        px_info * 0.92, 0.54,
+                        rt,
+                        f,
+                        artist,
+                        text_a,
+                        text_b,
+                        row_h,
+                        row_h as f32,
+                        px_info * 0.92,
+                        0.56,
                     )?;
                 } else {
                     let only = if title.is_empty() { artist } else { title };
                     let px = (base * 0.92).min(h as f32 * 0.58).max(6.0);
-                    self.draw_plain(rt, f, only, text_a, text_b, h, 0.0, px, 0.62)?;
+                    self.draw_plain(rt, f, only, text_a, text_b, h, 0.0, px, 0.68)?;
                 }
                 if info_right {
-                    // 歌词区右边收到信息块左侧，再让出 gap
                     right = a - gap;
                 } else {
                     left = a + info_w;
@@ -633,31 +739,11 @@ impl Renderer {
             return Ok(PaintOut { marquee: 0.0, animating: false });
         }
 
-        // 双行：上下各占一半，字号一起缩到半行放得下（不缩就会上下互相压）
+        // 双行：上下各占一半，两行当成**一整块**一起换（见 draw_double）
         if f.style.lines == 2 && !f.second.trim().is_empty() {
-            let row_h = (h / 2).max(10);
-            let px1 = (base * 0.84).min(row_h as f32 * 0.80).max(6.0);
-            let px2 = (px1 * 0.86).max(6.0);
-            // 两行**一起**动：第二行也带上自己的上一句，用同一个进度。
-            // 只让第一行动、第二行直接跳到新内容，看着就是上下错开。
-            let out = self.draw_line(
-                rt, f, &f.text, &f.prev, left, right, row_h, 0.0, px1, 1.0, true,
-            )?;
-            self.draw_line(
-                rt,
-                f,
-                &f.second,
-                &f.prev_second,
-                left,
-                right,
-                row_h,
-                row_h as f32,
-                px2,
-                0.62,
-                true,
-            )?;
-            return Ok(out);
+            return self.draw_double(rt, f, left, right, h, base);
         }
+        // 单行
         self.draw_line(rt, f, &f.text, &f.prev, left, right, h, 0.0, base, 1.0, true)
     }
 
@@ -667,6 +753,303 @@ impl Renderer {
             Some((_, tw)) => tw,
             None => 0.0,
         }
+    }
+
+    /// 整条歌词的底板：Win11 浮层那种深色半透明圆角块 + 1px 淡描边。
+    ///
+    /// 底色按文字亮度反着选：亮字配深底，暗字配浅底 —— 这样浅色任务栏
+    /// 上把字设成黑色时底板会自动变浅，不会出现"白字 + 浅底"看不清。
+    fn draw_backdrop(&mut self, rt: &ID2D1RenderTarget, f: &Frame, w: i32, h: i32) {
+        let c = argb(f.style.color);
+        let lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+        let dark_text = lum >= 0.55;
+        let color = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        if self.brush.is_none() {
+            self.brush = unsafe { rt.CreateSolidColorBrush(&color as *const _, None).ok() };
+        }
+        let Some(brush) = self.brush.clone() else { return };
+        let (fill, border) = if dark_text {
+            (
+                D2D1_COLOR_F { r: 0.09, g: 0.09, b: 0.10, a: 0.88 },
+                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            )
+        } else {
+            (
+                D2D1_COLOR_F { r: 0.96, g: 0.96, b: 0.97, a: 0.93 },
+                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 },
+            )
+        };
+        let radius = ((h as f32 - 4.0) * 0.24).clamp(4.0, 12.0);
+        let (l, t, r, b) = (1.0, 1.0, w as f32 - 1.0, h as f32 - 1.0);
+        fill_round_color(rt, &brush, l, t, r, b, radius, fill);
+        stroke_round(rt, &brush, l, t, r, b, radius, border, 1.0);
+        if f.style.debug {
+            // 「显示范围预览」：再描一圈更明显的边，方便看清这条占了多少位置
+            let mark = D2D1_COLOR_F {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: 0.42,
+            };
+            stroke_round(rt, &brush, l, t, r, b, radius, mark, 1.0);
+        }
+    }
+
+    /// 双行切换：两行作为一个整体一起动（上滑 / 淡入）。
+    ///
+    /// 以前两行各自只在自己的半行里滑：第一行的新句会滑进第二行的位置，
+    /// 两层字叠在一起 —— 用户看到的就是"切换时歌词错位"。
+    /// 现在整块按整条高度平移，两行间距不变；旧块和新块首尾相接。
+    fn draw_double(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        f: &Frame,
+        left: f32,
+        right: f32,
+        h: i32,
+        base: f32,
+    ) -> Result<PaintOut, String> {
+        let row_h = (h / 2).max(10);
+        let px1 = (base * 0.92).min(row_h as f32 * 0.80).max(6.0);
+        let px2 = (px1 * 0.90).max(6.0);
+        let p = if f.style.anim == 2 { 1.0 } else { f.anim_p() };
+        let has_prev = !f.prev.trim().is_empty() || !f.prev_second.trim().is_empty();
+        let animating = f.style.anim != 2 && p < 1.0 && has_prev;
+        let wf = (right - left).max(8.0);
+        let gh = h as f32;
+        let mut out_m = 0.0f32;
+
+        if !animating {
+            out_m = out_m.max(self.draw_group(
+                rt, f, &f.text, &f.second, left, right, row_h, px1, px2, 0.0, 0.0, 1.0,
+            )?);
+        } else if f.style.anim == 0 {
+            // 淡入：依次"旧块淡出 → 新块淡入"，同一位置不叠两层字
+            let old_a = (1.0 - p / 0.5).clamp(0.0, 1.0);
+            let new_a = ((p - 0.42) / 0.58).clamp(0.0, 1.0);
+            if old_a > 0.01 && has_prev {
+                out_m = out_m.max(self.draw_group(
+                    rt, f, &f.prev, &f.prev_second, left, right, row_h, px1, px2, 0.0, 0.0, old_a,
+                )?);
+            }
+            if new_a > 0.01 {
+                out_m = out_m.max(self.draw_group(
+                    rt, f, &f.text, &f.second, left, right, row_h, px1, px2, 0.0, 0.0, new_a,
+                )?);
+            }
+        } else {
+            // 滑动：整块走，两行用同一个位移（整条高度 / 文字区宽度）
+            let (odx, ody, ndx, ndy) = match f.style.anim_dir {
+                1 => (0.0, gh * p, 0.0, -gh * (1.0 - p)), // 向下
+                2 => (-wf * p, 0.0, wf * (1.0 - p), 0.0), // 向左
+                3 => (wf * p, 0.0, -wf * (1.0 - p), 0.0), // 向右
+                _ => (0.0, -gh * p, 0.0, gh * (1.0 - p)), // 向上
+            };
+            let clip = D2D_RECT_F { left, top: 0.0, right, bottom: gh };
+            unsafe {
+                let _ = rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            if has_prev {
+                out_m = out_m.max(self.draw_group(
+                    rt, f, &f.prev, &f.prev_second, left, right, row_h, px1, px2, odx, ody,
+                    1.0 - p,
+                )?);
+            }
+            out_m = out_m.max(self.draw_group(
+                rt, f, &f.text, &f.second, left, right, row_h, px1, px2, ndx, ndy, p,
+            )?);
+            unsafe {
+                let _ = rt.PopAxisAlignedClip();
+            }
+        }
+        Ok(PaintOut { marquee: out_m, animating })
+    }
+
+    /// 画一组（最多两行）静态内容，整体偏移 (dx, dy)、整体透明度 alpha
+    #[allow(clippy::too_many_arguments)]
+    fn draw_group(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        f: &Frame,
+        first: &str,
+        second: &str,
+        left: f32,
+        right: f32,
+        row_h: i32,
+        px1: f32,
+        px2: f32,
+        dx: f32,
+        dy: f32,
+        alpha: f32,
+    ) -> Result<f32, String> {
+        let mut m = self.draw_static_line(
+            rt, f, first, left, right, row_h, dy, px1, dx, alpha,
+        )?;
+        if !second.trim().is_empty() {
+            m = m.max(self.draw_static_line(
+                rt,
+                f,
+                second,
+                left,
+                right,
+                row_h,
+                dy + row_h as f32,
+                px2,
+                dx,
+                alpha * 0.66,
+            )?);
+        }
+        Ok(m)
+    }
+
+    /// 画一行静态文字（带超长处理，不做换句动画）。返回横向滚动余量。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_static_line(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        f: &Frame,
+        text: &str,
+        left: f32,
+        right: f32,
+        row_h: i32,
+        y_off: f32,
+        px: f32,
+        x_off: f32,
+        alpha: f32,
+    ) -> Result<f32, String> {
+        let avail = (right - left).max(8.0);
+        let fit = self.fit_line(f, text, avail, row_h, px).ok_or("排版失败")?;
+        self.paint_line(rt, f, &fit, left, right, row_h, y_off, x_off, alpha)?;
+        Ok(fit.marquee)
+    }
+
+    /// 超长处理：按设置缩字号 / 加省略号 / 留出滚动余量
+    fn fit_line(
+        &mut self,
+        f: &Frame,
+        text: &str,
+        avail: f32,
+        row_h: i32,
+        base_px: f32,
+    ) -> Option<Fitted> {
+        let text = if text.is_empty() { " " } else { text };
+        let (mut layout, mut tw) = self.make_layout(&f.style, text, row_h, base_px)?;
+        let mut font_px = base_px;
+
+        if f.style.scroll == 2 && tw > avail {
+            // 用**字号**缩，不用缩放变换：缩放只改绘制不改布局，裁掉的部分补不回来。
+            // 一次到位算不准（字号取整、字距不按比例缩），所以按实测宽度迭代几次。
+            let floor = (base_px * 0.55).max(6.0);
+            for _ in 0..6 {
+                let next = (font_px * (avail / tw.max(1.0)) * 0.985).max(floor);
+                if (next - font_px).abs() < 0.15 {
+                    break;
+                }
+                font_px = next;
+                let (l2, t2) = self.make_layout(&f.style, text, row_h, font_px)?;
+                layout = l2;
+                tw = t2;
+                if tw <= avail {
+                    break;
+                }
+            }
+        }
+
+        // 缩到下限还放不下、或者本来就是省略号模式：截断加省略号
+        if f.style.scroll != 0 && tw > avail {
+            let mut lo = 0usize;
+            let mut hi = text.chars().count();
+            let mut best = String::from("…");
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                let cut: String = text.chars().take(mid).collect::<String>() + "…";
+                let (_, cw) = self.make_layout(&f.style, &cut, row_h, font_px)?;
+                if cw <= avail {
+                    best = cut;
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let (l3, t3) = self.make_layout(&f.style, &best, row_h, font_px)?;
+            layout = l3;
+            tw = t3;
+        }
+
+        let marquee = if f.style.scroll == 0 && tw > avail {
+            tw - avail
+        } else {
+            0.0
+        };
+        Some(Fitted { layout, tw, marquee })
+    }
+
+    /// 把排好的那一行画上去（阴影 + 本色；横向滚动 / 对齐 / 整体偏移都在这里）
+    #[allow(clippy::too_many_arguments)]
+    fn paint_line(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        f: &Frame,
+        fit: &Fitted,
+        left: f32,
+        right: f32,
+        _row_h: i32,
+        y_off: f32,
+        x_off: f32,
+        alpha: f32,
+    ) -> Result<(), String> {
+        let avail = (right - left).max(8.0);
+        let color = argb(f.style.color);
+        if self.brush.is_none() {
+            self.brush = unsafe { rt.CreateSolidColorBrush(&color as *const _, None).ok() };
+        }
+        let brush = self.brush.clone().ok_or("画刷创建失败")?;
+
+        // 滚动偏移：余弦往返，两端自然停顿
+        let dx = if fit.marquee > 0.5 {
+            let t = f.anim_at.map(|a| a.elapsed().as_millis() as f32).unwrap_or(0.0);
+            let phase = (t % MARQUEE_MS) / MARQUEE_MS;
+            let q = (1.0 - (phase * std::f32::consts::TAU).cos()) / 2.0;
+            -fit.marquee * q
+        } else {
+            0.0
+        };
+        let start_x = if fit.marquee > 0.5 {
+            left + dx
+        } else {
+            match f.style.align {
+                2 => right - fit.tw,
+                1 => left + (avail - fit.tw) / 2.0,
+                _ => left,
+            }
+        } + x_off;
+
+        unsafe {
+            let k = alpha;
+            // 淡影先画（压在字下面）：任务栏底色不确定，保证任何底色上都读得清
+            let shadow = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.42 * k };
+            brush.SetColor(&shadow as *const _);
+            let _ = rt.DrawTextLayout(
+                D2D_POINT_2F { x: start_x, y: y_off + 1.0 },
+                &fit.layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            let solid = D2D1_COLOR_F {
+                r: color.r,
+                g: color.g,
+                b: color.b,
+                a: color.a * k,
+            };
+            brush.SetColor(&solid as *const _);
+            let _ = rt.DrawTextLayout(
+                D2D_POINT_2F { x: start_x, y: y_off },
+                &fit.layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
     }
 
     /// 画一段**静态**文字：不滚动、不淡入淡出，太长就截断加省略号。
@@ -818,10 +1201,12 @@ impl Renderer {
 
     /// 悬停时这一条变成「上一曲 / 播放暂停 / 下一曲」。
     ///
-    /// 三件事跟以前不一样：
-    /// - 宽度只有三个按钮那么宽（以前铺满整条），**跟着文字的位置走**；
-    /// - 垫一层圆角底色，一眼能看出这是个控件而不是换了句歌词；
-    /// - 光标悬停 / 按下都有反馈。
+    /// 按钮按 Win11 的控件来做：正方形、小圆角、常态几乎透明，
+    /// 悬停 / 按下一层淡白 + 一圈亮边，按下时图标再暗一点；
+    /// 状态之间做 ~40ms 的插值过渡，不会"啪"一下跳变。
+    ///
+    /// 几何（每个键的精确矩形）缓存在 `MEDIA_GEOM`，命中判定按它算 ——
+    /// 不再拿整条三等分（按钮之间有缝、上下有留白，三等分会判错键）。
     fn draw_media(
         &mut self,
         rt: &ID2D1RenderTarget,
@@ -829,11 +1214,11 @@ impl Renderer {
         left: f32,
         right: f32,
         h: i32,
-    ) -> Result<(), String> {
+    ) -> Result<PaintOut, String> {
         let scale = f.style.scale;
         let avail = right - left;
-        if avail < 40.0 {
-            return Ok(());
+        if avail < 44.0 {
+            return Ok(PaintOut { marquee: 0.0, animating: false });
         }
         let color = argb(f.style.color);
         if self.brush.is_none() {
@@ -841,48 +1226,87 @@ impl Renderer {
         }
         let brush = self.brush.clone().ok_or("画刷创建失败")?;
 
-        // 每个按钮**正方形**（边长 = 条高减上下留白），之间留一点缝。
-        // Windows 11 的任务栏/工具栏按钮就是这个比例：正方形 + 小圆角。
-        let btn = ((h as f32 - 6.0 * scale).round()).clamp(10.0, 40.0);
-        let icon = (btn * 0.52).clamp(9.0, 20.0);
-        let gap = (3.0 * scale).round().max(2.0);
-        let strip_w = (btn * 3.0 + gap * 2.0).min(avail);
-        let btns = 3.0f32;
-        let real_gap = ((strip_w - btn * btns) / 2.0).max(0.0);
+        // 正方形按钮：边长 = 条高减上下留白；太窄时一起缩，别压扁
+        let gap = (4.0 * scale).round().max(2.0);
+        let mut btn = (h as f32 - 8.0 * scale).round().clamp(12.0, 44.0);
+        if btn * 3.0 + gap * 2.0 > avail {
+            btn = ((avail - gap * 2.0) / 3.0).floor().max(8.0);
+        }
+        let strip_w = btn * 3.0 + gap * 2.0;
         let x0 = match f.style.align {
             2 => right - strip_w,
             1 => left + (avail - strip_w) / 2.0,
             _ => left,
         };
-        // 命中判定要跟绘制用同一份几何
+        let top = ((h as f32 - btn) / 2.0).max(0.0);
+        // 这一帧的几何写下来：命中判定 / 点击都读它
         if let Ok(mut g) = MEDIA_GEOM.lock() {
-            *g = Some((x0, strip_w));
+            *g = Some(MediaGeom { x0, top, btn, gap });
         }
-        // Win11 的按钮圆角很小，4~5px 就够
-        let r = (4.0 * scale).max(2.5);
+
+        // 按钮过渡：每个键一个 0..2 的连续值（0 常态 / 1 悬停 / 2 按下）
+        let now = Instant::now();
+        let dt = self
+            .media_at
+            .map(|t| now.duration_since(t).as_secs_f32().clamp(0.004, 0.05))
+            .unwrap_or(0.016);
+        self.media_at = Some(now);
+        if !self.media_on {
+            self.media_on = true;
+            self.btn_anim = [0.0; 3];
+        }
         let hit = MEDIA_HIT.load(Ordering::Relaxed);
         let zone_hit = hit.div_euclid(10);
         let state = hit.rem_euclid(10);
+        let k = 1.0 - (-dt / 0.040).exp();
+        let mut busy = false;
+        for i in 0..3 {
+            let target = if hit >= 0 && zone_hit == i as i32 {
+                if state >= 2 { 2.0 } else { 1.0 }
+            } else {
+                0.0
+            };
+            let d = target - self.btn_anim[i];
+            if d.abs() > 0.004 {
+                self.btn_anim[i] += d * k;
+                busy = true;
+            } else {
+                self.btn_anim[i] = target;
+            }
+        }
+
         let playing = MEDIA_PLAYING.load(Ordering::Relaxed);
         // Segoe MDL2：E892 上一曲 / E768 播放 / E769 暂停 / E893 下一曲
         let items = ["\u{E892}", if playing { "\u{E769}" } else { "\u{E768}" }, "\u{E893}"];
-        for (i, s) in items.iter().enumerate() {
-            let bx = x0 + (btn + real_gap) * i as f32;
-            // 三档，按 Windows 11 那套来：常态几乎透明，悬停一层薄白，按下再深一点
-            let hovered = hit >= 0 && zone_hit == i as i32;
-            let a = if hovered {
-                if state >= 2 { 0.16 } else { 0.10 }
+        let r = (4.0 * scale).max(2.5);
+        let icon_px = (btn * 0.46).clamp(9.0, 20.0);
+        for (i, sym) in items.iter().enumerate() {
+            let bx = x0 + (btn + gap) * i as f32;
+            let v = self.btn_anim[i];
+            // 三档之间连续插值：常态几乎透明，悬停薄白 + 亮边，按下底色压暗、亮边更明显
+            let (fill, stroke, icon_a) = if v <= 1.0 {
+                (0.018 + 0.075 * v, 0.045 * v, 1.0 - 0.10 * v)
             } else {
-                0.05
+                let u = v - 1.0;
+                (0.093 - 0.030 * u, 0.045 + 0.090 * u, 0.90 - 0.14 * u)
             };
-            let top = (h as f32 - btn) / 2.0;
-            rounded(rt, &brush, bx, top, bx + btn, top + btn, r, a, true);
-            let Some((lay, tw)) = self.symbol_layout(s, h, icon) else {
+            if fill > 0.003 {
+                fill_round_color(
+                    rt, &brush, bx, top, bx + btn, top + btn, r,
+                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: fill },
+                );
+            }
+            if stroke > 0.004 {
+                stroke_round(
+                    rt, &brush, bx, top, bx + btn, top + btn, r,
+                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: stroke }, 1.0,
+                );
+            }
+            let Some((lay, tw)) = self.symbol_layout(sym, h, icon_px) else {
                 continue;
             };
             let cx = bx + btn / 2.0;
             unsafe {
-                let icon_a = if hovered && state >= 2 { 0.82 } else { 1.0 };
                 brush.SetColor(&D2D1_COLOR_F {
                     r: color.r,
                     g: color.g,
@@ -897,7 +1321,7 @@ impl Renderer {
                 );
             }
         }
-        Ok(())
+        Ok(PaintOut { marquee: 0.0, animating: busy })
     }
 
     /// 图标字体（Segoe MDL2 Assets）的排版。不能走 format_for：
@@ -953,161 +1377,56 @@ impl Renderer {
         anim: bool,
     ) -> Result<PaintOut, String> {
         let avail = (right - left).max(8.0);
-        let text = if text.is_empty() { " " } else { text };
-
-        let (mut layout, mut tw) = self
-            .make_layout(&f.style, text, row_h, base_px)
-            .ok_or("排版失败")?;
-        let mut font_px = base_px;
-
-        if f.style.scroll == 2 && tw > avail {
-            // 用**字号**缩，不用缩放变换：缩放只改绘制不改布局，裁掉的部分补不回来。
-            // 一次到位算不准（字号取整、字距不按比例缩），所以按实测宽度迭代几次。
-            let floor = (base_px * 0.55).max(6.0);
-            for _ in 0..6 {
-                let next = (font_px * (avail / tw.max(1.0)) * 0.985).max(floor);
-                if (next - font_px).abs() < 0.15 {
-                    break;
-                }
-                font_px = next;
-                let (l2, t2) = self
-                    .make_layout(&f.style, text, row_h, font_px)
-                    .ok_or("排版失败")?;
-                layout = l2;
-                tw = t2;
-                if tw <= avail {
-                    break;
-                }
-            }
-        }
-
-        // 缩到下限还放不下、或者本来就是省略号模式：截断加省略号，
-        // 宁可少几个字，也不要让字被窗口边界切一半
-        if f.style.scroll != 0 && tw > avail {
-            let mut lo = 0usize;
-            let mut hi = text.chars().count();
-            let mut best = String::from("…");
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2;
-                let cut: String = text.chars().take(mid).collect::<String>() + "…";
-                let (_, cw) = self
-                    .make_layout(&f.style, &cut, row_h, font_px)
-                    .ok_or("排版失败")?;
-                if cw <= avail {
-                    best = cut;
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            let (l3, t3) = self
-                .make_layout(&f.style, &best, row_h, font_px)
-                .ok_or("排版失败")?;
-            layout = l3;
-            tw = t3;
-        }
-
-        let marquee = if f.style.scroll == 0 && tw > avail {
-            tw - avail
-        } else {
-            0.0
-        };
+        let fit = self.fit_line(f, text, avail, row_h, base_px).ok_or("排版失败")?;
         let p = if f.style.anim == 2 { 1.0 } else { f.anim_p() };
-        let animating = anim && p < 1.0 && !prev.is_empty();
-        let color = argb(f.style.color);
-        if self.brush.is_none() {
-            self.brush = unsafe { rt.CreateSolidColorBrush(&color as *const _, None).ok() };
-        }
-        let brush = self.brush.clone().ok_or("画刷创建失败")?;
+        let animating = anim && p < 1.0 && !prev.trim().is_empty();
+        let marquee = fit.marquee;
 
-        // 滚动偏移：余弦往返，两端自然停顿（近似 CSS 的 alternate + 停顿）
-        let dx = if marquee > 0.5 {
-            let t = f.anim_at.map(|a| a.elapsed().as_millis() as f32).unwrap_or(0.0);
-            let phase = (t % MARQUEE_MS) / MARQUEE_MS;
-            let q = (1.0 - (phase * std::f32::consts::TAU).cos()) / 2.0;
-            -marquee * q
-        } else {
-            0.0
-        };
-        // 需要横向滚动时一律从左边起（居中的文字没法滚）
-        let start_x = if marquee > 0.5 {
-            left + dx
-        } else {
-            match f.style.align {
-                2 => right - tw,
-                1 => left + (avail - tw) / 2.0,
-                _ => left,
+        if !animating {
+            self.paint_line(rt, f, &fit, left, right, row_h, y_off, 0.0, alpha)?;
+        } else if f.style.anim == 0 {
+            // 淡入 = 依次淡出旧的、再淡入新的（不交叉叠字）
+            let old_a = (1.0 - p / 0.5).clamp(0.0, 1.0);
+            let new_a = ((p - 0.42) / 0.58).clamp(0.0, 1.0);
+            if old_a > 0.01 {
+                if let Some(old_fit) = self.fit_line(f, prev, avail, row_h, base_px) {
+                    self.paint_line(rt, f, &old_fit, left, right, row_h, y_off, 0.0, alpha * old_a)?;
+                }
             }
-        };
-
-        unsafe {
-            // 一层淡影先画（压在字下面）：任务栏底色不确定，保证任何底色上都读得清
-            let draw = |layout: &IDWriteTextLayout, x: f32, y: f32, a_mul: f32| {
-                let k = a_mul * alpha;
-                let shadow = D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.55 * k,
-                };
-                brush.SetColor(&shadow as *const _);
-                let _ = rt.DrawTextLayout(
-                    D2D_POINT_2F {
-                        x,
-                        y: y + y_off + 1.0,
-                    },
-                    layout,
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-                let solid = D2D1_COLOR_F {
-                    r: color.r,
-                    g: color.g,
-                    b: color.b,
-                    a: color.a * k,
-                };
-                brush.SetColor(&solid as *const _);
-                let _ = rt.DrawTextLayout(
-                    D2D_POINT_2F { x, y: y + y_off },
-                    layout,
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
+            if new_a > 0.01 {
+                self.paint_line(rt, f, &fit, left, right, row_h, y_off, 0.0, alpha * new_a)?;
+            }
+        } else {
+            // 滑动：新/旧各走各的位移，同时淡出淡入；裁到这一行的范围里，
+            // 别让滑出去的字压到歌名 / 封面上
+            let hf = row_h as f32;
+            let wf = avail;
+            let (ox_new, oy_new, ox_old, oy_old) = match f.style.anim_dir {
+                1 => (0.0, -hf * (1.0 - p), 0.0, hf * p),  // 向下：新从上面来
+                2 => (wf * (1.0 - p), 0.0, -wf * p, 0.0), // 向左：新从右边来
+                3 => (-wf * (1.0 - p), 0.0, wf * p, 0.0), // 向右：新从左边来
+                _ => (0.0, hf * (1.0 - p), 0.0, -hf * p), // 向上（默认）：新从下面来
             };
-
-            if !animating {
-                draw(&layout, start_x, 0.0, 1.0);
-            } else if f.style.anim == 0 {
-                // 淡入 = **依次**淡出旧的、再淡入新的。
-                //
-                // 原来两句同时画（旧的 1-p、新的 p），两层字在同一个位置叠着，
-                // 新的压在上面、旧的只剩尾巴露出来，看着就是"下一句先出来、
-                // 上一句半天不走"。文字不能这么交叉淡入，改成让开时间。
-                let old_a = (1.0 - p / 0.5).clamp(0.0, 1.0);
-                let new_a = ((p - 0.42) / 0.58).clamp(0.0, 1.0);
-                if old_a > 0.01 {
-                    if let Some((old_layout, _)) = self.make_layout(&f.style, prev, row_h, font_px) {
-                        draw(&old_layout, start_x, 0.0, old_a);
-                    }
-                }
-                if new_a > 0.01 {
-                    draw(&layout, start_x, 0.0, new_a);
-                }
-            } else {
-                // 滑动：新的从方向的反面推进来，旧的往方向那一侧退出去，
-                // 两者位置不同、可以同时画（不会叠字）。
-                let hf = row_h as f32;
-                let wf = avail;
-                let (ox_new, oy_new, ox_old, oy_old) = match f.style.anim_dir {
-                    1 => (0.0, -hf * (1.0 - p), 0.0, hf * p), // 向下：新从上面来
-                    2 => (wf * (1.0 - p), 0.0, -wf * p, 0.0), // 向左：新从右边来
-                    3 => (-wf * (1.0 - p), 0.0, wf * p, 0.0), // 向右：新从左边来
-                    _ => (0.0, hf * (1.0 - p), 0.0, -hf * p), // 向上（默认）：新从下面来
-                };
-                if let Some((old_layout, _)) = self.make_layout(&f.style, prev, row_h, font_px) {
-                    draw(&old_layout, start_x + ox_old, oy_old, 1.0 - p);
-                }
-                draw(&layout, start_x + ox_new, oy_new, p);
+            let clip_top = y_off.max(0.0);
+            let clip = D2D_RECT_F {
+                left,
+                top: clip_top,
+                right,
+                bottom: clip_top + hf,
+            };
+            unsafe {
+                let _ = rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            if let Some(old_fit) = self.fit_line(f, prev, avail, row_h, base_px) {
+                self.paint_line(
+                    rt, f, &old_fit, left, right, row_h, y_off + oy_old, ox_old, alpha * (1.0 - p),
+                )?;
+            }
+            self.paint_line(
+                rt, f, &fit, left, right, row_h, y_off + oy_new, ox_new, alpha * p,
+            )?;
+            unsafe {
+                let _ = rt.PopAxisAlignedClip();
             }
         }
 
@@ -1122,53 +1441,173 @@ thread_local! {
     static RENDERER: RefCell<Option<Renderer>> = const { RefCell::new(None) };
 }
 
-/// 悬停探测：光标在窗口里停够 1 秒就切到媒体控件，离开立刻恢复文字。
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+}
+
+/// 左键现在按着没有
+fn left_down() -> bool {
+    unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
+}
+
+/// 光标落在哪个按钮上（客户区物理像素）。
+/// 按绘制时缓存的**精确按钮矩形**判：整条三等分对不上按钮之间的缝和上下留白，
+/// 会"鼠标在按键上没反应 / 亮的是旁边的键"。
+fn zone_at(x: f32, y: f32) -> Option<u32> {
+    let g = match MEDIA_GEOM.lock() {
+        Ok(g) => *g,
+        Err(e) => *e.into_inner(),
+    }?;
+    zone_in(&g, x, y)
+}
+
+/// 纯函数版：给定几何，光标 (x, y) 落在哪个键上（不在任何键上 → None）
+fn zone_in(g: &MediaGeom, x: f32, y: f32) -> Option<u32> {
+    let ry = y - g.top;
+    if ry < 0.0 || ry > g.btn {
+        return None;
+    }
+    for i in 0..3u32 {
+        let l = g.x0 + (g.btn + g.gap) * i as f32;
+        if x >= l && x < l + g.btn {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// 每 16ms 轮询一次光标位置和左键状态，统一驱动：
+/// 1) 停留够久 → 切到媒体控件；离开 → 恢复文字；
+/// 2) 悬停 / 按下的高亮反馈；
+/// 3) 点击（按下与抬起都在同一个键上才算）。
 ///
-/// 窗口平时是 `HTTRANSPARENT`（点击穿透），收不到鼠标消息，所以只能主动去问
-/// `GetCursorPos`。要切到控件时把 `WS_EX_TRANSPARENT` 摘掉并把命中测试改成
-/// `HTCLIENT`，这几百毫秒里那三个按钮才是能点的。
+/// 不靠 WM_MOUSEMOVE / WM_LBUTTONDOWN：这个窗口一直是点击穿透（跨线程子窗口
+/// 的命中测试只能靠 WS_EX_TRANSPARENT），光标下的消息经常收不到；而且以前
+/// paint_once 每帧都 SetTimer(TIMER_HOVER)，动画期间 80ms 的到期时间被不断
+/// 重置，轮询根本跑不到 —— 那就是"鼠标放上去没反应"。现在定时器只在状态
+/// 切换时设一次，反馈完全由这里读全局光标算出来。
 fn hover_tick(hwnd: HWND) {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    let f = snapshot();
-    if !f.visible || !f.style.media || f.text.trim().is_empty() {
-        if f.hot {
+    // 只取判断要用的几个字段，不整体克隆 Frame
+    let (visible, media_on, has_text, w, h) = {
+        let g = match FRAME.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        match g.as_ref() {
+            Some(f) => (f.visible, f.style.media, !f.text.trim().is_empty(), f.w, f.h),
+            None => (false, false, false, 0, 0),
+        }
+    };
+    if !visible || !media_on || !has_text {
+        let hot = HOT_NOW.load(Ordering::Relaxed);
+        let has_state = HOVER_STATE.lock().map(|g| g.is_some()).unwrap_or(false);
+        let had_timer = HOVER_AT.lock().map(|g| g.is_some()).unwrap_or(false);
+        if hot || has_state || had_timer {
+            if let Ok(mut g) = HOVER_AT.lock() {
+                *g = None;
+            }
+            if let Ok(mut st) = HOVER_STATE.lock() {
+                *st = None;
+            }
+            set_media_hit(None, 0);
             set_hot(hwnd, false);
         }
-        if let Ok(mut g) = HOVER_AT.lock() {
-            *g = None;
-        }
         return;
     }
 
-    let mut wr = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
-        return;
-    }
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return;
     }
-    let inside = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+    let mut cpt = pt;
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut cpt);
+    }
+    let inside = cpt.x >= 0 && cpt.x < w && cpt.y >= 0 && cpt.y < h;
     if !inside {
-        if let Ok(mut g) = HOVER_AT.lock() {
-            *g = None;
-        }
-        if f.hot {
+        // 包括"还没停够时间就离开"的情况：停留计时也要清掉，否则下次一进来直接变控件
+        let hot = HOT_NOW.load(Ordering::Relaxed);
+        let has_state = HOVER_STATE.lock().map(|g| g.is_some()).unwrap_or(false);
+        let had_timer = HOVER_AT.lock().map(|g| g.is_some()).unwrap_or(false);
+        if hot || has_state || had_timer {
+            if let Ok(mut g) = HOVER_AT.lock() {
+                *g = None;
+            }
+            if let Ok(mut st) = HOVER_STATE.lock() {
+                *st = None;
+            }
+            set_media_hit(None, 0);
             set_hot(hwnd, false);
         }
         return;
     }
 
-    let mut g = match HOVER_AT.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
+    // 进入窗口的停留计时
+    let since = {
+        let mut g = match HOVER_AT.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *g.get_or_insert_with(Instant::now)
     };
-    let since = *g.get_or_insert_with(Instant::now);
-    if !f.hot && since.elapsed().as_millis() as f32 >= HOT_DELAY_MS {
-        drop(g);
-        set_hot(hwnd, true);
+    if !HOT_NOW.load(Ordering::Relaxed) {
+        if since.elapsed().as_millis() as f32 >= HOT_DELAY_MS {
+            set_hot(hwnd, true);
+            // 控件要等下一帧画出来几何才更新，这一拍先不判命中。
+            // was_down 记成当前状态：从外面按着左键拖进来不算"在按钮上按下"。
+            if let Ok(mut st) = HOVER_STATE.lock() {
+                *st = Some(HoverState { press_zone: None, was_down: left_down() });
+            }
+        }
+        return;
+    }
+
+    let down = left_down();
+    let zone = zone_at(cpt.x as f32, cpt.y as f32);
+    let mut st = match HOVER_STATE.lock() {
+        Ok(g) => *g,
+        Err(e) => *e.into_inner(),
+    }
+    .unwrap_or_default();
+
+    // 按下：记下落在哪个键上（落在空白处 → None，松开时不触发）
+    if down && !st.was_down {
+        st.press_zone = zone;
+    }
+    // 松开：抬起和按下在同一个键上才算一次点击
+    let mut fire = None;
+    if !down && st.was_down {
+        if let (Some(pz), Some(cz)) = (st.press_zone, zone) {
+            if pz == cz {
+                fire = Some(cz);
+            }
+        }
+        st.press_zone = None;
+    }
+    st.was_down = down;
+    if let Ok(mut g) = HOVER_STATE.lock() {
+        *g = Some(st);
+    }
+
+    // 按下态只在"按着的就是这个键"时显示；光标在任意键上都是悬停态
+    let state = match zone {
+        Some(z) if down && st.press_zone == Some(z) => 2,
+        Some(_) => 1,
+        None => 0,
+    };
+    set_media_hit(zone, state);
+
+    if let Some(z) = fire {
+        media_click(z);
+        // 点完重新算停留，避免刚点完就缩回文字
+        if let Ok(mut g) = HOVER_AT.lock() {
+            *g = Some(Instant::now());
+        }
     }
 }
 
@@ -1187,44 +1626,30 @@ fn set_hot(hwnd: HWND, hot: bool) {
     }
     HOT_NOW.store(hot, Ordering::Relaxed);
     if !hot {
-        // 控件收起来了，悬停/按下的高亮也别留着
+        // 控件收起来了，悬停 / 按下的高亮和旧几何也别留着
         set_media_hit(None, 0);
+        if let Ok(mut g) = MEDIA_GEOM.lock() {
+            *g = None;
+        }
     }
+    // 控件显示期间不穿透：否则点在按钮上的左键会同时落到后面的任务栏
+    // （如果这一条恰好压在图标上，就会顺带把程序点开）。窗口一直收不到鼠标
+    // 消息也没关系 —— 反馈和点击都由 hover_tick 轮询算。
     unsafe {
-        // 显示控件时不再穿透，否则按钮点不到
-        let cur = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-        );
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowLongW, GWL_EXSTYLE,
+        };
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let bit = WS_EX_TRANSPARENT.0 as i32;
         let next = if hot { cur & !bit } else { cur | bit };
         if next != cur {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-                next,
-            );
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
         }
     }
     request_draw();
 }
 
-/// 三个按钮的位置是**画的时候算的**（跟对齐、封面、歌名宽度都有关），
-/// 所以命中判定读绘制时缓存下来的那份几何，不在这里重算一遍。
-fn media_zone(x: u32) -> Option<u32> {
-    let g = MEDIA_GEOM.lock().ok()?;
-    let (x0, w) = (*g)?;
-    if w <= 1.0 {
-        return None;
-    }
-    let rel = x as f32 - x0;
-    if rel < 0.0 || rel >= w {
-        return None;
-    }
-    Some(((rel * 3.0 / w) as u32).min(2))
-}
-
-/// 光标落在哪一格里（给悬停高亮用）
+/// 光标悬停 / 按下的是第几个键：值 = 序号 + 状态×10（0 无 / 1 悬停 / 2 按下），-1 = 没有
 fn set_media_hit(zone: Option<u32>, state: i32) {
     let v = match zone {
         Some(z) => z as i32 + state * 10,
@@ -1236,18 +1661,17 @@ fn set_media_hit(zone: Option<u32>, state: i32) {
 }
 
 /// 点媒体控件。调用的是 player 里那几个命令后面的实现，异步的丢进运行时里跑。
-fn media_click(hwnd: HWND, x: u32) {
-    let f = snapshot();
-    if !f.hot {
+fn media_click(zone: u32) {
+    if !HOT_NOW.load(Ordering::Relaxed) {
         return;
     }
-    match media_zone(x) {
-        Some(0) => {
+    match zone {
+        0 => {
             tauri::async_runtime::spawn(async {
                 let _ = crate::player::media_prev().await;
             });
         }
-        Some(1) => {
+        1 => {
             let playing = MEDIA_PLAYING.load(Ordering::Relaxed);
             // 先把图标切过去，别等播放器回报（SMTC 有时几百毫秒才更新）
             MEDIA_PLAYING.store(!playing, Ordering::Relaxed);
@@ -1256,18 +1680,12 @@ fn media_click(hwnd: HWND, x: u32) {
                 let _ = crate::player::media_set(!playing).await;
             });
         }
-        Some(_) => {
+        _ => {
             tauri::async_runtime::spawn(async {
                 let _ = crate::player::media_next().await;
             });
         }
-        None => {}
     }
-    // 点完停留计时重新算，避免刚点完就切回文字
-    if let Ok(mut g) = HOVER_AT.lock() {
-        *g = Some(Instant::now());
-    }
-    let _ = hwnd;
 }
 
 /// 窗口过程
@@ -1285,7 +1703,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NCCREATE => LRESULT(1),
         // 点击穿透：子窗口跟任务栏的按钮不在同一个线程，光靠 WS_EX_TRANSPARENT
         // 穿不过去（那个只对同线程窗口有效），必须在命中测试里直接说"我不在这"。
-        // 例外是悬停出媒体控件的那一会儿：那时候要能点。
+        // 例外是悬停出媒体控件的那一会儿：那会儿要吞掉点击，别顺带点到后面的任务栏。
+        // 悬停 / 点击判定不靠这些鼠标消息（由 hover_tick 轮询算），这里只决定去留。
         WM_NCHITTEST => {
             if HOT_NOW.load(Ordering::Relaxed) {
                 LRESULT(HTCLIENT as isize)
@@ -1293,28 +1712,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(HTTRANSPARENT as isize)
             }
         }
-        WM_LBUTTONDOWN => {
-            let x = (lp.0 as u32) & 0xFFFF;
-            set_media_hit(media_zone(x), 2);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            if HOT_NOW.load(Ordering::Relaxed) {
-                let x = (lp.0 as u32) & 0xFFFF;
-                set_media_hit(media_zone(x), 1);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let x = (lp.0 as u32) & 0xFFFF;
-            media_click(hwnd, x);
-            set_media_hit(media_zone(x), 0);
-            LRESULT(0)
-        }
         // 父窗口（任务栏）销毁时我们会跟着销毁 —— explorer 重启就是这条路。
         // 记下来让守护线程重建，不能留着失效的句柄。
         WM_DESTROY => {
             HWND_RAW.store(0, Ordering::SeqCst);
+            HOVER_TIMER_ON.store(false, Ordering::Relaxed);
+            ANIM_TIMER_ON.store(false, Ordering::Relaxed);
+            HOT_NOW.store(false, Ordering::Relaxed);
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -1478,18 +1882,29 @@ fn paint_once(hwnd: HWND) {
                 }
             }
         });
+        if HOVER_TIMER_ON.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_HOVER);
+            }
+        }
+        if ANIM_TIMER_ON.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_ANIM);
+            }
+        }
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
-            let _ = KillTimer(hwnd, TIMER_ANIM);
-            let _ = KillTimer(hwnd, TIMER_HOVER);
         }
         return;
     }
 
-    // 悬停探测常驻：每 80ms 看一次光标（只在要显示媒体控件时才有意义，
-    // 但 timer 本身开销可以忽略，省得来回起停）
-    unsafe {
-        SetTimer(hwnd, TIMER_HOVER, HOVER_TICK_MS, None);
+    // 悬停 / 按键轮询：只在这里从 false→true 时挂一次。
+    // 以前每帧都调 SetTimer，到期时间被不断重置 —— 动画期间轮询永远跑不到，
+    // 表现就是"鼠标放到媒体按键上没反应"。
+    if !HOVER_TIMER_ON.swap(true, Ordering::AcqRel) {
+        unsafe {
+            SetTimer(hwnd, TIMER_HOVER, HOVER_TICK_MS, None);
+        }
     }
 
     let mut busy = false;
@@ -1505,10 +1920,15 @@ fn paint_once(hwnd: HWND) {
         }
     });
 
-    unsafe {
-        if busy {
-            SetTimer(hwnd, TIMER_ANIM, FRAME_MS, None);
-        } else {
+    // 动画定时器同理：只在 false→true / true→false 时调 SetTimer / KillTimer
+    if busy {
+        if !ANIM_TIMER_ON.swap(true, Ordering::AcqRel) {
+            unsafe {
+                SetTimer(hwnd, TIMER_ANIM, FRAME_MS, None);
+            }
+        }
+    } else if ANIM_TIMER_ON.swap(false, Ordering::AcqRel) {
+        unsafe {
             let _ = KillTimer(hwnd, TIMER_ANIM);
         }
     }
@@ -1719,6 +2139,8 @@ pub fn shutdown() {
         let _ = ShowWindow(hwnd, SW_HIDE);
         // 直接 DestroyWindow：WM_DESTROY 里会 PostQuitMessage，线程自己收尾
         let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        HOVER_TIMER_ON.store(false, Ordering::Relaxed);
+        ANIM_TIMER_ON.store(false, Ordering::Relaxed);
     }
     // 等线程真的退出（它退出时才把 SPAWNED 置回 false），最多等 200ms ——
     // 否则紧接着重新开启会看到 SPAWNED 还是 true、窗口却没建出来
@@ -1784,11 +2206,19 @@ mod tests {
         f
     }
 
-    /// 不透明像素数：用来确认"确实画出字了"，而不是一片空
+    /// 「有字」的像素数：看预乘后的红通道亮度。
+    ///
+    /// 不能只看 alpha：现在整条有一层深色底板（alpha≈224），那会把每个像素都算进来。
+    /// 底板的 RGB 只有 ~20，白字 / 橙色封面在预乘后红通道都明显更高。
+    fn lit(px: &[u8], i: usize) -> bool {
+        px[i * 4] > 70
+    }
+
+    /// 有字的像素数：用来确认"确实画出字了"，而不是一片空
     fn ink(ptr: *const u8, w: i32, h: i32) -> usize {
         let n = (w * h) as usize;
         let px = unsafe { std::slice::from_raw_parts(ptr, n * 4) };
-        (0..n).filter(|i| px[i * 4 + 3] > 40).count()
+        (0..n).filter(|i| lit(px, *i)).count()
     }
 
     /// 最右侧有字的那一列（判断"这句到底占了多宽"）。
@@ -1800,8 +2230,7 @@ mod tests {
         let px = unsafe { std::slice::from_raw_parts(ptr, (w * h) as usize * 4) };
         for x in (0..w).rev() {
             for y in 0..h {
-                let i = ((y * w + x) * 4) as usize;
-                if px[i + 3] > 40 {
+                if lit(px, (y * w + x) as usize) {
                     return x;
                 }
             }
@@ -1861,8 +2290,8 @@ mod tests {
             for x in (w / 2)..(w / 2 + 80) {
                 for y in 0..h {
                     let i = ((y * w + x) * 4) as usize;
-                    // 同样看 alpha：动画中段新句子的不透明度只有一半
-                    if px[i + 3] > 40 {
+                    // 看预乘后的亮度：动画中段新句子不透明度只有一半，但依然比底板亮
+                    if px[i] > 70 {
                         sum += y as i64;
                         n += 1;
                     }
@@ -1885,7 +2314,7 @@ mod tests {
         let mut n = 0usize;
         for y in y0..y1 {
             for x in 0..w {
-                if px[((y * w + x) * 4 + 3) as usize] > 40 {
+                if lit(px, (y * w + x) as usize) {
                     n += 1;
                 }
             }
@@ -1985,7 +2414,7 @@ mod tests {
         let mut right_ink = 0usize;
         for y in 0..h {
             for x in (w * 2 / 3)..w {
-                if px[((y * w + x) * 4 + 3) as usize] > 40 {
+                if px[((y * w + x) * 4) as usize] > 70 {
                     right_ink += 1;
                 }
             }
@@ -2004,20 +2433,63 @@ mod tests {
         f.hot = true;
         f.anim_at = None;
         let (w, h) = (420, 40);
-        // 光标停在中间那个按钮上
-        MEDIA_GEOM.lock().unwrap().replace((0.0, 0.0));
-        r.render(&f, w, h).expect("渲染");
-        let g = *MEDIA_GEOM.lock().unwrap();
-        if let Some((x0, sw)) = g {
-            if sw > 1.0 {
-                set_media_hit(Some(1), 1);
-                let _ = x0;
-            }
+
+        // 命中判定：必须按精确按钮矩形来（中心命中自己、缝和上下留白不命中）
+        let g = MediaGeom { x0: 20.0, top: 4.0, btn: 32.0, gap: 4.0 };
+        for i in 0..3u32 {
+            let cx = g.x0 + (g.btn + g.gap) * i as f32 + g.btn / 2.0;
+            assert_eq!(zone_in(&g, cx, g.top + g.btn / 2.0), Some(i));
         }
+        assert_eq!(zone_in(&g, g.x0 - 2.0, g.top + g.btn / 2.0), None);
+        assert_eq!(zone_in(&g, g.x0 + g.btn + g.gap / 2.0, g.top + 8.0), None, "按钮之间的缝不该命中");
+        assert_eq!(zone_in(&g, g.x0 + 8.0, g.top - 2.0), None, "按钮上方不该命中");
+        assert_eq!(zone_in(&g, g.x0 + 8.0, g.top + g.btn + 2.0), None, "按钮下方不该命中");
+
+        // 第一帧画出控件，几何被记下来
         r.render(&f, w, h).expect("渲染");
+        let real = MEDIA_GEOM.lock().unwrap().expect("控件几何没记下来");
+        assert!(real.btn > 10.0 && real.btn <= 44.0);
+
+        // 悬停中间那个键，等过渡收敛
+        set_media_hit(Some(1), 1);
+        for _ in 0..200 {
+            let out = r.render(&f, w, h).expect("渲染");
+            if !out.animating {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
         assert!(ink(r.dib_ptr, w, h) > 100, "控件没画出来");
         let _ = save_bmp("target/tray-test-media.bmp", r.dib_ptr, w, h);
         set_media_hit(None, 0);
+        MEDIA_GEOM.lock().unwrap().take();
+    }
+
+    /// 双行滑动切换：两行作为一整块一起平移（上下半屏分别是旧块 / 新块），
+    /// 不再各自只在自己的半行里滑导致两层字叠在一起。
+    #[test]
+    fn double_slide_moves_as_one_block() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let (w, h) = (420, 40);
+        let mut f = mk_frame("新第一行", 0, 2, false);
+        f.w = w;
+        f.h = h;
+        f.style.lines = 2;
+        f.style.anim = 1;
+        f.style.anim_dir = 0; // 向上
+        f.second = "新第二行".into();
+        f.prev = "旧第一行".into();
+        f.prev_second = "旧第二行".into();
+        // 中段 p≈0.5：旧块整块上移半条（旧第二行落在上半屏）
+        //           新块整块从下方进半条（新第一行落在下半屏）
+        f.anim_at = Some(Instant::now() - std::time::Duration::from_millis((ANIM_MS * 0.5) as u64));
+        r.render(&f, w, h).expect("渲染");
+        let top = ink_rows(r.dib_ptr, w, 0, h / 2);
+        let bottom = ink_rows(r.dib_ptr, w, h / 2, h);
+        let _ = save_bmp("target/tray-test-double-slide.bmp", r.dib_ptr, w, h);
+        assert!(top > 20, "上半屏应该有旧块（墨迹 {top}）");
+        assert!(bottom > 20, "下半屏应该有新块（墨迹 {bottom}）");
     }
 
     #[test]
