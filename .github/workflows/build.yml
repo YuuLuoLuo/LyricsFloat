@@ -93,8 +93,11 @@ jobs:
           if gh release view "v$ver" >/dev/null 2>&1; then
             echo "Release v$ver 已存在，更新说明并覆盖资产"
             if [ -n "$notes" ]; then
-              gh release edit "v$ver" --title "LyricsFloat $ver" --notes "$notes"
+              gh release edit "v$ver" --title "LyricsFloat $ver" --notes "$notes" --draft=false
+            else
+              gh release edit "v$ver" --draft=false
             fi
+            gh release edit "v$ver" --latest
             gh release upload "v$ver" release_stage/LyricsFloat.exe --clobber
           elif [ -n "$notes" ]; then
             gh release create "v$ver" release_stage/LyricsFloat.exe \
