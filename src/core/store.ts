@@ -476,7 +476,7 @@ export const DEFAULTS: AppSettings = {
     fontWeight: 500,
     color: '#ffffff',
     colorMode: 'fixed',
-    backdrop: true,
+    backdrop: false,
     backdropColor: '#16161a',
     backdropHover: false,
     backdropOpacity: 0.88,
@@ -803,11 +803,12 @@ function tame(s: AppSettings): AppSettings {
   if (legacyAuto) tr.position = 'center'
   if (!['left', 'center', 'right'].includes(tr.position)) tr.position = 'center'
   tr.autoAvoid = legacyAuto ? true : tr.autoAvoid !== false
-  tr.debug = tr.debug === true
+  // 显示范围预览已删除（和底色重叠）：老配置里残留的 true 一律关掉
+  tr.debug = false
   if (!['left', 'center', 'right'].includes(tr.align)) tr.align = 'left'
   if (!['fixed', 'cover'].includes(tr.colorMode)) tr.colorMode = 'fixed'
   if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'
-  tr.backdrop = tr.backdrop !== false
+  tr.backdrop = tr.backdrop === true
   if (typeof tr.backdropColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.backdropColor)) {
     tr.backdropColor = '#16161a'
   }

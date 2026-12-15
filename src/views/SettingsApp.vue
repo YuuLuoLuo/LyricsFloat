@@ -2697,6 +2697,7 @@ onBeforeUnmount(() => {
 
                   <!-- ------------------------------------------------ 文本 -->
                   <template v-else-if="lookTab === 'text'">
+                    <h3>显示内容</h3>
                     <div class="swrow three">
                       <label class="switch">
                         <span>歌词旋转</span>
@@ -2722,6 +2723,7 @@ onBeforeUnmount(() => {
                       <p class="hint">没有逐字时间轴时，按这一句的时长平均点亮。</p>
                     </Collapse>
 
+                    <h3>字体与排版</h3>
                     <div class="row">
                       <span class="lbl">字体</span>
                       <FontSelect
@@ -2818,6 +2820,7 @@ onBeforeUnmount(() => {
                       <span class="val"></span>
                     </div>
 
+                    <h3>颜色</h3>
                     <div class="row">
                       <span class="lbl">颜色来源</span>
                       <div class="seg grow">
@@ -2931,6 +2934,7 @@ onBeforeUnmount(() => {
 
                     <!-- 描边宽度放在 .dimmed 外面：封面取色时颜色由算法自动配，
                          但粗细是用户自己的审美选择，不该跟着一起被禁用 -->
+                    <h3>描边与阴影</h3>
                     <div class="row">
                       <span class="lbl">描边</span>
                       <RangeNum
@@ -2988,6 +2992,7 @@ onBeforeUnmount(() => {
                       请先关闭「无播放时关闭词板」或开始播放后再调整相关设置
                     </p>
                     <div class="dimmed" :class="{ on: parkMode }">
+                      <h3>尺寸</h3>
                       <div class="cols">
                         <div class="row">
                           <span class="lbl">宽度</span>
@@ -3014,6 +3019,7 @@ onBeforeUnmount(() => {
                         <span class="lbl">可显示</span>
                         <div class="grow muted">当前大约可显示 {{ capacity }} 行歌词</div>
                       </div>
+                      <h3>背景</h3>
                       <div class="row">
                         <span class="lbl">不透明度</span>
                         <RangeNum
@@ -3845,14 +3851,7 @@ onBeforeUnmount(() => {
                       <div class="grow"></div>
                       <button class="mini" @click="retryTray">立即识别一次</button>
                     </div>
-                    <div class="swrow single">
-                      <label class="switch">
-                        <span>显示范围预览</span>
-                        <input v-model="settings.tray.debug" type="checkbox" />
-                        <i></i>
-                      </label>
-                    </div>
-                    <p class="hint">打开预览会给这一条垫上深色底，方便确认实际宽度和位置。</p>
+                    <p class="hint">建议打开「显示底色」开关后再调整相关设置。</p>
                   </template>
 
                   <template v-else>
@@ -3946,7 +3945,8 @@ onBeforeUnmount(() => {
                       </label>
                       <span class="val"></span>
                     </div>
-                    <template v-if="settings.tray.backdrop">
+                    <!-- 底色开启后才出现的两项：并成一行（左：不透明度，右：仅悬停显示） -->
+                    <div v-if="settings.tray.backdrop" class="backdrop-extra">
                       <div class="row">
                         <span class="lbl">不透明度</span>
                         <RangeNum
@@ -3957,9 +3957,9 @@ onBeforeUnmount(() => {
                           :decimals="2"
                         />
                       </div>
-                      <div class="swrow single">
+                      <div class="row">
                         <label class="switch">
-                          <span>仅鼠标悬停时显示底色</span>
+                          <span>仅悬停时显示底色</span>
                           <input
                             type="checkbox"
                             :checked="settings.tray.backdropHover"
@@ -3970,9 +3970,11 @@ onBeforeUnmount(() => {
                           />
                           <i></i>
                         </label>
+                        <span class="val"></span>
                       </div>
-                    </template>
+                    </div>
 
+                    <h3>显示内容</h3>
                     <div class="row">
                       <span class="lbl">歌词行数</span>
                       <div class="seg grow">
@@ -5781,6 +5783,23 @@ section > h3:first-child {
   align-items: center;
   gap: 12px;
   min-width: 0;
+}
+
+/* 跟在父项后面的附加设置：缩进一点，和下一组标题拉开。
+   固定两列（不跟 .cols 那样在窄窗口塌成两行），两项必须在同一行 */
+.backdrop-extra {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 26px;
+  margin: -2px 0 6px;
+  padding-left: 2px;
+}
+.backdrop-extra .row {
+  margin-bottom: 0;
+}
+/* 右列开关和左列对齐：标签列宽一致 */
+.backdrop-extra .row > .switch {
+  flex: 1;
 }
 
 /* 单独一个开关时占满整行（标签在左、开关在右），别缩在左半边 */

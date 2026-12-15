@@ -112,7 +112,7 @@ impl Default for Style {
             cover_side: 0,
             info_pos: 0,
             media: false,
-            backdrop: true,
+            backdrop: false,
             backdrop_color: 0xFF16_161A,
             backdrop_hover: false,
             backdrop_opacity: 0.88,
@@ -175,10 +175,12 @@ impl Frame {
     fn anim_p(&self) -> f32 {
         match self.anim_at {
             Some(t) => {
-                // smoothstep：起手和收尾都慢一点，比线性"匀速推"自然。
+                // smootherstep（五次曲线）：起手、收尾的速度和加速度都为 0，
+                // 比 smoothstep 少一点"起停一顿"。
                 // 必须保证 f(0.5)=0.5 —— 淡入淡出是按 0.5 分成两段画的。
-                let x = (t.elapsed().as_millis() as f32 / ANIM_MS).min(1.0);
-                x * x * (3.0 - 2.0 * x)
+                // 用秒的浮点算（以前 as_millis 取整，1ms 一跳，高刷下能看出台阶）。
+                let x = (t.elapsed().as_secs_f32() * 1000.0 / ANIM_MS).clamp(0.0, 1.0);
+                x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
             }
             None => 1.0,
         }
@@ -244,8 +246,9 @@ const HOVER_TICK_MS: u32 = 16;
 const HOT_DELAY_MS: f32 = 300.0;
 /// 光标离开后的宽限（毫秒）：这段时间内回来仍保持控件 / 可点
 const HOT_GRACE_MS: f32 = 600.0;
-/// 60fps（1ms 定时器精度下调完后 16ms 是稳的；100fps 反而让 UI 线程一直忙）
-const FRAME_MS: u32 = 16;
+/// 动画帧约 90Hz：WM_TIMER 有 1~3ms 的调度抖动，卡着 16ms 会时不时错过 60Hz 的
+/// 一次刷新看着就顿一下；11ms 的间隔能保证每次屏幕刷新前都有一帧新的。
+const FRAME_MS: u32 = 11;
 /// 两个常驻定时器的开关标记：只在 false→true / true→false 时调 SetTimer / KillTimer。
 /// **不能每帧都 SetTimer**：对同一个 id 重复 SetTimer 会把到期时间重新往后推。
 static HOVER_TIMER_ON: AtomicBool = AtomicBool::new(false);
@@ -2637,7 +2640,9 @@ mod tests {
     #[test]
     fn backdrop_hover_and_opacity_rules() {
         let mut st = Style::default();
-        // 默认：常显、0.88
+        assert!(!st.backdrop, "底色默认关闭");
+        st.backdrop = true;
+        // 打开后：常显、0.88
         assert_eq!(backdrop_alpha(&st, false), Some(0.88));
         st.backdrop_hover = true;
         assert_eq!(backdrop_alpha(&st, false), None, "仅悬停时，光标不在上面不该画底色");
@@ -2669,6 +2674,7 @@ mod tests {
         let mut r = Renderer::new().expect("Direct2D 初始化");
         warm(&mut r);
         let mut f = mk_frame("红色底板", 0, 2, false);
+        f.style.backdrop = true;
         f.style.backdrop_color = 0xFFFF_0000;
         f.anim_at = None;
         let (w, h) = (420, 32);

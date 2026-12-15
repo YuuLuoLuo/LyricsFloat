@@ -107,7 +107,7 @@ fn default_info_pos() -> String {
 }
 
 fn default_backdrop() -> bool {
-    true
+    false
 }
 
 fn default_backdrop_color() -> String {
