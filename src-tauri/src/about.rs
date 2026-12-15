@@ -23,7 +23,7 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.12_36";
+pub const APP_VERSION: &str = "26.12_37";
 
 /// 详细日志：把每一拍的时间线细节写进 session.log（见 player.rs 的 `diag_sync`
 /// 与前端 player.ts 的 `diagSync`），用来查"歌词时快时慢"这类只有数字能讲清的问题。

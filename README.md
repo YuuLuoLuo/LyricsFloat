@@ -4,15 +4,15 @@
 
 透明、无边框、始终置顶。歌词跟着系统里正在播放的歌走。
 
-<p align="center">
-  <a href="https://github.com/YuuLuoLuo/LyricsFloat/releases/latest/download/LyricsFloat.exe">
-    <img alt="下载最新版" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88-Windows%20x64-2ea44f?style=for-the-badge&logo=windows&logoColor=white">
-  </a>
+<p align="center">  
+  [  
+&#x20;   \<img alt="下载最新版" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88-Windows%20x64-2ea44f?style=for-the-badge\&logo=windows\&logoColor=white">  
+&#x20; ](https://github.com/YuuLuoLuo/LyricsFloat/releases/latest/download/LyricsFloat.exe)  
 </p>
 
-<p align="center">
-  <img alt="平台" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D7">
-  <img alt="许可" src="https://img.shields.io/badge/license-MIT-green">
+<p align="center">  
+  <img alt="平台" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D7">  
+  <img alt="许可" src="https://img.shields.io/badge/license-MIT-green">  
 </p>
 
 ---
@@ -22,7 +22,7 @@
 - **常驻桌面**：透明无边框，总在最前。锁定时鼠标点击全部穿透。
 - **任务栏歌词（BETA）**：把当前这一句放到任务栏上，自动避让图标；全屏时自动让位。可显示双行（下一句或译文）、专辑封面，鼠标停留才冒出媒体控件。
 - **悬停显形**：鼠标靠近才出现，移开淡出。
-- **歌词自动匹配**：读取系统播放信息，从多个曲库取词，结果存本地。
+- **歌词自动匹配**：读取系统播放信息，从多个曲库取词，结果存本地。  
   视频、网页那种「【4K】某某 - 歌名 官方MV」的长标题也能认出歌名。
 - **手动匹配**：搜不到或匹配错了，自己填歌名、歌手搜一条，这首歌下次还用它。
 - **本地歌词源**：导入一个文件夹，里面的 `.lrc` 一起参与匹配。
@@ -44,12 +44,12 @@
 
 ## 运行环境
 
-| 项目 | 要求 |
-|---|---|
+| 项目   | 要求                                            |
+| ---- | --------------------------------------------- |
 | 操作系统 | Windows 10 1809（build 17763）及以上，推荐 Windows 11 |
-| 架构 | x64 |
-| 运行时 | WebView2 Runtime（Windows 11 自带） |
-| 显示 | 支持 100%~200% 缩放 |
+| 架构   | x64                                           |
+| 运行时  | WebView2 Runtime（Windows 11 自带）               |
+| 显示   | 支持 100%~200% 缩放                               |
 
 > 暂不支持 macOS / Linux。
 
@@ -57,7 +57,7 @@
 
 ## 下载与安装
 
-点页面顶部的按钮即可下载最新版 `LyricsFloat.exe`。
+点页面顶部的按钮即可下载最新版 `LyricsFloat.exe`。  
 想先看改了什么，打开 [Releases](https://github.com/YuuLuoLuo/LyricsFloat/releases/latest)。
 
 1. 放到任意目录双击运行，绿色免安装。
@@ -73,14 +73,14 @@
 - **显形**：鼠标移到词板附近，歌词和背景出现；移开淡出。锁定后不响应。
 - **锁定 / 设置**：托盘双击打开设置；锁定 / 解锁、关歌词面板、关任务栏歌词都在右键菜单里。
 - **拖动与调尺寸**：解锁后按住词板拖动，位置会记住；拖宽高滑块时词板临时显形，方便对齐。
-- **匹配错了**：曲库里的同名、翻唱、蹭名条目不少。打开「歌词 → 歌词来源 → 匹配方式 → 手动」，填正确的歌名和歌手搜一条，
+- **匹配错了**：曲库里的同名、翻唱、蹭名条目不少。打开「歌词 → 歌词来源 → 匹配方式 → 手动」，填正确的歌名和歌手搜一条，  
   点一下就用它，这首歌以后都记着，换到下一首自动回到自动匹配；点回「自动」就是删掉这条记录。
-- **任务栏上没有歌**：先看「任务栏歌词」的启用开关；没在播放而开着「无播放时关闭」时本来就不显示。
+- **任务栏上没有歌**：先看「任务栏歌词」的启用开关；没在播放而开着「无播放时关闭」时本来就不显示。  
   全屏程序会连同任务栏一起盖住，退出全屏自动回来。
 - **词板不见了**：多半是锁定了，或者被拖到了屏幕外面。托盘右键菜单里解锁，或「歌词面板 → 常规 → 词板位置 → 移回屏幕中央」。
-- **歌词慢半句或对不上**：「歌词 → 歌词来源 → 时钟偏移 → 时间偏移」微调，范围 ±3000 ms。很多歌都偏的话，
+- **歌词慢半句或对不上**：「歌词 → 歌词来源 → 时钟偏移 → 时间偏移」微调，范围 ±3000 ms。很多歌都偏的话，  
   多半是播放器上报的进度有延迟。
-- **本地歌词**：把 `.lrc` 文件拖进设置窗即可使用；也可以在「歌词 → 歌词来源 → 词源管理」导入本地词源，
+- **本地歌词**：把 `.lrc` 文件拖进设置窗即可使用；也可以在「歌词 → 歌词来源 → 词源管理」导入本地词源，  
   或到「歌词下载」页把在线歌词存成文件。
 - **封面显示不出来**：封面来自播放器上报的缩略图，部分播放器不提供，此时显示一格占位。
 - **杀毒软件报毒**：未签名的自编译 exe 常见误报，可以自己构建，或加入白名单。
@@ -151,7 +151,7 @@ Windows 下 cargo 找不到 MSVC 环境时，先执行 `source scripts/msvc-env.
 
 ## 贡献与反馈
 
-- 问题反馈：到 [Issues](https://github.com/YuuLuoLuo/LyricsFloat/issues) 提，附上版本号、系统版本和复现步骤；
+- 问题反馈：到 [Issues](https://github.com/YuuLuoLuo/LyricsFloat/issues) 提，附上版本号、系统版本和复现步骤；  
   日志在 `%APPDATA%\com.yuluo.lyricsfloat\logs\session.log`。
 - 参与开发：欢迎 Fork 后提 Pull Request。改动请保持一个功能一次提交，并确保 `cargo test --lib` 通过。
 - 需求与排期：功能建议同样走 Issues。
@@ -165,3 +165,4 @@ Windows 下 cargo 找不到 MSVC 环境时，先执行 `source scripts/msvc-env.
 - 作者：**羽洛洛 With DeepSeek**
 - 歌词来自网易云音乐、QQ 音乐、[lrclib](https://lrclib.net) 等平台的公开接口，版权归各平台与版权方所有。本工具只在本地展示和缓存。
 - 基于 [Tauri](https://tauri.app)、[Vue](https://vuejs.org)、[Vite](https://vitejs.dev) 构建。
+

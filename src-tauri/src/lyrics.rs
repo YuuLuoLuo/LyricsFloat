@@ -2414,6 +2414,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要联网访问 lrclib"]
     fn lrclib_live() {
         let h = best_of(lrclib_candidates(
             "Bohemian Rhapsody",
@@ -2427,6 +2428,7 @@ mod tests {
 
     /// 60 秒的试听片段不该把正版歌词筛掉
     #[test]
+    #[ignore = "需要联网访问 lrclib"]
     fn lrclib_survives_short_duration() {
         let cands = lrclib_candidates("搁浅", "周杰伦", 60.0);
         assert!(!cands.is_empty(), "带 60s 时长把候选全滤掉了");

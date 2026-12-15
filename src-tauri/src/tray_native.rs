@@ -2,8 +2,9 @@
 //!
 //! 这是一个**以 `Shell_TrayWnd` 为 owner 的顶层分层窗口**（不是子窗口）：
 //! - 不 `SetParent`：子窗口会被 explorer 当成自己的控件，右键任务栏时 explorer 会崩；
-//! - owner 关系让 z-order 跟着任务栏走：永远在任务栏之上，点任务栏 / 开开始菜单都
-//!   不会沉下去，也不需要 `WS_EX_TOPMOST` 或轮询抢置顶；
+//! - owner 仍是任务栏，并在创建/前景切到任务栏时（事件驱动，不轮询）用
+//!   `HWND_TOPMOST` 放进 topmost 带、压在任务栏上方；
+//! - 开始菜单/通知中心成为前景时不补置顶，不会盖住它们；
 //! - 任务栏重建（explorer 重启）时窗口跟着销毁，守护线程会重建并重新设 owner。
 //!
 //! 内容是 Direct2D + DirectWrite 画到一块 32bpp DIB 上，再用 `UpdateLayeredWindow`
@@ -43,14 +44,15 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindow,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClassNameW, GetMessageW,
+    GetWindow, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, UpdateLayeredWindow,
-    GWLP_HWNDPARENT, GW_OWNER, HTCLIENT, HTTRANSPARENT, IDC_ARROW, IDC_HAND, LoadCursorW, MSG,
-    SetCursor, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
+    EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GW_OWNER, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, LoadCursorW, MSG, SetCursor, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY,
     WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
     WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
@@ -239,6 +241,8 @@ struct HoverState {
 static HOVER_STATE: Mutex<Option<HoverState>> = Mutex::new(None);
 
 const WM_TRAY_REDRAW: u32 = WM_APP + 11;
+/// 任务栏重新被激活时（点任务栏 / 开始菜单关闭回到任务栏）把它抬回任务栏上方
+const WM_RAISE: u32 = WM_APP + 12;
 const TIMER_ANIM: usize = 1;
 /// 悬停 / 按键轮询：16ms 看一次光标和左键，够跟手
 const TIMER_HOVER: usize = 2;
@@ -1882,6 +1886,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             paint_once(hwnd);
             LRESULT(0)
         }
+        WM_RAISE => {
+            raise_above_taskbar(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_ANIM => {
             paint_once(hwnd);
             LRESULT(0)
@@ -1894,15 +1902,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// 把顶层分层窗口的 owner 设为任务栏，并插到它正上方。
+/// 把顶层分层窗口的 owner 设为任务栏，并压在任务栏上方。
 ///
 /// **不是 `SetParent(Shell_TrayWnd)` 的跨进程子窗口**：子窗口会被 explorer 当成
 /// 自己的控件（右键任务栏菜单枚举/操作子窗口时会直接把 explorer 干崩）。
 /// 这里走 **owned 顶层窗口**：
 /// - 不是子窗口，explorer 不认领它，右键任务栏原样交给 explorer；
-/// - owned 窗口永远在 owner 之上，任务栏被点/激活时它跟着一起抬，所以不需要
-///   `WS_EX_TOPMOST`，也不需要在 hover_tick 里轮询重贴置顶；
-/// - 开始菜单/通知中心这类比任务栏更高的窗口出来时，它也不会赖在最上层；
+/// - 非置顶窗口永远在 topmost 带的任务栏下面（会看不见），所以创建/重挂时
+///   用 `HWND_TOPMOST` 放进 topmost 带，owner 仍是任务栏：任务栏被激活时
+///   owned 窗口跟着一起抬，不会沉下去；
+/// - 只在「前景变成任务栏」这一个事件（`EVENT_SYSTEM_FOREGROUND` hook）里补一次
+///   置顶，不做定时轮询；开始菜单/通知中心等成为前景时不补，所以不会盖住它们；
 /// - explorer 重启销毁旧任务栏时，owned 窗口跟着被销毁，守护线程会重建并重挂。
 fn attach_to_taskbar(hwnd: HWND) {
     let tb = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) };
@@ -1915,21 +1925,58 @@ fn attach_to_taskbar(hwnd: HWND) {
         if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != tb.0 as isize {
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, tb.0 as isize);
         }
-        // 改 owner 不会自动重排 z-order：把窗口插到任务栏正上方
-        let _ = SetWindowPos(
-            hwnd,
-            tb,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
     }
+    raise_above_taskbar(hwnd);
     crate::logbuf::info(&format!(
         "任务栏歌词：已挂到任务栏上方（owned 顶层窗口）hwnd={:?}",
         hwnd.0
     ));
+}
+
+/// 放进 topmost 带并重排在最前（不动位置/尺寸/焦点）。
+fn raise_above_taskbar(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+        );
+    }
+}
+
+/// 前景切到任务栏时补一次置顶（事件驱动，不轮询）。
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _idobject: i32,
+    _idchild: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    // 只认任务栏自己；开始菜单 / 通知中心 / 普通窗口成为前景时不动，免得盖住它们
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return;
+    }
+    let cls = String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]);
+    if cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
+        return;
+    }
+    let raw = HWND_RAW.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as _), WM_RAISE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// 起窗口线程（只一次），等窗口真的建好
@@ -1998,6 +2045,21 @@ fn run_window_thread() {
         };
 
         HWND_RAW.store(hwnd.0 as isize, Ordering::SeqCst);
+        // 前景切到任务栏时把它抬回最前：只注册一次，消息循环里统一处理
+        // （HWINEVENTHOOK 是裸指针，不能直接放 OnceLock，用原子量存句柄地址）
+        static HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
+        if HOOK_RAW.load(Ordering::Relaxed) == 0 {
+            let h = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            HOOK_RAW.store(h.0 as isize, Ordering::Relaxed);
+        }
         RENDERER.with(|r| {
             match Renderer::new() {
                 Ok(rd) => *r.borrow_mut() = Some(rd),

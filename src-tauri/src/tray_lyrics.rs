@@ -426,7 +426,7 @@ pub fn tray_playing(playing: bool) {
 /// 没有窗口就按需创建一个 —— 不开这个功能时连窗口都不建，内存占用为零。
 ///
 /// 窗口是原生分层窗口（owner = `Shell_TrayWnd`，见 `tray_native`），不是 WebView2：
-/// z-order 跟着任务栏走，不用 `WS_EX_TOPMOST` 轮询抢置顶，也省掉一整个渲染进程。
+/// z-order 跟着任务栏走，只在任务栏成为前景时事件驱动补一次置顶，不做轮询。
 fn ensure_window(_app: &tauri::AppHandle) -> Result<(), String> {
     tray_native::ensure()?;
     start_keeper(_app.clone());
@@ -497,8 +497,8 @@ fn parse_hex_color(s: &str) -> u32 {
 ///
 /// 状态守护。
 ///
-/// 窗口的 owner 设成任务栏以后，「点任务栏会沉下去」由系统解决了 ——
-/// owned 窗口永远在 owner 之上并随 owner 一起激活，不用 `WS_EX_TOPMOST` 也不用轮询。
+/// 窗口的 owner 设成任务栏 + 前景事件补置顶以后，「点任务栏会沉下去」不用轮询解决 ——
+/// owned 窗口随任务栏一起激活，EVENT_SYSTEM_FOREGROUND 只在前景是任务栏时抬一次。
 /// 全屏门控仍是产品决定，系统不会替我们做。这里只留两件事：
 /// - 全屏 / 播放状态门控；
 /// - 条件消失以后把窗口自己摆回来。
