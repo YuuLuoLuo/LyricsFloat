@@ -4,10 +4,10 @@
 
 透明、无边框、始终置顶。歌词跟着系统里正在播放的歌走。
 
-<p align="center">  
-  [  
-&#x20;   \<img alt="下载最新版" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88-Windows%20x64-2ea44f?style=for-the-badge\&logo=windows\&logoColor=white">  
-&#x20; ](https://github.com/YuuLuoLuo/LyricsFloat/releases/latest/download/LyricsFloat.exe)  
+<p align="center">
+  <a href="https://github.com/YuuLuoLuo/LyricsFloat/releases/latest/download/LyricsFloat.exe">
+    <img alt="下载最新版" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88-Windows%20x64-2ea44f?style=for-the-badge&logo=windows&logoColor=white">
+  </a>
 </p>
 
 <p align="center">  
