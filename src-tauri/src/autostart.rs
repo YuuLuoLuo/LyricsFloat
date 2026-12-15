@@ -15,8 +15,9 @@ mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
     };
 
     fn utf16(s: &str) -> Vec<u16> {
@@ -90,9 +91,26 @@ mod imp {
     }
 
     pub fn write(name: &str, cmdline: &str) -> Result<(), String> {
-        let Some(key) = open(KEY_SET_VALUE) else {
-            return Err("无法打开 HKCU Run 键".into());
+        let mut key = HKEY::default();
+        let sub = utf16(RUN_KEY);
+        // 用 RegCreateKeyEx 而不是 open：全新用户配置 / CI runner 上 Run 键可能还不存在，
+        // 只 open 会直接失败
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
         };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("无法打开或创建 HKCU Run 键: {}", rc.0));
+        }
         let value_name = utf16(name);
         // REG_SZ 的字节数必须含结尾 NUL
         let data: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();

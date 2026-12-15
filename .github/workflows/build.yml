@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo test --lib --manifest-path src-tauri/Cargo.toml -- --test-threads=1 2>&1 | tee test.log
+          cargo test --lib --manifest-path src-tauri/Cargo.toml 2>&1 | tee test.log
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then
             grep -E "FAILED|panicked|failures:|^test .* FAILED|error(\[|:)" test.log | head -20 | while IFS= read -r l; do
