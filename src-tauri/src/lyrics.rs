@@ -2400,6 +2400,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要联网访问网易云"]
     fn netease_live() {
         let h = best_of(netease_candidates("晴天", "周杰伦", 269.0)).expect("网易云没有返回歌词");
         println!(
