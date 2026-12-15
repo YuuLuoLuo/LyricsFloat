@@ -82,9 +82,23 @@ jobs:
           fi
           mkdir -p release_stage
           cp src-tauri/target/release/lyricsfloat.exe release_stage/LyricsFloat.exe
+          # 更新日志来自 annotated tag 的 message（CHANGELOG.md 不入库）：推 tag 前把本轮日志写进 tag
+          notes=""
+          obj=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.type + " " + .object.sha')
+          otype=${obj%% *}
+          osha=${obj##* }
+          if [ "$otype" = "tag" ]; then
+            notes=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${osha}" --jq '.message')
+          fi
           if gh release view "v$ver" >/dev/null 2>&1; then
-            echo "Release v$ver 已存在，覆盖资产"
+            echo "Release v$ver 已存在，更新说明并覆盖资产"
+            if [ -n "$notes" ]; then
+              gh release edit "v$ver" --title "LyricsFloat $ver" --notes "$notes"
+            fi
             gh release upload "v$ver" release_stage/LyricsFloat.exe --clobber
+          elif [ -n "$notes" ]; then
+            gh release create "v$ver" release_stage/LyricsFloat.exe \
+              --title "LyricsFloat $ver" --notes "$notes"
           else
             gh release create "v$ver" release_stage/LyricsFloat.exe \
               --title "LyricsFloat $ver" --generate-notes
