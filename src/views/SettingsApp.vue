@@ -3595,8 +3595,8 @@ onBeforeUnmount(() => {
                         <span class="val"></span>
                       </div>
 
-                      <!-- 开关 + 数值的并列行一律用 .row，间距 12px 与别处一致 -->
-                      <div class="row">
+                      <!-- 两个并列开关用 .swrow（两列，中间留出和别处一样的空隙） -->
+                      <div class="swrow">
                         <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
                           <span>锁定时可点击</span>
                           <input
@@ -3610,33 +3610,34 @@ onBeforeUnmount(() => {
                           />
                           <i></i>
                         </label>
-                        <template
-                          v-if="settings.media.lockedClickable && settings.media.mode !== 'hover'"
-                        >
-                          <label class="switch">
-                            <span>延迟点击</span>
+                        <div class="paircell">
+                          <template
+                            v-if="settings.media.lockedClickable && settings.media.mode !== 'hover'"
+                          >
+                            <label class="switch">
+                              <span>延迟点击</span>
+                              <input
+                                type="checkbox"
+                                :checked="settings.media.clickDelay"
+                                @change="
+                                  settings.media.clickDelay = ($event.target as HTMLInputElement)
+                                    .checked
+                                "
+                              />
+                              <i></i>
+                            </label>
                             <input
-                              type="checkbox"
-                              :checked="settings.media.clickDelay"
-                              @change="
-                                settings.media.clickDelay = ($event.target as HTMLInputElement)
-                                  .checked
-                              "
+                              v-if="settings.media.clickDelay"
+                              v-model.number="settings.media.clickDelaySec"
+                              class="num"
+                              type="number"
+                              min="0"
+                              max="30"
+                              step="0.1"
                             />
-                            <i></i>
-                          </label>
-                          <input
-                            v-if="settings.media.clickDelay"
-                            v-model.number="settings.media.clickDelaySec"
-                            class="num"
-                            type="number"
-                            min="0"
-                            max="30"
-                            step="0.1"
-                          />
-                          <span v-if="settings.media.clickDelay" class="val unit">秒</span>
-                        </template>
-                        <span class="val"></span>
+                            <span v-if="settings.media.clickDelay" class="val unit">秒</span>
+                          </template>
+                        </div>
                       </div>
                       <p
                         v-if="settings.media.lockedClickable && settings.media.clickDelay && settings.media.mode !== 'hover'"
@@ -3722,33 +3723,33 @@ onBeforeUnmount(() => {
                         </div>
                         <span class="val"></span>
                       </div>
-                      <!-- 两个开关放一行：左边无播放时关闭，右边暂停后隐藏 + 延迟秒数。
-                           并列的开关 / 数值一律用 .row（12px 间距），和别处保持一致。 -->
-                      <div class="row">
+                      <!-- 两个并列开关用 .swrow（两列，和「锁定词板 / 总在最前」同一套空隙） -->
+                      <div class="swrow">
                         <label class="switch">
                           <span>无播放时关闭</span>
                           <input v-model="settings.tray.hideIdle" type="checkbox" />
                           <i></i>
                         </label>
-                        <label class="switch">
-                          <span>暂停后隐藏</span>
-                          <input v-model="settings.tray.pauseHide" type="checkbox" />
-                          <i></i>
-                        </label>
-                        <template v-if="settings.tray.pauseHide">
-                          <span class="lbl auto">延迟</span>
-                          <input
-                            class="num"
-                            type="number"
-                            min="1"
-                            max="3600"
-                            :value="trayDelayDraft"
-                            @input="onTrayDelayInput"
-                            @change="onTrayDelayChange"
-                          />
-                          <span class="val unit">秒</span>
-                        </template>
-                        <span class="val"></span>
+                        <div class="paircell">
+                          <label class="switch">
+                            <span>暂停后隐藏</span>
+                            <input v-model="settings.tray.pauseHide" type="checkbox" />
+                            <i></i>
+                          </label>
+                          <template v-if="settings.tray.pauseHide">
+                            <span class="lbl auto">延迟</span>
+                            <input
+                              class="num"
+                              type="number"
+                              min="1"
+                              max="3600"
+                              :value="trayDelayDraft"
+                              @input="onTrayDelayInput"
+                              @change="onTrayDelayChange"
+                            />
+                            <span class="val unit">秒</span>
+                          </template>
+                        </div>
                       </div>
                     </Collapse>
                   </template>
@@ -3945,6 +3946,32 @@ onBeforeUnmount(() => {
                       </label>
                       <span class="val"></span>
                     </div>
+                    <template v-if="settings.tray.backdrop">
+                      <div class="row">
+                        <span class="lbl">不透明度</span>
+                        <RangeNum
+                          v-model="settings.tray.backdropOpacity"
+                          :min="0"
+                          :max="1"
+                          :step="0.01"
+                          :decimals="2"
+                        />
+                      </div>
+                      <div class="swrow single">
+                        <label class="switch">
+                          <span>仅鼠标悬停时显示底色</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.tray.backdropHover"
+                            @change="
+                              settings.tray.backdropHover = ($event.target as HTMLInputElement)
+                                .checked
+                            "
+                          />
+                          <i></i>
+                        </label>
+                      </div>
+                    </template>
 
                     <div class="row">
                       <span class="lbl">歌词行数</span>
@@ -5746,6 +5773,14 @@ section > h3:first-child {
 /* 三个开关一行（歌词样式那三个） */
 .swrow.three {
   grid-template-columns: repeat(3, 1fr);
+}
+
+/* 两列开关里，右列还要跟着数值控件（延迟 N 秒）：同一列内横排，间距和 .row 一致 */
+.paircell {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
 }
 
 /* 单独一个开关时占满整行（标签在左、开关在右），别缩在左半边 */

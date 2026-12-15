@@ -85,8 +85,12 @@ pub struct Style {
     pub media: bool,
     /// 是否画整条的圆角底色
     pub backdrop: bool,
-    /// 底色 0xAARRGGBB（只取 RGB，透明度固定 0.88）
+    /// 底色 0xAARRGGBB
     pub backdrop_color: u32,
+    /// 底色只在鼠标悬停到这一条上时显示
+    pub backdrop_hover: bool,
+    /// 底色不透明度 0..1
+    pub backdrop_opacity: f32,
     /// 系统缩放（逻辑像素 → 物理像素）
     pub scale: f32,
 }
@@ -110,6 +114,8 @@ impl Default for Style {
             media: false,
             backdrop: true,
             backdrop_color: 0xFF16_161A,
+            backdrop_hover: false,
+            backdrop_opacity: 0.88,
             scale: 1.0,
         }
     }
@@ -199,6 +205,11 @@ static MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
 static HOVER_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// 现在是不是"媒体控件"状态（只写/读这一个原子量，别处不必抢 FRAME）
 static HOT_NOW: AtomicBool = AtomicBool::new(false);
+/// 光标现在在不在这一条的范围里（底色「仅悬停显示」和鼠标离开的宽限判定用）
+static CURSOR_OVER: AtomicBool = AtomicBool::new(false);
+/// 光标离开这一条的时刻：离开后的一小段时间内仍算"可点"，误滑出去马上回来
+/// 不用重新等停留延迟 / 媒体控件也不用重新等 300ms。
+static HOVER_LEAVE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// 媒体控件三个按钮的悬停 / 按下状态。
 /// 值 = 序号（0..2）+ 状态（0 无 / 1 悬停 / 2 按下 ×10），-1 = 没有
 static MEDIA_HIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -231,6 +242,8 @@ const HOVER_TICK_MS: u32 = 16;
 /// 停留多久才算"要媒体控件"。以前是 1 秒，用户反馈太慢，压到 300ms
 /// （人手移到上面本来就有一两百毫秒，太短会误触）
 const HOT_DELAY_MS: f32 = 300.0;
+/// 光标离开后的宽限（毫秒）：这段时间内回来仍保持控件 / 可点
+const HOT_GRACE_MS: f32 = 600.0;
 /// 60fps（1ms 定时器精度下调完后 16ms 是稳的；100fps 反而让 UI 线程一直忙）
 const FRAME_MS: u32 = 16;
 /// 两个常驻定时器的开关标记：只在 false→true / true→false 时调 SetTimer / KillTimer。
@@ -241,6 +254,14 @@ static ANIM_TIMER_ON: AtomicBool = AtomicBool::new(false);
 const ANIM_MS: f32 = 240.0;
 /// 来回滚一个周期（毫秒）
 const MARQUEE_MS: f32 = 12_000.0;
+
+/// 底色该不该画、画多不透明：关掉或「仅悬停」且光标不在时返回 None
+fn backdrop_alpha(style: &Style, cursor_over: bool) -> Option<f32> {
+    if !style.backdrop || (style.backdrop_hover && !cursor_over) {
+        return None;
+    }
+    Some(style.backdrop_opacity.clamp(0.0, 1.0))
+}
 
 fn argb(c: u32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -775,10 +796,10 @@ impl Renderer {
         let Some(brush) = self.brush.clone() else { return };
         let radius = ((h as f32 - 4.0) * 0.24).clamp(4.0, 12.0);
         let (l, t, r, b) = (1.0, 1.0, w as f32 - 1.0, h as f32 - 1.0);
-        if f.style.backdrop {
+        if let Some(alpha) = backdrop_alpha(&f.style, CURSOR_OVER.load(Ordering::Relaxed)) {
             let bg = argb(f.style.backdrop_color);
             let lum = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
-            let fill = D2D1_COLOR_F { r: bg.r, g: bg.g, b: bg.b, a: 0.88 };
+            let fill = D2D1_COLOR_F { r: bg.r, g: bg.g, b: bg.b, a: alpha };
             let border = if lum >= 0.55 {
                 D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 }
             } else {
@@ -1535,20 +1556,11 @@ fn hover_tick(hwnd: HWND) {
             None => (false, false, false, 0, 0),
         }
     };
-    if !visible || !media_on || !has_text {
-        let hot = HOT_NOW.load(Ordering::Relaxed);
-        let has_state = HOVER_STATE.lock().map(|g| g.is_some()).unwrap_or(false);
-        let had_timer = HOVER_AT.lock().map(|g| g.is_some()).unwrap_or(false);
-        if hot || has_state || had_timer {
-            if let Ok(mut g) = HOVER_AT.lock() {
-                *g = None;
-            }
-            if let Ok(mut st) = HOVER_STATE.lock() {
-                *st = None;
-            }
-            set_media_hit(None, 0);
-            set_hot(hwnd, false);
+    if !visible {
+        if CURSOR_OVER.swap(false, Ordering::Relaxed) {
+            request_draw();
         }
+        reset_hover(hwnd);
         return;
     }
 
@@ -1561,22 +1573,46 @@ fn hover_tick(hwnd: HWND) {
         let _ = ScreenToClient(hwnd, &mut cpt);
     }
     let inside = cpt.x >= 0 && cpt.x < w && cpt.y >= 0 && cpt.y < h;
+    // 底色「仅悬停时显示」只看这一条有没有被光标压着，和媒体控件开没开无关
+    if CURSOR_OVER.swap(inside, Ordering::Relaxed) != inside {
+        request_draw();
+    }
+
+    if !media_on || !has_text {
+        reset_hover(hwnd);
+        return;
+    }
+
     if !inside {
-        // 包括"还没停够时间就离开"的情况：停留计时也要清掉，否则下次一进来直接变控件
-        let hot = HOT_NOW.load(Ordering::Relaxed);
-        let has_state = HOVER_STATE.lock().map(|g| g.is_some()).unwrap_or(false);
-        let had_timer = HOVER_AT.lock().map(|g| g.is_some()).unwrap_or(false);
-        if hot || has_state || had_timer {
-            if let Ok(mut g) = HOVER_AT.lock() {
-                *g = None;
+        // 离开：已经弹出控件时给一小段宽限 —— 误滑出去马上回来仍保持控件，
+        // 不用重新等停留延迟；超过宽限才真的收起来。
+        if HOT_NOW.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let expired = {
+                let mut g = match HOVER_LEAVE_AT.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                let at = *g.get_or_insert(now);
+                now.duration_since(at).as_millis() as f32 >= HOT_GRACE_MS
+            };
+            if expired {
+                reset_hover(hwnd);
+            } else {
+                // 光标不在控件上，别留着悬停 / 按下高亮
+                set_media_hit(None, 0);
+                if let Ok(mut st) = HOVER_STATE.lock() {
+                    *st = Some(HoverState { press_zone: None, was_down: left_down() });
+                }
             }
-            if let Ok(mut st) = HOVER_STATE.lock() {
-                *st = None;
-            }
-            set_media_hit(None, 0);
-            set_hot(hwnd, false);
+        } else {
+            reset_hover(hwnd);
         }
         return;
+    }
+    // 在范围内：清掉离开时刻
+    if let Ok(mut g) = HOVER_LEAVE_AT.lock() {
+        *g = None;
     }
 
     // 进入窗口的停留计时
@@ -1641,6 +1677,28 @@ fn hover_tick(hwnd: HWND) {
             *g = Some(Instant::now());
         }
     }
+}
+
+/// 清掉悬停 / 媒体控件相关的全部临时状态（隐藏、离开超时、没有歌词时）
+fn reset_hover(hwnd: HWND) {
+    let hot = HOT_NOW.load(Ordering::Relaxed);
+    let has_state = HOVER_STATE.lock().map(|g| g.is_some()).unwrap_or(false);
+    let had_timer = HOVER_AT.lock().map(|g| g.is_some()).unwrap_or(false);
+    let had_leave = HOVER_LEAVE_AT.lock().map(|g| g.is_some()).unwrap_or(false);
+    if !(hot || has_state || had_timer || had_leave) {
+        return;
+    }
+    if let Ok(mut g) = HOVER_AT.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = HOVER_LEAVE_AT.lock() {
+        *g = None;
+    }
+    if let Ok(mut st) = HOVER_STATE.lock() {
+        *st = None;
+    }
+    set_media_hit(None, 0);
+    set_hot(hwnd, false);
 }
 
 /// 切换"这一条是文字还是媒体控件"
@@ -1782,6 +1840,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             HOVER_TIMER_ON.store(false, Ordering::Relaxed);
             ANIM_TIMER_ON.store(false, Ordering::Relaxed);
             HOT_NOW.store(false, Ordering::Relaxed);
+            CURSOR_OVER.store(false, Ordering::Relaxed);
+            if let Ok(mut g) = HOVER_LEAVE_AT.lock() {
+                *g = None;
+            }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -2571,6 +2633,21 @@ mod tests {
     }
 
     /// 关闭底色后，整条应该是透明的（角落 alpha=0），字照样画
+    /// 底色「仅悬停时显示」与不透明度：开关判定和透明度取值
+    #[test]
+    fn backdrop_hover_and_opacity_rules() {
+        let mut st = Style::default();
+        // 默认：常显、0.88
+        assert_eq!(backdrop_alpha(&st, false), Some(0.88));
+        st.backdrop_hover = true;
+        assert_eq!(backdrop_alpha(&st, false), None, "仅悬停时，光标不在上面不该画底色");
+        assert_eq!(backdrop_alpha(&st, true), Some(0.88));
+        st.backdrop_opacity = 0.35;
+        assert_eq!(backdrop_alpha(&st, true), Some(0.35));
+        st.backdrop = false;
+        assert_eq!(backdrop_alpha(&st, true), None, "关掉底色后悬停也不画");
+    }
+
     #[test]
     fn backdrop_can_be_turned_off() {
         let mut r = Renderer::new().expect("Direct2D 初始化");

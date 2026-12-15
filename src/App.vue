@@ -87,6 +87,8 @@ function pushTray(): void {
       color: t.color,
       backdrop: t.backdrop,
       backdropColor: t.backdropColor,
+      backdropHover: t.backdropHover,
+      backdropOpacity: t.backdropOpacity,
       align: t.align,
       scroll: t.scroll,
       anim: t.anim,

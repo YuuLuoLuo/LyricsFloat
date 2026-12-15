@@ -82,6 +82,12 @@ pub struct TrayCfg {
     /// 底色 #rrggbb
     #[serde(default = "default_backdrop_color")]
     pub backdrop_color: String,
+    /// 底色只在鼠标悬停到这一条上时显示
+    #[serde(default)]
+    pub backdrop_hover: bool,
+    /// 底色不透明度 0..1
+    #[serde(default = "default_backdrop_opacity")]
+    pub backdrop_opacity: f64,
 }
 
 fn default_anim_dir() -> String {
@@ -106,6 +112,10 @@ fn default_backdrop() -> bool {
 
 fn default_backdrop_color() -> String {
     "#16161a".into()
+}
+
+fn default_backdrop_opacity() -> f64 {
+    0.88
 }
 
 impl Default for TrayCfg {
@@ -138,6 +148,8 @@ impl Default for TrayCfg {
             media: false,
             backdrop: default_backdrop(),
             backdrop_color: default_backdrop_color(),
+            backdrop_hover: false,
+            backdrop_opacity: default_backdrop_opacity(),
         }
     }
 }
@@ -461,6 +473,8 @@ fn style_of(c: &TrayCfg, scale: f32) -> tray_native::Style {
         media: c.media,
         backdrop: c.backdrop,
         backdrop_color: parse_hex_color(&c.backdrop_color),
+        backdrop_hover: c.backdrop_hover,
+        backdrop_opacity: c.backdrop_opacity.clamp(0.0, 1.0) as f32,
         scale,
     }
 }

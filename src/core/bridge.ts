@@ -785,6 +785,8 @@ export function trayApply(cfg: {
   color: string
   backdrop: boolean
   backdropColor: string
+  backdropHover: boolean
+  backdropOpacity: number
   align: string
   scroll: string
   anim: string

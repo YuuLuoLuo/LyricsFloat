@@ -19,6 +19,9 @@ const PAD_IN: i32 = 4;
 const PAD_OUT: i32 = 36;
 /// 停放期间每隔这么久核对一次窗口是否还藏着（16ms * 60 ≈ 1s）
 const PARKED_CHECK_TICKS: u64 = 60;
+/// 光标离开词板后的宽限（毫秒）：已经停够延迟放行过点击，误滑出去马上回来
+/// 不用重新等一遍延迟。
+const CLICK_GRACE_MS: u64 = 600;
 
 pub fn spawn(app: AppHandle, win: WebviewWindow) {
     thread::spawn(move || {
@@ -27,6 +30,8 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
         let mut fg_checks: u64 = 0;
         // 光标进入词板范围的时刻（锁定可点的延迟判定用）
         let mut inside_since: Option<std::time::Instant> = None;
+        // 离开后仍允许点击的截止时刻（只有真的停够延迟、已经放行过才续上）
+        let mut armed_until: Option<std::time::Instant> = None;
         // 词板当前是不是处在置顶位（tauri.conf 里 board 默认 alwaysOnTop）
         let mut board_topmost = true;
         // 锁定态下「背景常显」已经应用过没有 —— 只在状态变化时动窗口样式
@@ -97,18 +102,31 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
             // 防误触延迟：锁定可点的时候，光标只是在词板上划过（或者顺手点了别处）
             // 不该正好点到控件上。要求光标在词板范围里停够设定时间才放行。
             let inside = cursor_inside(&win);
+            let now = std::time::Instant::now();
+            let delay = CLICK_DELAY_MS.load(Ordering::Relaxed);
+            let grace = armed_until.map(|t| now < t).unwrap_or(false);
             if inside {
                 if inside_since.is_none() {
-                    inside_since = Some(std::time::Instant::now());
+                    inside_since = Some(now);
+                }
+                // 停够延迟（或者已经在宽限里）就续一段宽限：之后离开这一小会儿
+                // 回来还能直接点，不用再等一遍。
+                if delay == 0
+                    || grace
+                    || inside_since
+                        .map(|t| t.elapsed().as_millis() as u64 >= delay)
+                        .unwrap_or(false)
+                {
+                    armed_until = Some(now + Duration::from_millis(CLICK_GRACE_MS));
                 }
             } else {
                 inside_since = None;
             }
-            let delay = CLICK_DELAY_MS.load(Ordering::Relaxed);
             let armed = delay == 0
                 || inside_since
                     .map(|t| t.elapsed().as_millis() as u64 >= delay)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                || armed_until.map(|t| now < t).unwrap_or(false);
             let media_hot = locked_now
                 && MEDIA_CLICKABLE.load(Ordering::Relaxed)
                 && armed

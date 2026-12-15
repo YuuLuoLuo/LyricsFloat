@@ -243,6 +243,10 @@ export interface AppSettings {
     backdrop: boolean
     /** 底色（#rrggbb） */
     backdropColor: string
+    /** 底色只在鼠标悬停时显示 */
+    backdropHover: boolean
+    /** 底色不透明度 0..1 */
+    backdropOpacity: number
     align: 'left' | 'center' | 'right'
     /** 单行 / 双行（当前句 + 下一句） */
     lines: 'single' | 'double'
@@ -474,6 +478,8 @@ export const DEFAULTS: AppSettings = {
     colorMode: 'fixed',
     backdrop: true,
     backdropColor: '#16161a',
+    backdropHover: false,
+    backdropOpacity: 0.88,
     align: 'left',
     scroll: 'scroll',
     anim: 'fade',
@@ -805,6 +811,9 @@ function tame(s: AppSettings): AppSettings {
   if (typeof tr.backdropColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.backdropColor)) {
     tr.backdropColor = '#16161a'
   }
+  tr.backdropHover = tr.backdropHover === true
+  const bo = Number(tr.backdropOpacity)
+  tr.backdropOpacity = Number.isFinite(bo) ? Math.min(1, Math.max(0, bo)) : 0.88
   if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
   if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'
   if (!['up', 'down', 'left', 'right'].includes(tr.animDir)) tr.animDir = 'up'
