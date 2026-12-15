@@ -425,8 +425,8 @@ pub fn tray_playing(playing: bool) {
 
 /// 没有窗口就按需创建一个 —— 不开这个功能时连窗口都不建，内存占用为零。
 ///
-/// 窗口是原生 `Shell_TrayWnd` 子窗口（见 `tray_native`），不是 WebView2：
-/// 子窗口天生跟着任务栏走，不用抢置顶、不用自己判全屏，也省掉一整个渲染进程。
+/// 窗口是原生分层窗口（owner = `Shell_TrayWnd`，见 `tray_native`），不是 WebView2：
+/// z-order 跟着任务栏走，不用 `WS_EX_TOPMOST` 轮询抢置顶，也省掉一整个渲染进程。
 fn ensure_window(_app: &tauri::AppHandle) -> Result<(), String> {
     tray_native::ensure()?;
     start_keeper(_app.clone());
@@ -497,10 +497,10 @@ fn parse_hex_color(s: &str) -> u32 {
 ///
 /// 状态守护。
 ///
-/// 变成任务栏的子窗口以后，「点任务栏会沉下去」「无边框全屏不隐藏」这两个顽疾
-/// 由系统解决了 —— z-order 跟父窗口走，全屏程序盖住任务栏时子窗口一起被盖住。
-/// 所以这里不再抢置顶，只留两件事：
-/// - 全屏 / 播放状态门控（这些是**产品决定**，系统不会替我们做）；
+/// 窗口的 owner 设成任务栏以后，「点任务栏会沉下去」由系统解决了 ——
+/// owned 窗口永远在 owner 之上并随 owner 一起激活，不用 `WS_EX_TOPMOST` 也不用轮询。
+/// 全屏门控仍是产品决定，系统不会替我们做。这里只留两件事：
+/// - 全屏 / 播放状态门控；
 /// - 条件消失以后把窗口自己摆回来。
 fn start_keeper(app: tauri::AppHandle) {
     if KEEPER.swap(true, Ordering::SeqCst) {
@@ -512,17 +512,17 @@ fn start_keeper(app: tauri::AppHandle) {
             std::thread::sleep(std::time::Duration::from_millis(600));
             tick = tick.wrapping_add(1);
             if !tray_native::alive() {
-                // 窗口没了：explorer 重启会把任务栏连同子窗口一起销毁。
-                // 该显示的话就重建一个，挂到新的任务栏上 —— 新任务栏的位置/图标
+                // 窗口没了：explorer 重启会把任务栏连同 owned 窗口一起销毁。
+                // 该显示的话就重建一个，owner 挂到新的任务栏上 —— 新任务栏的位置/图标
                 // 全都变了，所以重建完必须重新摆一次，不能沿用老坐标。
                 if is_running() && ensure_window(&app).is_ok() {
                     let _ = place_blocking(&app);
                 }
                 continue;
             }
-            // 窗口还活着但已经不在当前任务栏下面：改任务栏对齐方式 / 图标缩放
-            // 都会重启 explorer，旧窗口会"留着但不是新的那根任务栏的子窗口"，
-            // 表现出来就是任务栏歌词凭空消失。重新挂一次父窗口就地救回来。
+            // 窗口还活着但 owner 已经不是当前那根任务栏：改任务栏对齐方式 / 图标缩放
+            // 都会重启 explorer，旧窗口会"留着但 owner 指向旧任务栏"，
+            // 表现出来就是任务栏歌词凭空消失。重新设 owner 就地救回来。
             if !tray_native::attached() {
                 tray_native::reattach();
                 if is_running() {

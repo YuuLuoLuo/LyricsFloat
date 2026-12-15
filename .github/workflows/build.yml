@@ -18,11 +18,12 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          # 固定在当前 LTS，v5 的 action 本身跑在 Node 24 上，不再有弃用警告
+          node-version: 24
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
