@@ -614,6 +614,10 @@ impl Renderer {
             if !self.shown {
                 self.shown = true;
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                // ShowWindow 之后要再抬一次：启动时窗口先以隐藏状态设了 topmost，
+                // 首次显示时（尤其 owner 是任务栏）会被排到任务栏后面，
+                // 直到用户点任务栏触发前景事件才回来。这里补一次，启动即在上层。
+                raise_above_taskbar(hwnd);
                 // 首帧上屏记一条：出问题时能分清"窗口没建"和"建了但没画出来"
                 crate::logbuf::info(&format!(
                     "任务栏歌词：首帧已提交 {w}x{h}px（客户区 {},{})",
