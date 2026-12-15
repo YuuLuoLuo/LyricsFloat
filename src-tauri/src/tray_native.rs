@@ -46,9 +46,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowLongPtrW,
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetParent,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOP, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOP, IDC_ARROW, IDC_HAND, LoadCursorW, MSG, SetCursor,
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
     SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
-    WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
+    WM_NCCREATE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
     WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -82,6 +83,10 @@ pub struct Style {
     pub info_pos: u8,
     /// 鼠标停留一下（0.3 秒）后显示媒体控件
     pub media: bool,
+    /// 是否画整条的圆角底色
+    pub backdrop: bool,
+    /// 底色 0xAARRGGBB（只取 RGB，透明度固定 0.88）
+    pub backdrop_color: u32,
     /// 系统缩放（逻辑像素 → 物理像素）
     pub scale: f32,
 }
@@ -103,6 +108,8 @@ impl Default for Style {
             cover_side: 0,
             info_pos: 0,
             media: false,
+            backdrop: true,
+            backdrop_color: 0xFF16_161A,
             scale: 1.0,
         }
     }
@@ -755,42 +762,34 @@ impl Renderer {
         }
     }
 
-    /// 整条歌词的底板：Win11 浮层那种深色半透明圆角块 + 1px 淡描边。
+    /// 整条歌词的底板：Win11 浮层那种圆角块 + 1px 淡描边。
     ///
-    /// 底色按文字亮度反着选：亮字配深底，暗字配浅底 —— 这样浅色任务栏
-    /// 上把字设成黑色时底板会自动变浅，不会出现"白字 + 浅底"看不清。
+    /// 开关和颜色都由设置决定（`style.backdrop / backdrop_color`）。描边按底色亮度
+    /// 自动选黑白：深底配白边、亮底配黑边，换什么底色都有一圈轮廓。
     fn draw_backdrop(&mut self, rt: &ID2D1RenderTarget, f: &Frame, w: i32, h: i32) {
-        let c = argb(f.style.color);
-        let lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-        let dark_text = lum >= 0.55;
-        let color = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let text = argb(f.style.color);
         if self.brush.is_none() {
-            self.brush = unsafe { rt.CreateSolidColorBrush(&color as *const _, None).ok() };
+            let c = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+            self.brush = unsafe { rt.CreateSolidColorBrush(&c as *const _, None).ok() };
         }
         let Some(brush) = self.brush.clone() else { return };
-        let (fill, border) = if dark_text {
-            (
-                D2D1_COLOR_F { r: 0.09, g: 0.09, b: 0.10, a: 0.88 },
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-            )
-        } else {
-            (
-                D2D1_COLOR_F { r: 0.96, g: 0.96, b: 0.97, a: 0.93 },
-                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 },
-            )
-        };
         let radius = ((h as f32 - 4.0) * 0.24).clamp(4.0, 12.0);
         let (l, t, r, b) = (1.0, 1.0, w as f32 - 1.0, h as f32 - 1.0);
-        fill_round_color(rt, &brush, l, t, r, b, radius, fill);
-        stroke_round(rt, &brush, l, t, r, b, radius, border, 1.0);
-        if f.style.debug {
-            // 「显示范围预览」：再描一圈更明显的边，方便看清这条占了多少位置
-            let mark = D2D1_COLOR_F {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-                a: 0.42,
+        if f.style.backdrop {
+            let bg = argb(f.style.backdrop_color);
+            let lum = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
+            let fill = D2D1_COLOR_F { r: bg.r, g: bg.g, b: bg.b, a: 0.88 };
+            let border = if lum >= 0.55 {
+                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 }
+            } else {
+                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }
             };
+            fill_round_color(rt, &brush, l, t, r, b, radius, fill);
+            stroke_round(rt, &brush, l, t, r, b, radius, border, 1.0);
+        }
+        if f.style.debug {
+            // 「显示范围预览」：描一圈明显的边，方便看清这条占了多少位置
+            let mark = D2D1_COLOR_F { r: text.r, g: text.g, b: text.b, a: 0.42 };
             stroke_round(rt, &brush, l, t, r, b, radius, mark, 1.0);
         }
     }
@@ -815,6 +814,10 @@ impl Renderer {
         let p = if f.style.anim == 2 { 1.0 } else { f.anim_p() };
         let has_prev = !f.prev.trim().is_empty() || !f.prev_second.trim().is_empty();
         let animating = f.style.anim != 2 && p < 1.0 && has_prev;
+        // 第二行是"下一句"时，旧第二行和新第一行是同一句 —— 才能滚一格无缝衔接
+        let roll_one_line = !f.prev_second.trim().is_empty()
+            && f.prev_second.trim() == f.text.trim()
+            && !f.prev.trim().is_empty();
         let wf = (right - left).max(8.0);
         let gh = h as f32;
         let mut out_m = 0.0f32;
@@ -837,8 +840,37 @@ impl Renderer {
                     rt, f, &f.text, &f.second, left, right, row_h, px1, px2, 0.0, 0.0, new_a,
                 )?);
             }
+        } else if f.style.anim_dir == 0 && roll_one_line {
+            // 双行向上滚动一格：旧第二行就是新第一行（第二行显示的是下一句）。
+            // 轨道上只有三行在移动：旧第一行滚出去、新第一行从第二行位置升上来、
+            // 新第二行从下面进来。始终只滚一个行高 —— 这是双行的正常切换逻辑，
+            // 而不是两行一起滑走换成另外两行。
+            let clip = D2D_RECT_F { left, top: 0.0, right, bottom: gh };
+            unsafe {
+                let _ = rt.PushAxisAlignedClip(&clip as *const _, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            // 旧第一行向上滚出
+            if !f.prev.trim().is_empty() {
+                out_m = out_m.max(self.draw_static_line(
+                    rt, f, &f.prev, left, right, row_h, -row_h as f32 * p, px1, 0.0, 1.0,
+                )?);
+            }
+            // 新第一行（原第二行）升上来：从 0.66 过渡到正常亮度，位置从第二行到第一行
+            let a1 = 0.66 + 0.34 * p;
+            out_m = out_m.max(self.draw_static_line(
+                rt, f, &f.text, left, right, row_h, row_h as f32 * (1.0 - p), px1, 0.0, a1,
+            )?);
+            // 新第二行从窗口下方进入
+            if !f.second.trim().is_empty() {
+                out_m = out_m.max(self.draw_static_line(
+                    rt, f, &f.second, left, right, row_h, row_h as f32 * (2.0 - p), px2, 0.0, 0.66,
+                )?);
+            }
+            unsafe {
+                let _ = rt.PopAxisAlignedClip();
+            }
         } else {
-            // 滑动：整块走，两行用同一个位移（整条高度 / 文字区宽度）
+            // 其他情况（翻译作第二行 / 向下 / 左右）：整块走，两行用同一个位移
             let (odx, ody, ndx, ndy) = match f.style.anim_dir {
                 1 => (0.0, gh * p, 0.0, -gh * (1.0 - p)), // 向下
                 2 => (-wf * p, 0.0, wf * (1.0 - p), 0.0), // 向左
@@ -1227,7 +1259,7 @@ impl Renderer {
         let brush = self.brush.clone().ok_or("画刷创建失败")?;
 
         // 正方形按钮：边长 = 条高减上下留白；太窄时一起缩，别压扁
-        let gap = (4.0 * scale).round().max(2.0);
+        let gap = (6.0 * scale).round().max(3.0);
         let mut btn = (h as f32 - 8.0 * scale).round().clamp(12.0, 44.0);
         if btn * 3.0 + gap * 2.0 > avail {
             btn = ((avail - gap * 2.0) / 3.0).floor().max(8.0);
@@ -1650,11 +1682,20 @@ fn set_hot(hwnd: HWND, hot: bool) {
 }
 
 /// 光标悬停 / 按下的是第几个键：值 = 序号 + 状态×10（0 无 / 1 悬停 / 2 按下），-1 = 没有
-fn set_media_hit(zone: Option<u32>, state: i32) {
-    let v = match zone {
-        Some(z) => z as i32 + state * 10,
+/// 媒体键命中状态编码：序号×10 + 状态（-1 = 没有）。
+///
+/// draw_media 里按 div_euclid(10) 取序号、rem_euclid(10) 取状态。
+/// 以前写成"序号 + 状态×10"，除了中间的键（zone=1,state=1 → 11）以外全解错，
+/// 表现就是"只有暂停键有反馈，前后两键没反应/亮错键"。
+fn encode_hit(zone: Option<u32>, state: i32) -> i32 {
+    match zone {
+        Some(z) => z as i32 * 10 + state,
         None => -1,
-    };
+    }
+}
+
+fn set_media_hit(zone: Option<u32>, state: i32) {
+    let v = encode_hit(zone, state);
     if MEDIA_HIT.swap(v, Ordering::Relaxed) != v {
         request_draw();
     }
@@ -1710,6 +1751,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(HTCLIENT as isize)
             } else {
                 LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+        // 控件可点时别显示系统默认的"繁忙"光标：按键上给手型，其余地方给普通箭头
+        WM_SETCURSOR => {
+            if HOT_NOW.load(Ordering::Relaxed) {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                }
+                let mut cpt = pt;
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut cpt);
+                }
+                let on_key = zone_at(cpt.x as f32, cpt.y as f32).is_some();
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, if on_key { IDC_HAND } else { IDC_ARROW }) {
+                        let _ = SetCursor(c);
+                    }
+                }
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
         }
         // 父窗口（任务栏）销毁时我们会跟着销毁 —— explorer 重启就是这条路。
@@ -1812,6 +1875,8 @@ fn run_window_thread() {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             lpszClassName: class_name,
+            // 必须给个默认光标：没注册 hCursor 时系统在可点击态会显示"繁忙"那种等待光标
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
@@ -2490,6 +2555,77 @@ mod tests {
         let _ = save_bmp("target/tray-test-double-slide.bmp", r.dib_ptr, w, h);
         assert!(top > 20, "上半屏应该有旧块（墨迹 {top}）");
         assert!(bottom > 20, "下半屏应该有新块（墨迹 {bottom}）");
+    }
+
+    /// 三个键的悬停 / 按下状态都必须能编码再解出来（原来只有中间的键对得上）
+    #[test]
+    fn media_hit_code_round_trips_for_all_keys() {
+        for z in 0..3u32 {
+            for st in 1..=2i32 {
+                let v = encode_hit(Some(z), st);
+                assert_eq!(v.div_euclid(10), z as i32, "zone 解错（z={z}, st={st}）");
+                assert_eq!(v.rem_euclid(10), st, "state 解错（z={z}, st={st}）");
+            }
+        }
+        assert_eq!(encode_hit(None, 0), -1);
+    }
+
+    /// 关闭底色后，整条应该是透明的（角落 alpha=0），字照样画
+    #[test]
+    fn backdrop_can_be_turned_off() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let mut f = mk_frame("没有底色的歌词", 0, 2, false);
+        f.style.backdrop = false;
+        f.anim_at = None;
+        let (w, h) = (420, 32);
+        r.render(&f, w, h).expect("渲染");
+        let px = unsafe { std::slice::from_raw_parts(r.dib_ptr, (w * h) as usize * 4) };
+        let corner = px[3];
+        assert_eq!(corner, 0, "关掉底色后角落应该完全透明，实测 alpha={corner}");
+        assert!(ink(r.dib_ptr, w, h) > 100, "关掉底色后字没画出来");
+    }
+
+    /// 底色颜色可自选：设成红色后，底板区域应该偏红
+    #[test]
+    fn backdrop_uses_custom_color() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let mut f = mk_frame("红色底板", 0, 2, false);
+        f.style.backdrop_color = 0xFFFF_0000;
+        f.anim_at = None;
+        let (w, h) = (420, 32);
+        r.render(&f, w, h).expect("渲染");
+        let px = unsafe { std::slice::from_raw_parts(r.dib_ptr, (w * h) as usize * 4) };
+        // 右侧空白处（避开文字）看预乘后的颜色：B,G 应该都很低，R 高（预乘 0.88）
+        let i = ((h as usize / 2) * w as usize + (w as usize - 20)) * 4;
+        // DIB 是 BGRA：R 在 +2，B 在 +0
+        assert!(px[i + 2] > 180 && px[i + 1] < 40 && px[i] < 40, "底板不是自定义的红色：{:?}", &px[i..i + 4]);
+    }
+
+    /// 双行向上滚动：旧第二行 == 新第一行时只滚一格（旧第一行滚出、新第一行升上来、
+    /// 新第二行从下面进来）。中段应是：上半屏新第一行，下半屏新第二行，旧第一行大半已出界。
+    #[test]
+    fn double_slide_rolls_one_line() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let (w, h) = (420, 40);
+        let mut f = mk_frame("第二句歌词", 0, 2, false);
+        f.w = w;
+        f.h = h;
+        f.style.lines = 2;
+        f.style.anim = 1;
+        f.style.anim_dir = 0;
+        f.second = "第三句歌词".into();
+        f.prev = "第一句歌词".into();
+        f.prev_second = "第二句歌词".into(); // 旧第二行就是新第一行
+        f.anim_at = Some(Instant::now() - std::time::Duration::from_millis((ANIM_MS * 0.5) as u64));
+        r.render(&f, w, h).expect("渲染");
+        let top = ink_rows(r.dib_ptr, w, 0, h / 2);
+        let bottom = ink_rows(r.dib_ptr, w, h / 2, h);
+        let _ = save_bmp("target/tray-test-double-roll.bmp", r.dib_ptr, w, h);
+        assert!(top > 20, "上半屏应该有正在升上来的新第一行（墨迹 {top}）");
+        assert!(bottom > 20, "下半屏应该有从下面进来的新第二行（墨迹 {bottom}）");
     }
 
     #[test]

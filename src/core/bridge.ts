@@ -783,6 +783,8 @@ export function trayApply(cfg: {
   fontSize: number
   fontWeight: number
   color: string
+  backdrop: boolean
+  backdropColor: string
   align: string
   scroll: string
   anim: string

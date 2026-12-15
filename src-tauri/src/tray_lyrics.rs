@@ -76,6 +76,12 @@ pub struct TrayCfg {
     /// 鼠标停留 0.3 秒后显示媒体控件
     #[serde(default)]
     pub media: bool,
+    /// 是否画整条的圆角底色
+    #[serde(default = "default_backdrop")]
+    pub backdrop: bool,
+    /// 底色 #rrggbb
+    #[serde(default = "default_backdrop_color")]
+    pub backdrop_color: String,
 }
 
 fn default_anim_dir() -> String {
@@ -92,6 +98,14 @@ fn default_cover_side() -> String {
 
 fn default_info_pos() -> String {
     "auto".into()
+}
+
+fn default_backdrop() -> bool {
+    true
+}
+
+fn default_backdrop_color() -> String {
+    "#16161a".into()
 }
 
 impl Default for TrayCfg {
@@ -122,6 +136,8 @@ impl Default for TrayCfg {
             cover_side: default_cover_side(),
             info_pos: default_info_pos(),
             media: false,
+            backdrop: default_backdrop(),
+            backdrop_color: default_backdrop_color(),
         }
     }
 }
@@ -443,6 +459,8 @@ fn style_of(c: &TrayCfg, scale: f32) -> tray_native::Style {
             _ => 0,
         },
         media: c.media,
+        backdrop: c.backdrop,
+        backdrop_color: parse_hex_color(&c.backdrop_color),
         scale,
     }
 }

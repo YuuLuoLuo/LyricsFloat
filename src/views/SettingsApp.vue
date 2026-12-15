@@ -3595,7 +3595,8 @@ onBeforeUnmount(() => {
                         <span class="val"></span>
                       </div>
 
-                      <div class="row wide">
+                      <!-- 开关 + 数值的并列行一律用 .row，间距 12px 与别处一致 -->
+                      <div class="row">
                         <label class="switch" :class="{ dis: settings.media.mode === 'hover' }">
                           <span>锁定时可点击</span>
                           <input
@@ -3609,9 +3610,8 @@ onBeforeUnmount(() => {
                           />
                           <i></i>
                         </label>
-                        <span
+                        <template
                           v-if="settings.media.lockedClickable && settings.media.mode !== 'hover'"
-                          class="delaygrp"
                         >
                           <label class="switch">
                             <span>延迟点击</span>
@@ -3619,7 +3619,8 @@ onBeforeUnmount(() => {
                               type="checkbox"
                               :checked="settings.media.clickDelay"
                               @change="
-                                settings.media.clickDelay = ($event.target as HTMLInputElement).checked
+                                settings.media.clickDelay = ($event.target as HTMLInputElement)
+                                  .checked
                               "
                             />
                             <i></i>
@@ -3634,7 +3635,7 @@ onBeforeUnmount(() => {
                             step="0.1"
                           />
                           <span v-if="settings.media.clickDelay" class="val unit">秒</span>
-                        </span>
+                        </template>
                         <span class="val"></span>
                       </div>
                       <p
@@ -3721,15 +3722,14 @@ onBeforeUnmount(() => {
                         </div>
                         <span class="val"></span>
                       </div>
-                      <div class="swrow single">
+                      <!-- 两个开关放一行：左边无播放时关闭，右边暂停后隐藏 + 延迟秒数。
+                           并列的开关 / 数值一律用 .row（12px 间距），和别处保持一致。 -->
+                      <div class="row">
                         <label class="switch">
                           <span>无播放时关闭</span>
                           <input v-model="settings.tray.hideIdle" type="checkbox" />
                           <i></i>
                         </label>
-                      </div>
-                      <!-- 开关和它对应的秒数放一行 -->
-                      <div class="row">
                         <label class="switch">
                           <span>暂停后隐藏</span>
                           <input v-model="settings.tray.pauseHide" type="checkbox" />
@@ -3915,6 +3915,33 @@ onBeforeUnmount(() => {
                           @input="settings.tray.color = ($event.target as HTMLInputElement).value"
                         />
                         <em>{{ settings.tray.color }}</em>
+                      </label>
+                      <span class="val"></span>
+                    </div>
+
+                    <div class="row">
+                      <span class="lbl">底色</span>
+                      <label class="switch">
+                        <span>显示底色</span>
+                        <input
+                          type="checkbox"
+                          :checked="settings.tray.backdrop"
+                          @change="
+                            settings.tray.backdrop = ($event.target as HTMLInputElement).checked
+                          "
+                        />
+                        <i></i>
+                      </label>
+                      <label class="color" :class="{ off: !settings.tray.backdrop }">
+                        <input
+                          type="color"
+                          :value="settings.tray.backdropColor"
+                          :disabled="!settings.tray.backdrop"
+                          @input="
+                            settings.tray.backdropColor = ($event.target as HTMLInputElement).value
+                          "
+                        />
+                        <em>{{ settings.tray.backdropColor }}</em>
                       </label>
                       <span class="val"></span>
                     </div>
@@ -5249,19 +5276,6 @@ section > h3:first-child {
   background: rgba(255, 255, 255, 0.08);
   font-family: 'Cascadia Mono', Consolas, monospace;
   font-size: 11px;
-}
-
-/* 间隔加宽的普通行：用在"开关 + 它的数值"这种并列关系上，
-   间距跟 .swrow 里两个开关之间（26px）一致 */
-.row.wide {
-  gap: 26px;
-}
-
-/* 开关和它自己的数值挨紧一点，别跟旁边那一组混在一起 */
-.delaygrp {
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
 /* 紧跟在数字框后面的单位：贴住输入框，不要按列右对齐 */

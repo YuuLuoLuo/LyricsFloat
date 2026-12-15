@@ -239,6 +239,10 @@ export interface AppSettings {
     color: string
     /** 字色来源：单色 / 跟着封面走 */
     colorMode: 'fixed' | 'cover'
+    /** 是否画整条的圆角底色 */
+    backdrop: boolean
+    /** 底色（#rrggbb） */
+    backdropColor: string
     align: 'left' | 'center' | 'right'
     /** 单行 / 双行（当前句 + 下一句） */
     lines: 'single' | 'double'
@@ -468,6 +472,8 @@ export const DEFAULTS: AppSettings = {
     fontWeight: 500,
     color: '#ffffff',
     colorMode: 'fixed',
+    backdrop: true,
+    backdropColor: '#16161a',
     align: 'left',
     scroll: 'scroll',
     anim: 'fade',
@@ -795,6 +801,10 @@ function tame(s: AppSettings): AppSettings {
   if (!['left', 'center', 'right'].includes(tr.align)) tr.align = 'left'
   if (!['fixed', 'cover'].includes(tr.colorMode)) tr.colorMode = 'fixed'
   if (typeof tr.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.color)) tr.color = '#ffffff'
+  tr.backdrop = tr.backdrop !== false
+  if (typeof tr.backdropColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(tr.backdropColor)) {
+    tr.backdropColor = '#16161a'
+  }
   if (!['scroll', 'ellipsis', 'shrink'].includes(tr.scroll)) tr.scroll = 'scroll'
   if (!['fade', 'slide', 'none'].includes(tr.anim)) tr.anim = 'fade'
   if (!['up', 'down', 'left', 'right'].includes(tr.animDir)) tr.animDir = 'up'
