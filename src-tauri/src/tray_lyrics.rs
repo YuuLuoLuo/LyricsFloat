@@ -717,15 +717,10 @@ fn place_blocking(_app: &tauri::AppHandle) -> Result<Option<TrayPlacement>, Stri
         snap(height as f64),
     );
 
-    // 子窗口的坐标是**父窗口客户区**的，不是屏幕坐标：把算好的屏幕坐标转过去。
-    // 尺寸和位置一起交给绘图层，由 `UpdateLayeredWindow` 一次提交（同时完成
-    // 移动、缩放和内容更新，不会出现"先挪位置再画"的中间帧）。
-    let mut pt = windows::Win32::Foundation::POINT { x, y };
-    unsafe {
-        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-    }
+    // 顶层窗口直接用屏幕坐标。尺寸和位置一起交给绘图层，由 `UpdateLayeredWindow`
+    // 一次提交（同时完成移动、缩放和内容更新，不会出现"先挪位置再画"的中间帧）。
     tray_native::set_scale(scale as f32);
-    tray_native::place(pt.x, pt.y, width, height, true);
+    tray_native::place(x, y, width, height, true);
     RUNNING.store(true, Ordering::Relaxed);
 
     // 位置真的变了才记日志：换句时位置通常一样，别把日志刷满

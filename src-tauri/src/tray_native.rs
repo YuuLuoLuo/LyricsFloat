@@ -43,14 +43,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowLongPtrW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetParent,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOP, IDC_ARROW, IDC_HAND, LoadCursorW, MSG, SetCursor,
-    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MSG,
+    SetCursor, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOREDRAW,
     SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
-    WM_NCCREATE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
+    WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -253,6 +253,8 @@ const FRAME_MS: u32 = 11;
 /// **不能每帧都 SetTimer**：对同一个 id 重复 SetTimer 会把到期时间重新往后推。
 static HOVER_TIMER_ON: AtomicBool = AtomicBool::new(false);
 static ANIM_TIMER_ON: AtomicBool = AtomicBool::new(false);
+/// hover_tick 计数：隔一段时间重贴一次置顶位（防任务栏被点后盖住歌词）
+static HOVER_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// 换句动画时长（毫秒）
 const ANIM_MS: f32 = 240.0;
 /// 来回滚一个周期（毫秒）
@@ -607,6 +609,8 @@ impl Renderer {
             if !self.shown {
                 self.shown = true;
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                // 第一次上屏顺手贴一次 TOPMOST（窗口线程里做，跨线程不碰 HWND）
+                keep_topmost();
                 // 首帧上屏记一条：出问题时能分清"窗口没建"和"建了但没画出来"
                 crate::logbuf::info(&format!(
                     "任务栏歌词：首帧已提交 {w}x{h}px（客户区 {},{})",
@@ -1576,6 +1580,10 @@ fn hover_tick(hwnd: HWND) {
         let _ = ScreenToClient(hwnd, &mut cpt);
     }
     let inside = cpt.x >= 0 && cpt.x < w && cpt.y >= 0 && cpt.y < h;
+    // 每隔约 0.13 秒（16ms × 8）重贴一次 TOPMOST：点任务栏时它会被抬到我们前面
+    if HOVER_TICKS.fetch_add(1, Ordering::Relaxed) % 8 == 0 {
+        keep_topmost();
+    }
     // 底色「仅悬停时显示」只看这一条有没有被光标压着，和媒体控件开没开无关
     if CURSOR_OVER.swap(inside, Ordering::Relaxed) != inside {
         request_draw();
@@ -1809,9 +1817,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // 悬停 / 点击判定不靠这些鼠标消息（由 hover_tick 轮询算），这里只决定去留。
         WM_NCHITTEST => {
             if HOT_NOW.load(Ordering::Relaxed) {
-                LRESULT(HTCLIENT as isize)
+                // 只有真的在媒体键上才接点击；别的地方继续让给任务栏
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                }
+                let mut cpt = pt;
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut cpt);
+                }
+                if zone_at(cpt.x as f32, cpt.y as f32).is_some() {
+                    LRESULT(HTCLIENT as isize)
+                } else {
+                    LRESULT(HTTRANSPARENT as isize)
+                }
             } else {
                 LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+        // 控件亮着时右键落在媒体键上：先把控件收起来，别把右键吞掉（下一次右键就回到任务栏）
+        WM_RBUTTONDOWN => {
+            if HOT_NOW.load(Ordering::Relaxed) {
+                set_hot(hwnd, false);
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
         }
         // 控件可点时别显示系统默认的"繁忙"光标：按键上给手型，其余地方给普通箭头
@@ -1871,33 +1901,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// 找任务栏窗口并把自己挂进去
+/// 把自己压到任务栏上方。
+///
+/// **不再做 `SetParent(Shell_TrayWnd)` 的跨进程子窗口**：在任务栏歌词区域右键
+/// 会直接把 explorer 干崩（跨进程子窗口本来就不可靠，任务栏右键菜单会去枚举 /
+/// 操作子窗口），而且 explorer 重启后子窗口跟着被销毁，恢复起来还容易掉链子。
+/// 改回顶层分层窗口：永远在 TOPMOST 带里贴着任务栏摆，explorer 崩了重开也
+/// 跟我们没关系，右键任务栏则原样交给 explorer。
 fn attach_to_taskbar(hwnd: HWND) {
     unsafe {
-        let Ok(tb) = FindWindowW(w!("Shell_TrayWnd"), None) else {
-            crate::logbuf::warn("任务栏歌词：没找到 Shell_TrayWnd，等 TaskbarCreated 再挂");
-            return;
-        };
-        if SetParent(hwnd, tb).is_err() {
-            crate::logbuf::error("任务栏歌词：SetParent 失败");
-            return;
-        }
-        // SetParent 不会自动改样式：手动换成 WS_CHILD，去掉 WS_POPUP
-        let cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let next = (cur & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, next);
-        // 改了样式要让系统重新算一遍窗口（否则还按 popup 的行为走），
-        // 顺便把自己提到子窗口链顶端 —— 任务栏自己也有若干子窗口
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOP,
+            HWND_TOPMOST,
             0,
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        crate::logbuf::info(&format!("任务栏歌词：已附着到任务栏 hwnd={:?}", hwnd.0));
+    }
+    crate::logbuf::info(&format!("任务栏歌词：已置于任务栏上方（顶层窗口）hwnd={:?}", hwnd.0));
+}
+
+/// 任务栏被点一下会把自己抬到 TOPMOST 带前面，把歌词压到下面。
+/// 定期重贴一次（不动位置 / 尺寸 / 焦点），让歌词始终压在任务栏上。
+pub fn keep_topmost() {
+    let raw = HWND_RAW.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(raw as _),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+        );
     }
 }
 
@@ -1947,8 +1989,8 @@ fn run_window_thread() {
         let _ = RegisterClassW(&wc);
 
         let Ok(hwnd) = CreateWindowExW(
-            // NOPARENTNOTIFY：挂载 / 卸载不打扰 explorer
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOPARENTNOTIFY,
+            // 顶层分层窗口 + 默认穿透：和任务栏没有任何父子关系，右键任务栏不受影响
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class_name,
             PCWSTR::null(),
             WS_POPUP | WS_CLIPSIBLINGS,
@@ -2227,25 +2269,15 @@ pub fn alive() -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(HWND(raw as _)).as_bool() }
 }
 
-/// 现在还挂在当前那个任务栏下面吗？
+/// 窗口还在不在 / 需不需要重新摆位。
 ///
-/// explorer 重启以后 `Shell_TrayWnd` 会换一个句柄，我们如果还挂旧的父窗口上，
-/// 窗口就"存在但不可见"。这种情况下重新 `SetParent` 一次就能回来。
+/// 现在是顶层窗口，和任务栏没有父子关系：explorer 重启不会销毁我们，
+/// 只要窗口活着就永远算"在位"（位置由守护线程按新任务栏重新算）。
 pub fn attached() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetParent};
-    let raw = HWND_RAW.load(Ordering::Relaxed);
-    if raw == 0 {
-        return false;
-    }
-    unsafe {
-        let Ok(tb) = FindWindowW(w!("Shell_TrayWnd"), None) else {
-            return false;
-        };
-        GetParent(HWND(raw as _)).unwrap_or_default() == tb
-    }
+    alive()
 }
 
-/// 重新挂一次父窗口（任务栏换了新句柄时用）
+/// 重新贴一次任务栏上方（任务栏重启后调用）
 pub fn reattach() {
     let raw = HWND_RAW.load(Ordering::Relaxed);
     if raw == 0 {
