@@ -1,11 +1,17 @@
 //! 任务栏歌词的原生窗口与自绘（B 方案）。
 //!
-//! 这是一个**以 `Shell_TrayWnd` 为 owner 的顶层分层窗口**（不是子窗口）：
-//! - 不 `SetParent`：子窗口会被 explorer 当成自己的控件，右键任务栏时 explorer 会崩；
-//! - owner 仍是任务栏，并在创建/前景切到任务栏时（事件驱动，不轮询）用
-//!   `HWND_TOPMOST` 放进 topmost 带、压在任务栏上方；
-//! - 开始菜单/通知中心成为前景时不补置顶，不会盖住它们；
-//! - 任务栏重建（explorer 重启）时窗口跟着销毁，守护线程会重建并重新设 owner。
+//! 这是一个**嵌入任务栏的子窗口**（`SetParent(Shell_TrayWnd)` / `Shell_SecondaryTrayWnd`）：
+//! - z-order 完全跟任务栏走，不再需要 `WS_EX_TOPMOST` 和补置顶，也不会被任务栏/开始菜单
+//!   盖住或盖住它们；
+//! - 子窗口会被 explorer 当成自己的控件：右键任务栏 / UIA 遍历时 explorer 会向子窗口发
+//!   `WM_GETOBJECT`，必须直接回 0 让它跳过（否则 explorer 会「崩溃」重启）；再配
+//!   `WS_EX_NOPARENTNOTIFY`、`WM_MOUSEACTIVATE → MA_NOACTIVATE`、不抢焦点、重活不留窗口线程；
+//! - 顺序有讲究：`WS_EX_LAYERED` 建窗时就给（挂上父后改扩展样式会失败），
+//!   再 `WS_CHILD` → `SetParent` → 回验 `GetParent`；
+//! - 坐标走任务栏客户区（`UpdateLayeredWindow` 前用 `ScreenToClient(parent)` 换算）；
+//! - `SetParent` 失败时自动降级成 **owned 顶层窗口**（owner = 任务栏 + `HWND_TOPMOST`
+//!   只在任务栏成为前景时事件驱动补一次置顶，不做轮询）；
+//! - explorer 重启销毁任务栏时子窗口跟着销毁，守护线程会重建并重新嵌入。
 //!
 //! 内容是 Direct2D + DirectWrite 画到一块 32bpp DIB 上，再用 `UpdateLayeredWindow`
 //! 提交（分层窗口 + per-pixel alpha 唯一做法）。没有 WebView2，整个窗口几 MB。
@@ -40,22 +46,27 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, MonitorFromPoint, MonitorFromWindow,
+    ReleaseDC, ScreenToClient, SelectObject, ValidateRect, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClassNameW, GetMessageW,
-    GetWindow, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow,
-    EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GW_OWNER, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, LoadCursorW, MSG, SetCursor, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY,
-    WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GetClassNameW, GetMessageW, GetParent, GetWindow, GetWindowLongPtrW, IsWindow, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetParent, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, HWND_TOP, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, MSG, SetCursor,
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// 字号 / 粗细 / 颜色等，全部由前端下发。
@@ -194,6 +205,11 @@ impl Frame {
 static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
 /// 窗口句柄；0 = 还没建
 static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+/// 当前是不是嵌入任务栏的子窗口（true = WS_CHILD 嵌在任务栏里；
+/// false = SetParent 失败时降级成的 owned 顶层窗口）
+static EMBED: AtomicBool = AtomicBool::new(false);
+/// 当前挂着的任务栏句柄；0 = 还没挂
+static TASKBAR_RAW: AtomicIsize = AtomicIsize::new(0);
 /// 窗口线程是否已经在跑（只起一次）
 static SPAWNED: Mutex<bool> = Mutex::new(false);
 
@@ -242,7 +258,14 @@ static HOVER_STATE: Mutex<Option<HoverState>> = Mutex::new(None);
 
 const WM_TRAY_REDRAW: u32 = WM_APP + 11;
 /// 任务栏重新被激活时（点任务栏 / 开始菜单关闭回到任务栏）把它抬回任务栏上方
+/// （只在降级顶层模式生效；嵌入模式 z-order 由任务栏保证，收到也忽略）
 const WM_RAISE: u32 = WM_APP + 12;
+/// 重新挂到（新的）任务栏上（在窗口线程里执行）
+const WM_ATTACH: u32 = WM_APP + 13;
+/// 优雅拆窗：先解父、恢复顶层样式再 DestroyWindow（在窗口线程里执行）
+const WM_CLOSE_WINDOW: u32 = WM_APP + 14;
+/// 检查有没有别的任务栏子窗口（XAML 内容桥）排到我们上面，有就重新 HWND_TOP
+const WM_TOP_Z: u32 = WM_APP + 15;
 const TIMER_ANIM: usize = 1;
 /// 悬停 / 按键轮询：16ms 看一次光标和左键，够跟手
 const TIMER_HOVER: usize = 2;
@@ -587,10 +610,25 @@ impl Renderer {
     fn paint(&mut self, hwnd: HWND, f: &Frame) -> Result<PaintOut, String> {
         let (w, h) = (f.w.max(16), f.h.max(8));
         let out = self.render(f, w, h)?;
+        // 还没挂上任务栏（explorer 正在重启）：先别提交/显示，
+        // 否则会以顶层窗口的样子闪在屏幕上，等挂上父窗口反而排到任务栏内容后面
+        if TASKBAR_RAW.load(Ordering::Relaxed) == 0 {
+            return Ok(out);
+        }
 
         // 提交（一次调用同时完成位置、尺寸、内容）
         unsafe {
-            let dst = POINT { x: f.x, y: f.y };
+            // 嵌入任务栏（子窗口）时 UpdateLayeredWindow 的坐标是**父客户区坐标**，
+            // 顶层降级模式才是屏幕坐标。Frame 里一直存屏幕坐标，这里按模式换算。
+            let mut dst = POINT { x: f.x, y: f.y };
+            let embedded = EMBED.load(Ordering::Relaxed);
+            if embedded {
+                if let Ok(parent) = GetParent(hwnd) {
+                    if !parent.0.is_null() {
+                        let _ = ScreenToClient(parent, &mut dst);
+                    }
+                }
+            }
             let src = POINT { x: 0, y: 0 };
             let bf = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -614,16 +652,18 @@ impl Renderer {
             if !self.shown {
                 self.shown = true;
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                // ShowWindow 之后要再抬一次：启动时窗口先以隐藏状态设了 topmost，
-                // 首次显示时（尤其 owner 是任务栏）会被排到任务栏后面，
-                // 直到用户点任务栏触发前景事件才回来。这里补一次，启动即在上层。
-                raise_above_taskbar(hwnd);
+                // 只有顶层降级模式需要补置顶；嵌入子窗口的 z-order 由任务栏保证
+                if !embedded {
+                    raise_above_taskbar(hwnd);
+                }
                 // 首帧上屏记一条：出问题时能分清"窗口没建"和"建了但没画出来"
                 crate::logbuf::info(&format!(
-                    "任务栏歌词：首帧已提交 {w}x{h}px（客户区 {},{})",
-                    f.x, f.y
+                    "任务栏歌词：首帧已提交 {w}x{h}px（窗口内 {},{})",
+                    dst.x, dst.y
                 ));
             }
+            // 嵌入模式：每次提交都确认自己还在任务栏子窗口最上面（XAML 内容桥会被 explorer 抬高）
+            ensure_top(hwnd);
         }
         Ok(out)
     }
@@ -708,8 +748,9 @@ impl Renderer {
         }
 
         // 鼠标停留够久：这一条换成媒体控件。
-        // **没有歌词时不换**：那会儿显示的只是歌名，换成控件没有任何意义。
-        if f.hot && f.style.media && !f.text.trim().is_empty() {
+        // 即使当前句没有歌词（前奏 / 间奏）也换：任务栏歌词还在显示，
+        // 用户悬停就是要控制播放。
+        if f.hot && f.style.media {
             return self.draw_media(rt, f, left, right, h);
         }
         // 这次没有画控件：按钮过渡进度归零，下次出现时从常态重新开始
@@ -1518,6 +1559,11 @@ fn left_down() -> bool {
     unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
 }
 
+/// 右键现在按着没有
+fn right_down() -> bool {
+    unsafe { (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0 }
+}
+
 /// 光标落在哪个按钮上（客户区物理像素）。
 /// 按绘制时缓存的**精确按钮矩形**判：整条三等分对不上按钮之间的缝和上下留白，
 /// 会"鼠标在按键上没反应 / 亮的是旁边的键"。
@@ -1560,14 +1606,15 @@ fn hover_tick(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     // 只取判断要用的几个字段，不整体克隆 Frame
-    let (visible, media_on, has_text, w, h) = {
+    let (visible, media_on, w, h) = {
         let g = match FRAME.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
         match g.as_ref() {
-            Some(f) => (f.visible, f.style.media, !f.text.trim().is_empty(), f.w, f.h),
-            None => (false, false, false, 0, 0),
+            // 当前句没有歌词（前奏 / 间奏）也能出媒体控件：只要这一条在显示
+            Some(f) => (f.visible, f.style.media, f.w, f.h),
+            None => (false, false, 0, 0),
         }
     };
     if !visible {
@@ -1592,7 +1639,7 @@ fn hover_tick(hwnd: HWND) {
         request_draw();
     }
 
-    if !media_on || !has_text {
+    if !media_on {
         reset_hover(hwnd);
         return;
     }
@@ -1739,15 +1786,22 @@ fn set_hot(hwnd: HWND, hot: bool) {
     // 控件显示期间不穿透：否则点在按钮上的左键会同时落到后面的任务栏
     // （如果这一条恰好压在图标上，就会顺带把程序点开）。窗口一直收不到鼠标
     // 消息也没关系 —— 反馈和点击都由 hover_tick 轮询算。
-    unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongW, GWL_EXSTYLE,
-        };
-        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let bit = WS_EX_TRANSPARENT.0 as i32;
-        let next = if hot { cur & !bit } else { cur | bit };
-        if next != cur {
-            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+    //
+    // 嵌入任务栏（跨进程子窗口）时**不要**动扩展样式：挂上父之后
+    // SetWindowLongW(GWL_EXSTYLE) 会失败（错误 6），而且在 explorer 的输入线程处理
+    // 鼠标时改样式可能把 explorer 带崩（右键媒体键崩溃的诱因之一）。
+    // 嵌入模式下去留完全由 WM_NCHITTEST 决定。
+    if !EMBED.load(Ordering::Relaxed) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongW, SetWindowLongW, GWL_EXSTYLE,
+            };
+            let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as i32;
+            let next = if hot { cur & !bit } else { cur | bit };
+            if next != cur {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+            }
         }
     }
     request_draw();
@@ -1814,10 +1868,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
     match msg {
         WM_NCCREATE => LRESULT(1),
+        // 跨进程子窗口最关键的保险：explorer 右键任务栏 / 做 UIA 遍历时会向所有子窗口
+        // 同步发 WM_GETOBJECT 并等回应。我们直接回 0 让它跳过这个子窗口，
+        // 否则 explorer 等超时会被判无响应并重启（上一版"右键任务栏 explorer 崩溃"）。
+        WM_GETOBJECT => LRESULT(0),
+        // 点媒体键也别抢焦点
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // 内容全部由 UpdateLayeredWindow 提交，不需要系统擦背景 / 走 WM_PAINT 绘制
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
         // 默认整窗穿透，只在悬停出媒体控件时对媒体键放行，免得点到后面的任务栏。
         // 悬停 / 点击判定不靠鼠标消息（由 hover_tick 轮询算），这里只决定去留。
         WM_NCHITTEST => {
-            if HOT_NOW.load(Ordering::Relaxed) {
+            // 右键一律让给后面的任务栏：explorer 右键自己的任务栏是正常路径，
+            // 要是按到我们的子窗口上再转发上下文菜单，很容易把 explorer 带崩。
+            if right_down() {
+                LRESULT(HTTRANSPARENT as isize)
+            } else if HOT_NOW.load(Ordering::Relaxed) {
                 // 只有真的在媒体键上才接点击；别的地方继续让给任务栏
                 let mut pt = POINT::default();
                 unsafe {
@@ -1836,15 +1906,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(HTTRANSPARENT as isize)
             }
         }
-        // 控件亮着时右键落在媒体键上：先把控件收起来，别把右键吞掉（下一次右键就回到任务栏）
+        // 鼠标按键消息全部就地吃掉，绝不交给 DefWindowProc 往父窗口（任务栏）转发：
+        // 子窗口的 WM_RBUTTONUP / WM_CONTEXTMENU 一旦冒到 Shell_TrayWnd，
+        // explorer 处理来自外部子窗口的菜单消息会崩（媒体键上右键崩溃的根因）。
+        // 悬停 / 点击本来就不靠这些消息（hover_tick 轮询 GetAsyncKeyState）。
         WM_RBUTTONDOWN => {
             if HOT_NOW.load(Ordering::Relaxed) {
                 set_hot(hwnd, false);
-                LRESULT(0)
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
             }
+            LRESULT(0)
         }
+        WM_RBUTTONUP
+        | WM_RBUTTONDBLCLK
+        | WM_CONTEXTMENU
+        | WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_LBUTTONDBLCLK
+        | WM_MBUTTONDOWN
+        | WM_MBUTTONUP
+        | WM_MBUTTONDBLCLK => LRESULT(0),
         // 控件可点时别显示系统默认的"繁忙"光标：按键上给手型，其余地方给普通箭头
         WM_SETCURSOR => {
             if HOT_NOW.load(Ordering::Relaxed) {
@@ -1871,6 +1951,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // 记下来让守护线程重建，不能留着失效的句柄。
         WM_DESTROY => {
             HWND_RAW.store(0, Ordering::SeqCst);
+            TASKBAR_RAW.store(0, Ordering::SeqCst);
+            EMBED.store(false, Ordering::SeqCst);
             HOVER_TIMER_ON.store(false, Ordering::Relaxed);
             ANIM_TIMER_ON.store(false, Ordering::Relaxed);
             HOT_NOW.store(false, Ordering::Relaxed);
@@ -1882,7 +1964,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         m if m == created && created != 0 => {
-            attach_to_taskbar(hwnd);
+            attach_window(hwnd);
             paint_once(hwnd);
             LRESULT(0)
         }
@@ -1891,7 +1973,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_RAISE => {
-            raise_above_taskbar(hwnd);
+            // 嵌入子窗口的 z-order 跟着任务栏走，不需要也不该再置顶
+            if !EMBED.load(Ordering::Relaxed) {
+                raise_above_taskbar(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_ATTACH => {
+            attach_window(hwnd);
+            paint_once(hwnd);
+            LRESULT(0)
+        }
+        WM_TOP_Z => {
+            ensure_top(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE_WINDOW => {
+            // 先解父、恢复顶层样式再销毁：别让 explorer 替我们收尾，
+            // 也避免子窗口在销毁过程中被任务栏访问到
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                if EMBED.swap(false, Ordering::SeqCst) {
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                    let top = (style & !WS_CHILD.0) | WS_POPUP.0;
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, top as isize);
+                    let _ = SetParent(hwnd, HWND::default());
+                }
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_ANIM => {
@@ -1906,34 +2015,225 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// 把顶层分层窗口的 owner 设为任务栏，并压在任务栏上方。
-///
-/// **不是 `SetParent(Shell_TrayWnd)` 的跨进程子窗口**：子窗口会被 explorer 当成
-/// 自己的控件（右键任务栏菜单枚举/操作子窗口时会直接把 explorer 干崩）。
-/// 这里走 **owned 顶层窗口**：
-/// - 不是子窗口，explorer 不认领它，右键任务栏原样交给 explorer；
-/// - 非置顶窗口永远在 topmost 带的任务栏下面（会看不见），所以创建/重挂时
-///   用 `HWND_TOPMOST` 放进 topmost 带，owner 仍是任务栏：任务栏被激活时
-///   owned 窗口跟着一起抬，不会沉下去；
-/// - 只在「前景变成任务栏」这一个事件（`EVENT_SYSTEM_FOREGROUND` hook）里补一次
-///   置顶，不做定时轮询；开始菜单/通知中心等成为前景时不补，所以不会盖住它们；
-/// - explorer 重启销毁旧任务栏时，owned 窗口跟着被销毁，守护线程会重建并重挂。
-fn attach_to_taskbar(hwnd: HWND) {
-    let tb = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) };
-    let Ok(tb) = tb else {
-        crate::logbuf::warn("任务栏歌词：没找到 Shell_TrayWnd，等 TaskbarCreated 再挂");
-        return;
-    };
+/// 当前这一条所在显示器对应的任务栏窗口：主任务栏 `Shell_TrayWnd`，
+/// 副屏任务栏 `Shell_SecondaryTrayWnd`；同屏有多个时取第一个，读不到返回 None。
+fn taskbar_for_point(x: i32, y: i32) -> Option<HWND> {
     unsafe {
+        let mut list: Vec<HWND> = Vec::new();
+        if let Ok(t) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !t.0.is_null() {
+                list.push(t);
+            }
+        }
+        let mut after = HWND::default();
+        loop {
+            match FindWindowExW(HWND::default(), after, w!("Shell_SecondaryTrayWnd"), None) {
+                Ok(h) if !h.0.is_null() => {
+                    list.push(h);
+                    after = h;
+                }
+                _ => break,
+            }
+        }
+        if list.is_empty() {
+            return None;
+        }
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        list.iter()
+            .copied()
+            .find(|&h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon)
+            .or_else(|| list.first().copied())
+    }
+}
+
+/// Frame 当前所在位置对应的任务栏
+fn current_taskbar() -> Option<HWND> {
+    let (x, y) = {
+        let g = match FRAME.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.as_ref().map(|f| (f.x, f.y)).unwrap_or((0, 0))
+    };
+    taskbar_for_point(x, y)
+}
+
+/// 测试逃生口：`LYRICSFLOAT_TRAY_MODE=topmost` 强制走旧的 owned 顶层方案
+fn force_toplevel() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| {
+        matches!(
+            std::env::var("LYRICSFLOAT_TRAY_MODE").as_deref(),
+            Ok("topmost")
+        )
+    })
+}
+
+/// 尝试把窗口挂成任务栏的跨进程子窗口（`WS_CHILD` + 分层）。
+///
+/// 顺序有讲究（实测）：
+/// 1. `WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY` 在 `CreateWindowExW` 里就给好 ——
+///    挂上任务栏之后对跨进程子窗口调 `SetWindowLongPtrW(GWL_EXSTYLE)` 会失败（错误 6）；
+/// 2. 先切 `WS_CHILD` 再 `SetParent`；
+/// 3. 回验 `GetParent` 确实是那根任务栏，失败恢复顶层样式返回 false 让调用方降级；
+/// 4. 改了样式再 `SWP_FRAMECHANGED` 让系统按子窗口重新算一遍。
+fn embed_child(hwnd: HWND, tb: HWND) -> bool {
+    unsafe {
+        if !IsWindow(tb).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let child = (style & !WS_POPUP.0) | WS_CHILD.0;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, child as isize);
+        let _ = SetParent(hwnd, tb);
+        let parent = GetParent(hwnd).unwrap_or_default();
+        if parent != tb || !IsWindow(tb).as_bool() {
+            let cur = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let top = (cur & !WS_CHILD.0) | WS_POPUP.0;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, top as isize);
+            let _ = SetParent(hwnd, HWND::default());
+            return false;
+        }
+        // 注意：这里**不要**再用 SetWindowLongPtrW 改 GWL_EXSTYLE ——
+        // 跨进程子窗口挂上父窗口之后改扩展样式会直接失败（ERROR_INVALID_HANDLE 6），
+        // 所以 WS_EX_LAYERED / WS_EX_NOPARENTNOTIFY 必须在 CreateWindowExW 里就给好。
+        // 必须 HWND_TOP（不能 SWP_NOZORDER）：任务栏的子窗口里排在最上面的是
+        // Windows.UI.Composition.DesktopWindowContentBridge（整条任务栏的绘制内容），
+        // SetParent 进来的新子窗口默认排在它下面 —— 位置全对但会被任务栏盖住、
+        // 看起来就是"歌词/控件没画出来"（explorer 重启后尤其明显）。
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        true
+    }
+}
+
+/// 保证自己排在任务栏所有子窗口的最上面。
+///
+/// 任务栏的 XAML 内容桥（`Windows.UI.Composition.DesktopWindowContentBridge`）在
+/// explorer 刚重启 / 任务栏初始化时会把自己抬到兄弟窗口顶端，把我们的歌词压到下面 ——
+/// 位置和提交都正常，但整条被任务栏内容盖住（"重启后不绘制"）。
+/// 已经有兄弟排到前面（`GW_HWNDPREV` 非空）时才调 `SetWindowPos`，已经在最上面就什么都不做。
+fn ensure_top(hwnd: HWND) {
+    if !EMBED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let prev = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+        if !prev.0.is_null() {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// 守护线程每隔一会儿调一次：让窗口线程检查并重新置顶（PostMessage，不跨线程动窗口）
+pub fn keep_on_top() {
+    if !EMBED.load(Ordering::Relaxed) {
+        return;
+    }
+    let raw = HWND_RAW.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(HWND(raw as _), WM_TOP_Z, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 降级方案：owner 设成任务栏的顶层分层窗口 + `HWND_TOPMOST`。
+///
+/// 只在 `SetParent` 失败 / 环境变量强制时走这里；z-order 靠 foreground 事件补置顶。
+fn attach_fallback(hwnd: HWND, tb: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let top = (style & !WS_CHILD.0) | WS_POPUP.0;
+        if top != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, top as isize);
+            let _ = SetParent(hwnd, HWND::default());
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_LAYERED.0 == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
+        }
         // 顶层窗口的 GWLP_HWNDPARENT 就是 owner
         if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != tb.0 as isize {
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, tb.0 as isize);
         }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
     raise_above_taskbar(hwnd);
+}
+
+/// 挂载/重挂入口（只在窗口线程调用）：首次优先嵌入任务栏，失败才降级顶层。
+fn attach_window(hwnd: HWND) {
+    let Some(tb) = current_taskbar() else {
+        crate::logbuf::warn("任务栏歌词：没找到任务栏窗口，等 TaskbarCreated 再挂");
+        return;
+    };
+    if EMBED.load(Ordering::Relaxed) {
+        // 已经嵌着：父窗口还是这根任务栏就不用动
+        let parent = unsafe { GetParent(hwnd).unwrap_or_default() };
+        if parent == tb {
+            TASKBAR_RAW.store(tb.0 as isize, Ordering::SeqCst);
+            return;
+        }
+        if embed_child(hwnd, tb) {
+            TASKBAR_RAW.store(tb.0 as isize, Ordering::SeqCst);
+            reset_shown();
+            crate::logbuf::info(&format!(
+                "任务栏歌词：重新嵌入任务栏（子窗口）hwnd={:?} taskbar={:?}",
+                hwnd.0, tb.0
+            ));
+            return;
+        }
+        EMBED.store(false, Ordering::SeqCst);
+        attach_fallback(hwnd, tb);
+        TASKBAR_RAW.store(tb.0 as isize, Ordering::SeqCst);
+        crate::logbuf::warn("任务栏歌词：重新嵌入失败，降级为 owned 顶层窗口");
+        return;
+    }
+    // 首次挂载才尝试嵌入；已经是降级模式的窗口不再反复试，免得来回切
+    if TASKBAR_RAW.load(Ordering::SeqCst) == 0 && !force_toplevel() && embed_child(hwnd, tb) {
+        EMBED.store(true, Ordering::SeqCst);
+        TASKBAR_RAW.store(tb.0 as isize, Ordering::SeqCst);
+        reset_shown();
+        crate::logbuf::info(&format!(
+            "任务栏歌词：已嵌入任务栏（子窗口）hwnd={:?} taskbar={:?}",
+            hwnd.0, tb.0
+        ));
+        return;
+    }
+    if !force_toplevel() {
+        crate::logbuf::warn("任务栏歌词：嵌入任务栏失败，降级为 owned 顶层窗口");
+    }
+    EMBED.store(false, Ordering::SeqCst);
+    attach_fallback(hwnd, tb);
+    TASKBAR_RAW.store(tb.0 as isize, Ordering::SeqCst);
     crate::logbuf::info(&format!(
-        "任务栏歌词：已挂到任务栏上方（owned 顶层窗口）hwnd={:?}",
-        hwnd.0
+        "任务栏歌词：已挂到任务栏上方（owned 顶层窗口）hwnd={:?} taskbar={:?}",
+        hwnd.0, tb.0
     ));
 }
 
@@ -1963,6 +2263,10 @@ unsafe extern "system" fn on_foreground(
     _time: u32,
 ) {
     if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    // 嵌入子窗口的 z-order 已经跟着任务栏走，不需要再抬
+    if EMBED.load(Ordering::Relaxed) {
         return;
     }
     // 只认任务栏自己；开始菜单 / 通知中心 / 普通窗口成为前景时不动，免得盖住它们
@@ -2028,10 +2332,17 @@ fn run_window_thread() {
         };
         let _ = RegisterClassW(&wc);
 
+        // 模式每次新建窗口都重新判定；EMBED 在 attach_window 里决定
+        EMBED.store(false, Ordering::SeqCst);
+        TASKBAR_RAW.store(0, Ordering::SeqCst);
+
         let Ok(hwnd) = CreateWindowExW(
-            // 顶层分层窗口 + 默认穿透：不挂成子窗口，右键任务栏不受影响；
-            // owner 在 attach_to_taskbar 里设为任务栏，z-order 跟着任务栏走
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            // 分层 + NOPARENTNOTIFY 必须建窗时就带上（跨进程子窗口挂上父之后改不了扩展样式）
+            WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOPARENTNOTIFY,
             class_name,
             PCWSTR::null(),
             WS_POPUP | WS_CLIPSIBLINGS,
@@ -2070,8 +2381,8 @@ fn run_window_thread() {
                 Err(e) => crate::logbuf::error(&format!("任务栏歌词：Direct2D 初始化失败（{e}）")),
             }
         });
-        attach_to_taskbar(hwnd);
-        crate::logbuf::info("任务栏歌词：原生窗口线程已启动（owned 顶层窗口 + Direct2D）");
+        attach_window(hwnd);
+        crate::logbuf::info("任务栏歌词：原生窗口线程已启动（嵌入任务栏子窗口 / 失败降级顶层 + Direct2D）");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -2089,6 +2400,17 @@ fn run_window_thread() {
             }
         });
     }
+}
+
+/// 挂载/重挂成功后让下一次绘制重新走一遍 ShowWindow（可见窗口换父之后要重新显示）
+fn reset_shown() {
+    RENDERER.with(|r| {
+        if let Ok(mut b) = r.try_borrow_mut() {
+            if let Some(rd) = b.as_mut() {
+                rd.shown = false;
+            }
+        }
+    });
 }
 
 fn snapshot() -> Frame {
@@ -2325,30 +2647,44 @@ pub fn alive() -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(HWND(raw as _)).as_bool() }
 }
 
-/// 还挂在当前那根任务栏上吗（owner 是不是现在的 `Shell_TrayWnd`）？
+/// 还挂在对的任务栏上吗？
 ///
-/// explorer 重启 / 任务栏重建后 `Shell_TrayWnd` 会换句柄，这时需要重新设 owner。
+/// - 嵌入模式：`GetParent(hwnd)` 必须是当前那根任务栏的句柄；
+/// - 降级顶层模式：owner（`GW_OWNER`）必须是当前那根任务栏。
+///
+/// explorer 重启 / 任务栏重建 / 改对齐方式后 `Shell_TrayWnd` 会换句柄，这里返回 false，
+/// 守护线程会发 `WM_ATTACH` 重新挂；窗口没了（`!alive()`）则重建。
 pub fn attached() -> bool {
     let raw = HWND_RAW.load(Ordering::Relaxed);
     if raw == 0 {
         return false;
     }
+    let hwnd = HWND(raw as _);
     unsafe {
-        let Ok(tb) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let Some(tb) = current_taskbar() else {
             return false;
         };
-        GetWindow(HWND(raw as _), GW_OWNER).unwrap_or_default() == tb
+        if EMBED.load(Ordering::Relaxed) {
+            GetParent(hwnd).unwrap_or_default() == tb
+        } else {
+            GetWindow(hwnd, GW_OWNER).unwrap_or_default() == tb
+        }
     }
 }
 
-/// 重新挂到（新的）任务栏上
+/// 重新挂到（新的）任务栏上。窗口操作统一交给窗口线程（消息 WM_ATTACH），
+/// 不在这里跨线程改样式/父窗口。
 pub fn reattach() {
     let raw = HWND_RAW.load(Ordering::Relaxed);
     if raw == 0 {
         return;
     }
-    attach_to_taskbar(HWND(raw as _));
-    request_draw();
+    unsafe {
+        let _ = PostMessageW(HWND(raw as _), WM_ATTACH, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// 彻底拆掉：销毁窗口、退出消息循环，线程里的 Direct2D 设备、DIB 一起释放。
@@ -2361,16 +2697,14 @@ pub fn shutdown() {
         return;
     }
     unsafe {
-        let hwnd = HWND(raw as _);
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        // 直接 DestroyWindow：WM_DESTROY 里会 PostQuitMessage，线程自己收尾
-        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        // 交给窗口线程拆（先解父、恢复顶层样式再销毁），跨线程不直接动子窗口
+        let _ = PostMessageW(HWND(raw as _), WM_CLOSE_WINDOW, WPARAM(0), LPARAM(0));
         HOVER_TIMER_ON.store(false, Ordering::Relaxed);
         ANIM_TIMER_ON.store(false, Ordering::Relaxed);
     }
-    // 等线程真的退出（它退出时才把 SPAWNED 置回 false），最多等 200ms ——
+    // 等线程真的退出（它退出时才把 SPAWNED 置回 false），最多等 400ms ——
     // 否则紧接着重新开启会看到 SPAWNED 还是 true、窗口却没建出来
-    for _ in 0..20 {
+    for _ in 0..40 {
         if HWND_RAW.load(Ordering::Relaxed) == 0 {
             break;
         }
@@ -2688,6 +3022,25 @@ mod tests {
         assert!(ink(r.dib_ptr, w, h) > 100, "控件没画出来");
         let _ = save_bmp("target/tray-test-media.bmp", r.dib_ptr, w, h);
         set_media_hit(None, 0);
+        MEDIA_GEOM.lock().unwrap().take();
+    }
+
+    /// 当前句没有歌词（前奏 / 间奏）时，悬停也要能出媒体控件，不能只在有歌词时才换
+    #[test]
+    fn media_strip_shows_without_lyric_line() {
+        let mut r = Renderer::new().expect("Direct2D 初始化");
+        warm(&mut r);
+        let mut f = mk_frame("", 0, 2, false);
+        f.title = "歌名".into();
+        f.artist = "歌手".into();
+        f.style.media = true;
+        f.hot = true;
+        f.anim_at = None;
+        let (w, h) = (420, 40);
+        r.render(&f, w, h).expect("渲染");
+        let real = MEDIA_GEOM.lock().unwrap().expect("无歌词悬停时没画出媒体控件");
+        assert!(real.btn > 10.0 && real.btn <= 44.0);
+        assert!(ink(r.dib_ptr, w, h) > 100, "控件没画出来");
         MEDIA_GEOM.lock().unwrap().take();
     }
 

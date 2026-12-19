@@ -425,8 +425,8 @@ pub fn tray_playing(playing: bool) {
 
 /// 没有窗口就按需创建一个 —— 不开这个功能时连窗口都不建，内存占用为零。
 ///
-/// 窗口是原生分层窗口（owner = `Shell_TrayWnd`，见 `tray_native`），不是 WebView2：
-/// z-order 跟着任务栏走，只在任务栏成为前景时事件驱动补一次置顶，不做轮询。
+/// 窗口是原生分层窗口（嵌入任务栏的子窗口，`SetParent` 失败时降级 owner 顶层，见 `tray_native`），
+/// 不是 WebView2：z-order 跟着任务栏走，不轮询抢置顶，也省掉一整个渲染进程。
 fn ensure_window(_app: &tauri::AppHandle) -> Result<(), String> {
     tray_native::ensure()?;
     start_keeper(_app.clone());
@@ -530,6 +530,9 @@ fn start_keeper(app: tauri::AppHandle) {
                 }
                 continue;
             }
+            // 嵌入模式：任务栏的 XAML 内容桥随时可能被 explorer 抬到兄弟窗口顶端，
+            // 把歌词盖住；每拍让窗口线程检查一次，被压下去就重新 HWND_TOP（已在顶上时是空操作）
+            tray_native::keep_on_top();
 
             // 全屏程序在前台：藏起来。退出后自己回来。
             if screen_blocked() {

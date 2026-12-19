@@ -1,8 +1,8 @@
 name: build
 
-# 推送 main 只做**编译体检**（不发布）；
-# 推送版本 tag（v26.12_38 这种，tag 必须与 about.rs 的 APP_VERSION 一致）时，
-# 自动构建并发布 GitHub Release，资产固定叫 LyricsFloat.exe。
+# 推送 main 只做**编译体检**（不发布）：exe 作为 Actions 产物上传，在运行记录页可下载；
+# 推送版本 tag（v26.12_39 这种，tag 必须与 about.rs 的 APP_VERSION 一致）时，
+# 同样上传产物，另外自动构建并发布 GitHub Release，资产固定叫 LyricsFloat.exe。
 on:
   push:
     branches: [main]
@@ -58,13 +58,24 @@ jobs:
       - name: Rust 发布构建
         run: cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
 
-      - name: 确认产物
+      - name: 准备产物
         shell: bash
         run: |
           exe=src-tauri/target/release/lyricsfloat.exe
           test -f "$exe" || { echo "没有产出 exe"; exit 1; }
           ls -l "$exe"
           grep -o 'APP_VERSION: &str = "[^"]*"' src-tauri/src/about.rs | head -1
+          mkdir -p artifact
+          cp "$exe" artifact/LyricsFloat.exe
+
+      # 每次构建都在 Actions 运行页面留一份可下载的 exe（保留 30 天）
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LyricsFloat-build-${{ github.run_number }}
+          path: artifact/LyricsFloat.exe
+          if-no-files-found: error
+          retention-days: 30
 
       # 只有版本 tag 才发布；普通 push main / 手动触发都只构建
       - name: 发布 Release
