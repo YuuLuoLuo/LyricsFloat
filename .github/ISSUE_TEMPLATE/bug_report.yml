@@ -6,7 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！只有「问题描述」是必填的；**请尽量补全下面的版本、场景、系统和日志**，信息越全越省掉来回确认。
+        提交前请先看一眼 [未解决的 issue](https://github.com/YuuLuoLuo/LyricsFloat/issues?q=is%3Aissue%20state%3Aopen)（也可以在搜索框按关键词搜）：**如果有相同的问题，请直接到那个 issue 下面评论补充**（你的复现信息、日志、版本等），不要重复新建，这样相关信息能集中在一起。
+        感谢反馈！只有「问题描述」和下方的重复确认是必填的；**请尽量补全版本、场景、系统和日志**，信息越全越省掉来回确认。
         日志导出方式：打开设置页 → **通用 → 日志 → 导出日志**，文件会生成在软件所在目录。
   - type: textarea
     id: what
@@ -73,3 +74,13 @@ body:
       placeholder: 截图可以直接拖进来
     validations:
       required: false
+  - type: checkboxes
+    id: dedupe
+    attributes:
+      label: 提交前确认
+      description: 相同问题请到已有 issue 下评论补充，不要重复新建
+      options:
+        - label: 我已搜索过现有 issue，确认没有相同或类似的未解决问题（有的话我会到原 issue 下评论）
+          required: true
+    validations:
+      required: true
