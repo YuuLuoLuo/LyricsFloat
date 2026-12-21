@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-/// 上限按行数算：一行几百字节，3000 行大约 1 MB，够复盘又不至于失控
-const MAX_LINES: usize = 3000;
+/// 上限按行数算：一行几百字节，8000 行大约 2~3 MB。
+/// 诊断版播放时同步日志约 85~240 行/分钟，3000 行只装得下十几到三十分钟，
+/// 游戏里"玩一阵才开始卡"再导出可能已经把起点挤掉了，所以放宽到 8000。
+const MAX_LINES: usize = 8000;
 /// 单行截断，防止有人把一整篇歌词/JSON 塞进来
 const MAX_LINE_CHARS: usize = 600;
 /// 镜像文件到这么大就不再写（防止挂一天把盘写满）

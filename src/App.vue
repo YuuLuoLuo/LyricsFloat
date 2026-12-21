@@ -29,6 +29,7 @@ import {
 } from './core/bridge'
 import { trayShown, trayKey, trayColor, traySecond, trayTitle, trayArtist } from './core/trayLine'
 import { vizCfg, applyBoardOn, applyTrayOn } from './core/panelSync'
+import { startFrameDiag } from './core/frameDiag'
 
 /**
  * 调试出口：`--remote-debugging-port` 起来后可以在 CDP 里直接读状态。
@@ -37,6 +38,7 @@ import { vizCfg, applyBoardOn, applyTrayOn } from './core/panelSync'
 ;(window as unknown as Record<string, unknown>).__lf = { runtime, settings, clock, vizData }
 
 let raf = 0
+let stopFrameDiag: (() => void) | null = null
 let vizTimer: ReturnType<typeof setTimeout> | null = null
 let trayTimer: ReturnType<typeof setTimeout> | null = null
 let offNative: (() => void) | null = null
@@ -298,6 +300,9 @@ watch(
 
 onMounted(async () => {
   raf = requestAnimationFrame(loop)
+  // 渲染帧率诊断（正式版常驻）：游戏里掉帧类问题只能靠它从日志分清是
+  // 渲染被降频/停摆还是合成层掉帧；正常时 1 分钟一行，异常才多记
+  stopFrameDiag = startFrameDiag()
   // 先把磁盘上的设置接上（首次运行会顺手落一份），再拿尺寸去开窗口
   await initSettingsFile()
   // 设置摘要进日志：复盘"某个设置下才出问题"时最省事的一条线索
@@ -424,6 +429,7 @@ function onKey(e: KeyboardEvent) {
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
+  stopFrameDiag?.()
   offNative?.()
   if (poll) clearInterval(poll)
   if (vizTimer) clearTimeout(vizTimer)
