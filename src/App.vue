@@ -196,21 +196,35 @@ function loop(now: number) {
  * 媒体控件仍然要能用，把它一起收起来等于把控件锁死在看不见的地方（用户反馈的 bug）。
  * 换歌的瞬间曲名会短暂变化，所以藏之前等 900ms，避免每切一首歌闪一下。
  */
-function syncPark(): void {
+function parkWant(): boolean {
   // 游戏模式里被标记"关闭词板"的程序在前台时，立刻收起，不等那 900ms
   const byGame = runtime.gameOn && runtime.gameHide
   // 总开关关掉 = 词板整个不在；这一条优先于其它条件
   const off = !settings.board.on
-  const want = off || byGame || (settings.behavior.hideWhenIdle && !runtime.trackTitle)
+  return off || byGame || (settings.behavior.hideWhenIdle && !runtime.trackTitle)
+}
+
+function syncPark(): void {
+  const want = parkWant()
+  const immediate = want && ((runtime.gameOn && runtime.gameHide) || !settings.board.on)
+  if (parkTimer) {
+    clearTimeout(parkTimer)
+    parkTimer = null
+  }
   if (want === parked) return
-  if (parkTimer) clearTimeout(parkTimer)
   parkTimer = setTimeout(
     () => {
-      if (!isTauri || want === parked) return
-      parked = want
-      void setBoardParked(want)
+      parkTimer = null
+      if (!isTauri) return
+      // 延迟藏板期间曲目可能已经报上来了：按落地这一刻的实时状态再判一次，
+      // 不能拿排队时捕获的 want —— 启动时先排了「无曲目→藏」，900ms 内换曲事件来了
+      // 又把状态改回「不藏」，排队的那次照样把词板藏掉（表现：开机词板闪一下就不见了）
+      const now = parkWant()
+      if (now === parked) return
+      parked = now
+      void setBoardParked(now)
     },
-    want && !byGame && !off ? 900 : 0,
+    want && !immediate ? 900 : 0,
   )
 }
 
