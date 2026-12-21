@@ -112,7 +112,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     // 终极保险：子类化 WM_NCCALCSIZE，整窗永远是客户区。
     // 光摘样式位不够 —— DWM 画出来的标题栏帧在样式干净后没人重算，
     // 会一直留到下次 resize。非客户区为 0 就永远没地方画。
-    effects::subclass_frameless(&win);
+    effects::subclass_frameless(&win, true);
 
     if let Some(settings_win) = app.get_webview_window("settings") {
         effects::set_transparent_background(&settings_win);
@@ -120,7 +120,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         effects::strip_window_border(&settings_win);
         // 设置窗的标题栏是自绘的，同样不需要系统那份
         effects::strip_caption(&settings_win, true);
-        effects::subclass_frameless(&settings_win);
+        effects::subclass_frameless(&settings_win, false);
     }
 
     // 任务管理器 / 任务栏里，每个窗口的图标取的是窗口自己的 WM_SETICON；

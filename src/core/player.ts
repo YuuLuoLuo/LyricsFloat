@@ -167,7 +167,8 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   const key = trackKey(np.title, np.artist)
   const sameTrack = key === currentKey
   // 手选/手动匹配都是"按曲目记"的：换歌不用清，这首歌自己的记录会跟着回来
-  const prefer = sourceSig()
+  // 标题清洗开关也参与"同一请求"判定：切换后同一首歌要重搜一次
+  const prefer = `${sourceSig()}|clean=${settings.lyric.titleClean ? 1 : 0}`
   const { pick, query, qsig } = activeChoice(np)
   // 词源顺序/启停变了、改了候选、或换了匹配关键词，同一首歌也要重新取一次
   const sameReq = sameTrack && prefer === loadedPrefer && pick === loadedPick && qsig === loadedQuery

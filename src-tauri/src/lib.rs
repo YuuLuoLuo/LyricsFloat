@@ -133,6 +133,7 @@ pub fn run() {
             autostart::set_autostart,
             lyrics::fetch_lyric,
             lyrics::lyric_terms,
+            lyrics::set_title_clean,
             lyrics::last_candidates,
             lyrics::clear_lyric_cache,
             lyrics::lyric_cache_info,
@@ -223,11 +224,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|win, event| {
-            // 设置窗口点关闭 = 藏起来，不退出进程
+            // 设置窗口点关闭 = 藏起来，不退出进程；
+            // 词板窗口永远不关（Alt+F4 / 菜单关闭都拦下），它没有重建路径
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if win.label() == "settings" {
                     api.prevent_close();
                     window::close_settings(win.app_handle().clone());
+                } else if win.label() == "board" {
+                    api.prevent_close();
                 }
             }
         })

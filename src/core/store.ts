@@ -294,6 +294,11 @@ export interface AppSettings {
      */
     audioProbe: boolean
     /**
+     * 标题清洗（实验性设置，默认开）。
+     * 关掉后搜索歌词时原样使用播放器报的歌名/歌手，不再剥站点后缀/书名号/括注/装饰词。
+     */
+    titleClean: boolean
+    /**
      * 词源列表。数组顺序 = 优先级（上面优先），`enabled` 决定这次搜不搜。
      * 启用的源全搜，但**优先级优先**：从上往下第一个能对上这首歌的源说了算，
      * 它取不出歌词才顺延；全都不够格时才按分数兜底。
@@ -507,6 +512,7 @@ export const DEFAULTS: AppSettings = {
     player: '',
     pinPlayer: false,
     audioProbe: false,
+    titleClean: true,
     sources: BUILTIN_SOURCES.map((s) => ({ ...s })),
     picks: {},
     matches: {},
@@ -795,6 +801,7 @@ function tame(s: AppSettings): AppSettings {
   }
   s.lyric.cacheLimit = Math.max(0, Math.min(9999, Math.round(Number(s.lyric.cacheLimit) || 0)))
   s.lyric.audioProbe = !!s.lyric.audioProbe
+  s.lyric.titleClean = s.lyric.titleClean !== false
 
   // 任务栏歌词：数值夹紧，枚举不认识就回默认
   const tr = s.tray

@@ -149,6 +149,16 @@ pub fn search_terms(title: &str, artist: &str) -> (String, String) {
     (song.trim().to_string(), singer)
 }
 
+/// 歌手归一化：空/占位词（"未知歌手" 等）当没填，其余去首尾空白。
+/// 不做其它清洗，给「关闭标题清洗」时用。
+pub fn normalize_artist(artist: &str) -> String {
+    if is_blank_artist(artist) {
+        String::new()
+    } else {
+        artist.trim().to_string()
+    }
+}
+
 fn is_blank_artist(s: &str) -> bool {
     let t = s.trim().to_lowercase();
     NO_ARTIST.contains(&t.as_str())

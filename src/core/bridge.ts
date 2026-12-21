@@ -538,6 +538,11 @@ export async function setAudioProbe(on: boolean): Promise<void> {
   await call('set_audio_probe', { on })
 }
 
+/** 标题清洗开关：true = 清洗后搜索；false = 原样用播放器报的歌名/歌手 */
+export async function setTitleClean(on: boolean): Promise<void> {
+  await call('set_title_clean', { on })
+}
+
 /** 无播放时关闭词板：true = 把词板窗口整个藏起来 */
 export async function setBoardParked(parked: boolean): Promise<void> {
   await call('set_board_parked', { parked })

@@ -9,8 +9,36 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// 标题清洗开关（实验性设置，默认开）。
+/// 关掉后搜索关键词原样用播放器报的歌名/歌手 —— 有些播放器本身报得很准，
+/// 清洗反而会把歌名里合法的括号/书名号/后缀删掉。
+static TITLE_CLEAN: AtomicBool = AtomicBool::new(true);
+
+#[tauri::command]
+pub fn set_title_clean(on: bool) {
+    TITLE_CLEAN.store(on, Ordering::Relaxed);
+    crate::logbuf::info(if on {
+        "标题清洗：开"
+    } else {
+        "标题清洗：关（直接用原始歌名/歌手搜索）"
+    });
+}
+
+/// 自动搜索用的关键词：清洗开 → 走 clean::search_terms；关 → 原标题/歌手（只做歌手归一化）。
+fn auto_terms(title: &str, artist: &str) -> (String, String) {
+    if TITLE_CLEAN.load(Ordering::Relaxed) {
+        crate::clean::search_terms(title, artist)
+    } else {
+        (
+            title.trim().to_string(),
+            crate::clean::normalize_artist(artist),
+        )
+    }
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -301,7 +329,7 @@ pub async fn fetch_lyric(
 /// 自动匹配会用的搜索关键词（清洗后的结果）。设置页切到「手动」时拿它预填输入框。
 #[tauri::command]
 pub fn lyric_terms(title: String, artist: String) -> SearchQuery {
-    let (t, a) = crate::clean::search_terms(&title, &artist);
+    let (t, a) = auto_terms(&title, &artist);
     SearchQuery { title: t, artist: a }
 }
 
@@ -332,7 +360,7 @@ fn fetch_sync(
             crate::logbuf::info(&format!("按手动匹配搜索：{t} - {a}"));
             (t, a)
         }
-        _ => crate::clean::search_terms(title, artist),
+        _ => auto_terms(title, artist),
     };
     if q_title != title || q_artist != artist {
         crate::logbuf::info(&format!(
@@ -2764,5 +2792,25 @@ mod tests {
         // 再收一次没有可删的
         assert_eq!(prune_dir(&dir, 2), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 标题清洗开关：关掉后关键词原样用播放器报的标题/歌手，
+    /// 只把"未知歌手"这类占位值归一化成空
+    #[test]
+    fn title_clean_toggle_keeps_raw_terms() {
+        let raw = "【官方MV】《青鸟衔风》 - 哔哩哔哩";
+        // 默认开着：清洗成书名号里的歌名
+        assert_eq!(auto_terms(raw, "歌手未知"), ("青鸟衔风".into(), "".into()));
+        TITLE_CLEAN.store(false, Ordering::Relaxed);
+        assert_eq!(
+            auto_terms(raw, "歌手未知"),
+            (raw.trim().to_string(), "".into())
+        );
+        assert_eq!(
+            auto_terms(" 晴天 ", " 周杰伦 "),
+            ("晴天".into(), "周杰伦".into())
+        );
+        TITLE_CLEAN.store(true, Ordering::Relaxed);
+        assert_eq!(auto_terms(raw, "歌手未知"), ("青鸟衔风".into(), "".into()));
     }
 }

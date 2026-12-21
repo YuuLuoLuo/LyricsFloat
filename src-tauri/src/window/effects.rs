@@ -239,16 +239,19 @@ pub fn topmost_only(win: &WebviewWindow) {
 /// DWM 的帧缓存）塞回来，非客户区不存在，DWM 就没有地方画标题栏/边框。
 /// 光靠 strip_caption 摘样式位不够：帧画出来之后样式位是干净的，
 /// 轮询没有变化可清、不触发框架重算，帧就一直留到下次 resize。
-pub fn subclass_frameless(win: &WebviewWindow) -> bool {
+/// `keep_open = true` 时同时吞掉 `WM_SYSCOMMAND / SC_CLOSE`：
+/// 词板窗口必须常驻，Alt+F4 / 系统菜单关闭都不能把它销毁（销毁后没有重建路径，
+/// 只能重启软件）。拦截放在子类里，tao 的 `CloseRequested` 都收不到。
+pub fn subclass_frameless(win: &WebviewWindow, keep_open: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
         return hwnd_of(win)
-            .map(|h| imp::subclass_frameless(h))
+            .map(|h| imp::subclass_frameless(h, keep_open))
             .unwrap_or(false);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = win;
+        let _ = (win, keep_open);
         false
     }
 }
@@ -740,16 +743,19 @@ pub fn topmost_only(hwnd: HWND) {
         msg: u32,
         wparam: windows::Win32::Foundation::WPARAM,
         lparam: windows::Win32::Foundation::LPARAM,
-        _uid: usize,
+        uid: usize,
         _ref: usize,
     ) -> windows::Win32::Foundation::LRESULT {
         use windows::Win32::Foundation::LRESULT;
         use windows::Win32::UI::Shell::DefSubclassProc;
         use windows::Win32::UI::WindowsAndMessaging::{
-            WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT,
+            WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_SYSCOMMAND,
         };
 
         match msg {
+            // 常驻窗口（词板）：Alt+F4 / 系统菜单的「关闭」是 WM_SYSCOMMAND + SC_CLOSE，
+            // 直接吞掉，不交给 tao，更不会走到 DestroyWindow。
+            WM_SYSCOMMAND if uid != 0 && (wparam.0 & 0xFFF0) == 0xF060 => return LRESULT(0),
             // 整窗都是客户区：没有非客户区，DWM 无处画标题栏/边框
             WM_NCCALCSIZE => return LRESULT(0),
             // 窗口激活/失活时，DefWindowProc 会重画标题栏（激活色/失活色）。
@@ -772,9 +778,10 @@ pub fn topmost_only(hwnd: HWND) {
 
     /// 安装子类化。同一个窗口重复调用只替换一次（SetWindowSubclass 本身对
     /// 同一 (hwnd, proc, id) 幂等）。
-    pub fn subclass_frameless(hwnd: HWND) -> bool {
+    pub fn subclass_frameless(hwnd: HWND, keep_open: bool) -> bool {
         use windows::Win32::UI::Shell::SetWindowSubclass;
-        unsafe { SetWindowSubclass(hwnd, Some(frameless_proc), SUBCLASS_ID, 0).as_bool() }
+        let data = usize::from(keep_open);
+        unsafe { SetWindowSubclass(hwnd, Some(frameless_proc), SUBCLASS_ID, data).as_bool() }
     }
 
     #[allow(dead_code)]

@@ -27,6 +27,7 @@ import { exportSettingsFile, importSettingsFile, initSettingsFile } from '../cor
 import { ABOUT } from '../core/about'
 import { lyricColors } from '../core/theme'
 import { useNumDraft } from '../core/useNumDraft'
+import { installGlide } from '../core/glide'
 import { applyBoardOn, applyTrayOn } from '../core/panelSync'
 import { trayArtist, trayColor, trayText, trayTitle } from '../core/trayLine'
 import type { LyricLine } from '../core/types'
@@ -87,6 +88,7 @@ import {
   setPlayerPin,
   setPlayerPref,
   setAudioProbe,
+  setTitleClean,
   settingsPickImport,
   startDragging,
 } from '../core/bridge'
@@ -1207,6 +1209,12 @@ function toggleAudioProbe(v: boolean): void {
   void setAudioProbe(v)
 }
 
+function toggleTitleClean(v: boolean): void {
+  settings.lyric.titleClean = v
+  saveSettings()
+  void setTitleClean(v)
+}
+
 /** 锁定的播放器叫什么 —— 列表里没有（已退出）就退回系统给的 id */
 const pinnedLabel = computed(() => {
   const id = settings.lyric.player
@@ -1876,11 +1884,14 @@ watch(
 )
 
 let stopPlayer: (() => void) | null = null
+let stopGlide: (() => void) | null = null
 let syncTimer: ReturnType<typeof setInterval> | null = null
 let onStorage: (() => void) | null = null
 
 onMounted(async () => {
   raf = requestAnimationFrame(tick)
+  // 页签高亮块滑动（导航 / 分段页签 / 三级文字页签 / 单选 chips）
+  stopGlide = installGlide(document.querySelector('.win') ?? document.body)
   if (isTauri) {
     const v = await getAutostart()
     if (typeof v === 'boolean') autostart.value = v
@@ -1925,6 +1936,7 @@ onMounted(async () => {
   await setPlayerPref(settings.lyric.player)
   await setPlayerPin(settings.lyric.pinPlayer)
   await setAudioProbe(settings.lyric.audioProbe)
+  await setTitleClean(settings.lyric.titleClean)
   await setGlassAlways(settings.glass.always)
   await refreshPlayers()
 
@@ -1964,6 +1976,7 @@ onBeforeUnmount(() => {
   if (syncTimer) clearInterval(syncTimer)
   if (toastTimer) clearTimeout(toastTimer)
   stopPlayer?.()
+  stopGlide?.()
   offDrop?.()
   if (playerTimer) clearInterval(playerTimer)
   if (onStorage) window.removeEventListener('storage', onStorage)
@@ -2398,6 +2411,21 @@ onBeforeUnmount(() => {
 
                   <!-- ------- 实验性设置 ------- -->
                   <template v-else>
+                  <h3>歌词搜索</h3>
+                  <div class="swrow single">
+                    <label class="switch">
+                      <span>歌名清洗</span>
+                      <input
+                        type="checkbox"
+                        :checked="settings.lyric.titleClean"
+                        @change="toggleTitleClean(($event.target as HTMLInputElement).checked)"
+                      />
+                      <i></i>
+                    </label>
+                  </div>
+                  <p class="hint">
+                    默认开启。搜索歌词前会把视频标题里常见的站点后缀、书名号、括注和「官方MV」之类装饰词去掉。播放器报的歌名本身就很准时可以关掉，直接用原始歌名和歌手搜索。
+                  </p>
                   <h3>音频检测</h3>
                   <div class="swrow single">
                     <label class="switch">
@@ -4427,8 +4455,20 @@ onBeforeUnmount(() => {
 }
 
 .nav button.on {
-  background: rgba(127, 212, 255, 0.15);
+  /* 高亮底色由 glide 指示块画（见 core/glide.ts），这里只负责文字颜色过渡 */
+  background: transparent;
   color: #a6e3ff;
+}
+
+.nav > button,
+.seg > button,
+.chips > .chip {
+  position: relative;
+  z-index: 1;
+}
+
+.glide-skip {
+  position: static;
 }
 
 .nav-spacer {
@@ -4990,6 +5030,10 @@ section > h3:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition:
+    color 150ms ease,
+    border-color 150ms ease,
+    background 150ms ease;
 }
 
 .chip:hover {
@@ -4998,8 +5042,14 @@ section > h3:first-child {
 }
 
 .chip.on {
-  border-color: rgba(127, 212, 255, 0.5);
-  background: rgba(127, 212, 255, 0.16);
+  /* 选中底色/描边由 glide 指示块画，这里只保留文字颜色 */
+  border-color: transparent;
+  background: transparent;
+  color: #cfeeff;
+}
+
+.chip.on:hover {
+  background: transparent;
   color: #cfeeff;
 }
 
@@ -5033,22 +5083,7 @@ section > h3:first-child {
   color: #cfeeff;
 }
 
-.lv3 .chip::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  border-radius: 1px;
-  background: #7fd4ff;
-  opacity: 0;
-  transition: opacity 130ms ease;
-}
-
-.lv3 .chip.on::after {
-  opacity: 1;
-}
+/* 三级页签的下划线由 glide 指示块画（滑到新位置），不再用单个按钮的 ::after */
 
 /* 媒体控件四个部件：一行放完，点击即切，不占第二行 */
 .partchips {  display: flex;
@@ -5386,6 +5421,10 @@ section > h3:first-child {
   font-size: 12px;
   font-family: inherit;
   cursor: pointer;
+  transition:
+    color 150ms ease,
+    border-color 150ms ease,
+    background 150ms ease;
 }
 
 /* 被媒体控件禁用的项（文本居中）和锁定时可点（悬停模式下不适用） */
@@ -5400,9 +5439,11 @@ section > h3:first-child {
 }
 
 .seg button.on {
-  background: rgba(127, 212, 255, 0.16);
-  border-color: rgba(127, 212, 255, 0.48);
-  color: #a6e3ff;}
+  /* 选中底色/描边由 glide 指示块画，这里只保留文字颜色 */
+  background: transparent;
+  border-color: transparent;
+  color: #a6e3ff;
+}
 
 .paper-empty {
   position: absolute;
@@ -5672,8 +5713,18 @@ section > h3:first-child {
 }
 
 .seg.subtabs button.on {
-  background: rgba(127, 212, 255, 0.2);
+  background: transparent;
   color: #cfeeff;
+}
+
+.seg.subtabs button.on:hover {
+  background: transparent;
+  color: #cfeeff;
+}
+
+.nav button.on:hover {
+  background: transparent;
+  color: #a6e3ff;
 }
 
 /* 两个短项并排。窄窗口自动退回一列，不至于把控件压成一条缝 */
