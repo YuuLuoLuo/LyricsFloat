@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢建议！说清楚「想做什么」和「现在的难处」就够了，不需要考虑怎么实现。
+        感谢建议！只有「想要的功能 / 改进」是必填的；**请尽量补全使用场景和期望效果**，不需要考虑怎么实现。
   - type: textarea
     id: idea
     attributes:
@@ -18,16 +18,16 @@ body:
   - type: textarea
     id: scene
     attributes:
-      label: 使用场景 / 现在遇到的问题
+      label: 使用场景 / 现在遇到的问题（尽量补全）
       description: 你在什么情况下需要它，现在是怎么绕过去的
       placeholder: 例如：平时用 XX 播放器听歌时，每次都要手动……
     validations:
-      required: true
+      required: false
   - type: textarea
     id: expect
     attributes:
-      label: 期望的效果
-      description: 如果有具体的交互、样式或行为想法可以写在这里，可选
+      label: 期望的效果（尽量补全）
+      description: 如果有具体的交互、样式或行为想法可以写在这里
     validations:
       required: false
   - type: textarea
