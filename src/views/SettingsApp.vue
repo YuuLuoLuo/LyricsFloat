@@ -1084,7 +1084,7 @@ function fmtTenth(sec: number): string {
 /** 直接把系统给的原始进度显示出来：进度不走时一眼能看出是播放器没给数 */
 const progressText = computed(() => {
   if (!runtime.trackTitle) return '—'
-  const pos = fmtTenth(runtime.position)
+  const pos = fmtTenth(runtime.rawPosition)
   if (!runtime.duration) return `${pos} · ${runtime.playing ? '播放中' : '已暂停'}`
   return `${pos} / ${fmtTime(runtime.duration)} · ${runtime.playing ? '播放中' : '已暂停'}`
 })

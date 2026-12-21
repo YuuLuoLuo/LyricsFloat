@@ -22,12 +22,23 @@ interface NowPlaying {
   artist: string
   album: string
   duration: number
+  /** 采样时刻的软件估算位置（秒），校准只认它 */
   position: number
+  /** 播放器 SMTC 原始 Position（秒），仅诊断 */
+  raw_position?: number
+  /** timeline 多久没刷新（秒） */
+  age?: number
   playing: boolean
-  /** 这一拍检测到进度被拖动（Rust 侧判定，见 read_snapshot 的 seek 检测） */
+  /** 这一拍检测到可信的进度拖动（Rust 侧判定） */
   seeked?: boolean
-  /** 这条 timeline 是不是刚刷新过（age ≤ 2.5s），诊断日志用 */
+  /** 这条 timeline 是不是刚刷新过（age ≤ 2.5s） */
   fresh?: boolean
+  /** 数据已过期（滑行/冻结），不可拿来反向回锚 */
+  stale?: boolean
+  /** position 是否含估算 */
+  estimated?: boolean
+  /** reported | extrapolated | coasting | frozen */
+  kind?: string
 }
 
 let raw: { lrc: string; trans: string; yrc: string } | null = null
@@ -164,10 +175,11 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   // 换歌后必须丢掉上一首的进度基准，否则新歌起始进度恰好和旧值一样时
   // 会被当成"没变化"，时钟就留在上一首的位置
   lastRawMs = Number.NaN
-  rawChangedAt = 0
   negStreak = 0
   moveStreak = 0
   pausedBase = Number.NaN
+  backStreak = 0
+  backPos = null
   // 换歌时上一条命令的乐观值作废，交给新歌自己的采样
   assumed = null
   const token = ++loadToken
@@ -317,7 +329,6 @@ async function loadCover(token: number): Promise<void> {
 }
 
 let lastRawMs = Number.NaN
-let rawChangedAt = 0
 let lastAdvanceAt = 0
 /**
  * 最近一次真正收到 tick 的时刻（performance.now）。
@@ -327,8 +338,11 @@ let lastAdvanceAt = 0
  * 判定"多久没吃上饭了"，超时就自己拉一次快照（见 pumpIfStale）。
  */
 let lastTickAt = 0
-/** 连续几次采样都说"我们比播放器超前" */
+/** 连续几次采样都说"我们比播放器超前"（诊断保留） */
 let negStreak = 0
+/** 连续几拍"新鲜且一致"的倒退采样（真实向后拖动才回锚） */
+let backStreak = 0
+let backPos: { pos: number; at: number } | null = null
 /** 播放器报 Paused、进度却还在往前走的次数（见 applyTick 里的误报判断） */
 let moveStreak = 0
 
@@ -353,13 +367,7 @@ let diagAt = 0
 /** 当前窗口（board / settings）：两个窗口各有播放循环，日志里得能分清是谁打的 */
 let roleTag = ''
 
-function diagSync(
-  posMs: number,
-  rawMs: number,
-  extrap: number,
-  playing: boolean,
-  np: NowPlaying,
-): void {
+function diagSync(posMs: number, rawMs: number, playing: boolean, np: NowPlaying): void {
   const now = performance.now()
   const shown = clock.read()
   const diff = shown - posMs
@@ -370,9 +378,10 @@ function diagSync(
   diagAt = now
   void logLine(
     'INFO',
-    `同步 上报=${Math.round(posMs)}ms 时钟=${Math.round(shown)}ms 差=${Math.round(diff)}ms` +
-      ` raw=${Math.round(rawMs)}ms 外推=${Math.round(extrap)}ms gap=${gap}ms w=${roleTag}` +
-      ` play=${playing ? 1 : 0} seek=${np.seeked ? 1 : 0} fresh=${np.fresh ? 1 : 0}`,
+    `同步 估算=${Math.round(posMs)}ms 时钟=${Math.round(shown)}ms 差=${Math.round(diff)}ms` +
+      ` raw=${Math.round(rawMs)}ms kind=${np.kind ?? '?'} stale=${np.stale ? 1 : 0}` +
+      ` est=${np.estimated ? 1 : 0} gap=${gap}ms w=${roleTag} play=${playing ? 1 : 0}` +
+      ` seek=${np.seeked ? 1 : 0} fresh=${np.fresh ? 1 : 0} age=${(np.age ?? 0).toFixed(2)}s`,
   )
 }
 
@@ -418,8 +427,8 @@ const SEEK_HOLD_MS = 2500
 /**
  * 拖完进度条：先把时钟直接对齐到目标位置，并开保护窗口。
  *
- * 调用方只负责传目标毫秒数，位置读数（`runtime.position`）保持真实 —— 设置页
- * 靠它和「时钟」两个读数对不上时定位问题，不要在这里伪造。
+ * 调用方只负责传目标毫秒数，位置读数（`runtime.position`）由后端采样回填，
+ * 不要在这里伪造。
  */
 export function markUserSeek(posMs: number): void {
   clock.seek(posMs)
@@ -428,6 +437,8 @@ export function markUserSeek(posMs: number): void {
   lastRawMs = Number.NaN
   negStreak = 0
   pausedBase = Number.NaN
+  backStreak = 0
+  backPos = null
 }
 
 /** seek 被播放器拒绝时立刻结束保护窗口，让真实位置把时钟拉回去 */
@@ -436,67 +447,94 @@ export function clearSeekHold(): void {
 }
 
 /**
- * 用采样校准时钟。
+ * 用后端估算位置校准时钟。
  *
- * 正向（我们落后）照旧：超 400ms 直接跳，120~400ms 走 drift 平滑。
- *
- * 反向（我们超前）必须慎重，但也不能永远不理：以前一律忽略，
- * 于是"启动时锚在一个旧位置上"就再也回不来了 —— 因为之后两边都按 1× 走，
- * 差值恒定，永远等不到一次正向修正。现在让它连 3 次都说超前才回锚，
- * 单次滞后（timeline 落后于实际）仍然被忽略，不会重现"两句抽搐"。
+ * 规则：
+ * - 新鲜数据（fresh）且我们落后：超 400ms 直接对齐，120~400ms 走 drift；
+ * - 滑行（coasting / stale / 非新鲜 reported）：只允许正向收敛，**绝不反向拽**；
+ * - 冻结（kind=frozen）：时钟停在冻结位置，不自己往前走；
+ * - 真实向后拖动：优先由 `np.seeked`、曲目切换、用户拖动处理；新鲜数据上确实
+ *   出现大幅倒退时，要求**连续 2 拍新鲜且位置彼此连续**才回锚，单拍 blip 忽略。
  */
-function calibrate(posMs: number, playing: boolean): void {
-  // 用户刚拖过进度条：播放器可能还没接受、或者还没刷新 timeline，报的是旧位置。
-  // 保护窗口内不校准，让时钟按用户拖到的位置自己走。
+function calibrate(posMs: number, np: NowPlaying): void {
   if (performance.now() < seekHoldUntil) return
 
+  const now = performance.now()
+  const kind = np.kind ?? ''
+  const fresh = !!np.fresh
+  const stale = !!np.stale || kind === 'coasting'
   const diff = posMs - clock.read()
-  if (diff < -500) {
-    if (diff < -8000 || ++negStreak >= 3) {
-      clock.seek(posMs)
-      negStreak = 0
-    }
+
+  // 冻结：后端判定数据长时间没更新（缓冲/断网），时钟停在估算位置
+  if (kind === 'frozen') {
+    clock.halt()
+    if (Math.abs(clock.read() - posMs) > 30) clock.seek(posMs)
+    backStreak = 0
+    backPos = null
     return
   }
-  negStreak = 0
-  clock.sync(posMs)
+
+  if (diff >= 0) {
+    negStreak = 0
+    backStreak = 0
+    backPos = null
+    // 正向：超阈值直接跳、120~400 走 drift、小于噪声忽略（clock.sync 内部处理）
+    clock.sync(posMs)
+    return
+  }
+
+  // 我们超前
+  if (diff > -500) {
+    backStreak = 0
+    backPos = null
+    return
+  }
+  negStreak++
+  // 过期/滑行数据：不拿来反向回锚
+  if (stale || !fresh) {
+    backStreak = 0
+    backPos = null
+    return
+  }
+  // 新鲜的大幅倒退：连续 2 拍且位置彼此连续才认定为真实向后拖动
+  const consistent =
+    backPos !== null && Math.abs(posMs - backPos.pos) <= now - backPos.at + 700
+  backStreak = consistent ? backStreak + 1 : 1
+  backPos = { pos: posMs, at: now }
+  if (backStreak >= 2) {
+    clock.seek(posMs)
+    backStreak = 0
+    backPos = null
+    negStreak = 0
+  }
 }
 
-function applyTick(np: NowPlaying): void {
+function applyTick(np: NowPlaying, newTrack = false): void {
   const now = performance.now()
   lastTickAt = now
   // SMTC 的 Position 单位是**秒**，歌词时间轴和时钟一律用**毫秒**。
-  const rawMs = Math.max(0, np.position * 1000)
+  const rawSec = typeof np.raw_position === 'number' ? np.raw_position : np.position
+  const rawMs = Math.max(0, rawSec * 1000)
+  // 后端给的已经是采样时刻的估算位置（含外推/滑行/冻结），前端不再二次外推
+  const posMs = Math.max(0, np.position * 1000)
 
-  // 播放器没刷新 timeline 时 position 会停住不动。这时候直接拿它校准，
-  // 时钟就被按到"几秒前"的位置；而且之后两边都按 1× 往前走，
-  // 这个偏移永远对不回来 —— 正是"偶尔不同步、且不会自己好"的来源。
-  // 所以记下这个数值第一次出现的时刻，按经过的时间补足。
+  // 只追踪播放器原始位置的变化：用来判断"播放器报 Paused、raw 却一直在前进"的误报，
+  // 以及"从头到尾没刷新过"的恢复。不能再拿估算位置判断（滑行时它每拍都变）。
   const changed = rawMs !== lastRawMs
   if (changed) {
     const firstSeen = Number.isNaN(lastRawMs)
     lastRawMs = rawMs
-    rawChangedAt = now
-    if (!firstSeen) {
-      lastAdvanceAt = now
-      if (!np.playing) moveStreak++
-    }
+    lastAdvanceAt = now
+    if (!firstSeen && !np.playing) moveStreak++
   }
   if (np.playing) moveStreak = 0
 
-  // 以前用「2.5 秒内进度动过」推断在播 —— 播放器报暂停后那 2.5 秒时钟照样外推，
-  // 歌词先滑到下一句，等推断结束时再回锚，看着就是"弹回去"。
-  // 现在直接信播放器的暂停状态；只有那种播放中也报 Paused 的播放器
-  // （位置却一直在前进）才在连续两次前进后重新认定在播。
+  // 播放器报 Paused、进度却还在往前走的误报：连续两次前进才重新认定在播
   const misreport = !np.playing && moveStreak >= 2 && now - lastAdvanceAt < 2000
   lastReportedPlaying = np.playing
   let playing = np.playing || misreport
 
-  // 媒体命令刚发成功：先按命令结果走，别干等播放器回报。
-  //
-  // 有的播放器（网易云）接受 TryTogglePlayPauseAsync 后要 10 秒才刷新 SMTC 的
-  // PlaybackStatus，这期间它其实已经在放了。只信上报的话，图标弹回暂停、
-  // 词板也跟着停，用户以为"点了没反应"。窗口到期或上报追上就交还给真实值。
+  // 媒体命令刚发成功：先按命令结果走，别干等播放器回报
   if (assumed) {
     if (now >= assumed.until || np.playing === assumed.playing) {
       assumed = null
@@ -505,63 +543,61 @@ function applyTick(np: NowPlaying): void {
     }
   }
 
-  // 从暂停恢复：**必须重置外推基准**。
-  //
-  // 暂停期间 raw 一直不变，`rawChangedAt` 就停在上次进度跳变的时刻。一恢复播放，
-  // `now - rawChangedAt` 是整段暂停的时长，位置会被直接推到片尾（落在"尾奏"区间，
-  // 一句都不画），等播放器真刷新 timeline 再猛地跳回来 —— 表现就是
-  // "点了播放歌词不显示 / 对不上"。恢复这一拍从"现在"重新起算才对。
+  // 从暂停恢复：清掉暂停期间的判定状态（后端状态机自己处理时间连续性）
   if (playing && !prevPlaying) {
     lastRawMs = rawMs
-    rawChangedAt = now
     lastAdvanceAt = now
     pausedBase = Number.NaN
     negStreak = 0
+    backStreak = 0
+    backPos = null
     if (LOG_BUILD) {
-      void logLine('INFO', `恢复播放：外推基准重置 @ ${Math.round(rawMs)}ms`)
+      void logLine('INFO', `恢复播放：基准重置 @ ${Math.round(posMs)}ms`)
     }
   }
   prevPlaying = playing
 
-  // 播放器把位置停在一个值上不动（缓冲、断网、加载中）时，别拿它当基准一路外推：
-  // 那会让软件里的时钟自己往前跑，而 SMTC 的进度条还停在 0（用户实测）。
-  // 4 秒是"真的停住了"和"这个播放器刷新得慢"之间的分界；正常播放器 1 秒级刷新。
-  const stalled = playing && now - rawChangedAt > 4000 && rawChangedAt > 0
-  const extrap = playing && !stalled ? now - rawChangedAt : 0
-  const posMs = playing && !stalled ? rawMs + extrap : rawMs
+  const kind = np.kind ?? ''
+  const frozen = playing && kind === 'frozen'
+  // 冻结时让时钟停止推进（歌词停在原地，不一路往前跑）；恢复自动继续
+  clock.setPlaying(playing && !frozen)
 
-  // 先定"在不在播"，再校准：顺序反过来时，播放器误报 Paused 会让
-  // 时钟走"暂停"分支，每 250ms 硬跳一次，歌词就来回抽搐。
-  clock.setPlaying(playing)
-
-  // 播放器侧检测到进度被拖（我们发的 seek、或用户在播放器里拖的都算）：
-  // 直接回锚。否则要等"连 3 拍都说超前"（≈0.75 秒）才对齐，这段时间歌词还停在旧句上。
-  if (np.seeked) {
+  if (newTrack) {
+    // 换歌：直接锚到新曲位置，不拿旧时钟和新曲位置做倒退判断
+    clock.seek(posMs)
+    seekHoldUntil = 0
+    negStreak = 0
+    backStreak = 0
+    backPos = null
+    pausedBase = Number.NaN
+  } else if (np.seeked) {
+    // 后端检测到可信的进度拖动（我们发的 seek 或用户在播放器里拖的）
     clock.seek(posMs)
     seekHoldUntil = Math.max(seekHoldUntil, performance.now() + 600)
     negStreak = 0
+    backStreak = 0
+    backPos = null
     pausedBase = Number.NaN
   } else if (playing) {
     pausedBase = Number.NaN
-    calibrate(posMs, true)
+    calibrate(posMs, np)
   } else {
     // 暂停：分辨"同一份采样又来一遍"和"位置真的变了"。
     // 前者是在重复报旧值，绝不能拿它把时钟往回拽；后者多半是用户拖了进度条。
     const repeated = !Number.isNaN(pausedBase) && Math.abs(posMs - pausedBase) <= 50
     const moved = !Number.isNaN(pausedBase) && !repeated
     pausedBase = posMs
-    // 暂停态同理：保护窗口内先按用户拖到的位置停着，别被旧采样拽回去
     if (performance.now() >= seekHoldUntil) clock.syncPaused(posMs, moved)
     negStreak = 0
   }
 
-  if (LOG_BUILD) diagSync(posMs, rawMs, extrap, playing, np)
+  if (LOG_BUILD) diagSync(posMs, rawMs, playing, np)
 
-  // 这里写"有效状态"（含暂停误报与命令乐观值），不是原始上报：
-  // 图标、词板显隐、暂停自动隐藏都读它，读原始值就会在播放器回报慢时集体装死。
-  // 位置 `runtime.position` 仍然保持播放器原值，设置页靠它和时钟两个读数定位问题。
+  // 这里写"有效状态"（含暂停误报与命令乐观值），不是原始上报
   runtime.playing = playing
+  // 进度条/界面读数用估算位置（与歌词同源）；原始上报单独留着给设置页诊断
   runtime.position = np.position
+  runtime.rawPosition = rawSec
   runtime.duration = np.duration
 }
 
@@ -621,9 +657,10 @@ export async function initPlayer(): Promise<() => void> {
       loadedQuery = ''
       raw = null
       lastRawMs = Number.NaN
-      rawChangedAt = 0
       lastAdvanceAt = 0
       negStreak = 0
+      backStreak = 0
+      backPos = null
       moveStreak = 0
       pausedBase = Number.NaN
       prevPlaying = false
@@ -665,8 +702,9 @@ function handleTick(np: NowPlaying): void {
   // 等新歌词到了再滚回去（用户实测）。先置 loading，Board 的 stageTime 就冻住，
   // 旧歌词原地停在最后一句，新 doc 到位再一起切。
   const key = `${np.title}\u0001${np.artist}`
-  if (key !== currentKey) runtime.loading = true
-  applyTick(np)
+  const newTrack = key !== currentKey
+  if (newTrack) runtime.loading = true
+  applyTick(np, newTrack)
   const c = activeChoice(np)
   if (
     `${np.title}\u0001${np.artist}` !== currentKey ||

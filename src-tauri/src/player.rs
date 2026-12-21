@@ -127,33 +127,253 @@ pub struct NowPlaying {
     pub artist: String,
     pub album: String,
     pub duration: f64,
+    /// 采样时刻的**软件估算位置**（秒）。播放中不中断时不会突然倒退；
+    /// 前端校准只认这个值。
     pub position: f64,
+    /// 播放器 SMTC 上报的原始 Position（秒），仅诊断 / 设置页读数，不可当"现在"。
+    pub raw_position: f64,
+    /// timeline 距现在多久没刷新（秒）
+    pub age: f64,
     pub playing: bool,
-    /// 这条 timeline 是否是"刚更新过的"。false 表示播放器几秒没刷新过，
-    /// 前端据此判断"读到的进度比实际更旧"，不能拿它把歌词往回拽。
+    /// 这条 timeline 是否是"刚更新过的"（age ≤ 2.5s）
     pub fresh: bool,
-    /// 这一拍检测到进度被拖动（前端或播放器里拖的都算）。
-    /// true 时前端直接回锚，不再走"连 3 拍超前才回锚"的平滑逻辑。
+    /// 数据已过期（滑行 / 冻结），不可用于反向回锚
+    pub stale: bool,
+    /// position 是否含估算（kind != reported）
+    pub estimated: bool,
+    /// reported | extrapolated | coasting | frozen
+    pub kind: String,
+    /// 这一拍检测到可信的进度拖动（新鲜 timeline 上的大幅跳变，或暂停中位置变了）
     pub seeked: bool,
 }
 
-/// 暂停位置的状态机。
+/// 同步状态机。
 ///
-/// 播放器在暂停那一刻不一定刷新 timeline：`Position` 还是「上次更新那一刻」的值，
-/// 比我们播放时外推到的时间点早好几秒。直接把它报出去，前端就会看到进度突然倒退，
-/// 把时钟往回拽 —— 表现就是"暂停后歌词先滑到下一句，随后又弹回来"。
-/// 所以暂停后第一次读到，先按外推值把位置钉住，之后一直报这个冻结值；
-/// 只有 timeline 真的变了（用户在暂停状态下拖进度条）才跟着更新。
+/// 播放器在暂停/慢刷新时不一定会刷新 timeline：`Position` 和 `LastUpdatedTime`
+/// 会停在旧值。直接把它当"现在"报出去，前端就会看到进度倒退再把时钟拽回去。
+/// 这里把「播放器上报位置 raw」和「软件估算位置 position」分开：
+/// - fresh（age ≤ 2.5s）：直接信任 raw + age；
+/// - 慢刷新（fresh 成立过、age 平滑增长）：沿锚点 1× 滑行，不做 15 秒断崖；
+/// - 从未新鲜 / age 跳变：以 raw 重锚或从锚点滑行，不拿离谱的 age 外推；
+/// - 滑行太久（25 秒）且 raw 毫无变化：冻结在最后估算值，等新数据/raw 变化再恢复。
 #[derive(Default)]
-struct PauseState {
-    /// 上一拍读到的原始 timeline 位置
+struct SyncState {
     last_raw: f64,
-    /// 上一拍读数的时刻（判断 raw 的跳变是不是 seek 用）
+    last_age: f64,
     last_at: Option<std::time::Instant>,
+    /// 滑行锚点
+    anchor_pos: Option<f64>,
+    anchor_at: Option<std::time::Instant>,
+    last_pos: f64,
+    /// 当前这份 raw 锚点是否曾经新鲜过
+    fresh_seen: bool,
+    /// 距上次 fresh 已经过了多久（秒）
+    stale_for: f64,
+    /// raw 上次真正变化的时刻
+    raw_at: Option<std::time::Instant>,
+    /// 滑行超限后冻结，直到 fresh 或 raw 变化才解除
+    stale_frozen: bool,
     /// 暂停期间对外报的位置（冻结值）
     frozen: Option<f64>,
-    /// 上一拍是否在播
     was_playing: bool,
+    /// 曲目身份（换歌重置状态）
+    track: String,
+    /// 上一次同步诊断的 kind（变化时强制记日志）
+    last_diag_kind: Option<String>,
+}
+
+const FRESH_SECS: f64 = 2.5;
+const SEEK_JUMP: f64 = 1.5;
+/// 滑行超过这么久且 raw 没变化 → 冻结（防缓冲/断网时歌词一直往前跑）
+const COAST_FREEZE_SECS: f64 = 25.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Reported,
+    Extrapolated,
+    Coasting,
+    Frozen,
+}
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Reported => "reported",
+            Kind::Extrapolated => "extrapolated",
+            Kind::Coasting => "coasting",
+            Kind::Frozen => "frozen",
+        }
+    }
+}
+
+/// 一拍的估算结果
+struct Est {
+    pos: f64,
+    raw: f64,
+    age: f64,
+    fresh: bool,
+    stale: bool,
+    estimated: bool,
+    kind: Kind,
+    seeked: bool,
+}
+
+/// 换曲时重置同步状态（曲目身份变了才重置）
+fn switch_track(st: &mut SyncState, key: &str) {
+    if st.track != key {
+        *st = SyncState::default();
+        st.track = key.to_string();
+    }
+}
+
+/// 单拍估算（纯状态机，不依赖 WinRT，便于单测）。
+fn estimate(st: &mut SyncState, raw: f64, age: f64, end: f64, playing: bool, now: std::time::Instant) -> Est {
+    let dt = st
+        .last_at
+        .map(|t| now.duration_since(t).as_secs_f64().clamp(0.0, 5.0))
+        .unwrap_or(0.0);
+    let age = if age.is_finite() && age >= 0.0 { age } else { 0.0 };
+    let has_prev = st.last_at.is_some();
+    let raw_changed = has_prev && (raw - st.last_raw).abs() > 0.05;
+    let jump = (raw - st.last_raw).abs();
+    let since_raw = st
+        .raw_at
+        .map(|t| now.duration_since(t).as_secs_f64())
+        .unwrap_or(0.0);
+    let fresh_age = age <= FRESH_SECS;
+    // 可信 seek：新鲜 timeline 上的大幅跳变，且跳变量远超经过时间能解释的范围
+    let seeked = raw_changed && jump > SEEK_JUMP && jump > since_raw * 1.5 + 1.0 && fresh_age;
+    if raw_changed {
+        st.raw_at = Some(now);
+    }
+    let clamp = |p: f64| -> f64 {
+        let p = p.max(0.0);
+        if end > 0.0 {
+            p.min(end)
+        } else {
+            p
+        }
+    };
+
+    let pos;
+    let kind;
+    let fresh;
+    let stale;
+
+    if !playing {
+        if st.was_playing || st.frozen.is_none() {
+            // 暂停这一拍：冻结在切换瞬间的估算位置（不用 raw 直接覆盖）
+            let p = if st.was_playing && fresh_age && raw_changed {
+                raw + age
+            } else if st.was_playing && st.last_pos > 0.0 {
+                st.last_pos + dt
+            } else {
+                raw
+            };
+            st.frozen = Some(clamp(p));
+        } else if raw_changed {
+            // 暂停中 timeline 变了：用户在播放器里拖了进度条
+            st.frozen = Some(clamp(raw));
+        }
+        pos = clamp(st.frozen.unwrap_or(raw));
+        kind = Kind::Frozen;
+        fresh = fresh_age;
+        stale = !fresh_age;
+        // 暂停期间锚点钉在冻结位置：恢复播放时不能把暂停时长算进滑行
+        st.anchor_pos = Some(pos);
+        st.anchor_at = Some(now);
+    } else if fresh_age {
+        // 新鲜：直接信任 raw + age
+        pos = clamp(if seeked { raw } else { raw + age });
+        kind = if seeked || age <= 0.05 {
+            Kind::Reported
+        } else {
+            Kind::Extrapolated
+        };
+        fresh = true;
+        stale = false;
+        st.fresh_seen = true;
+        st.stale_for = 0.0;
+        st.stale_frozen = false;
+        st.anchor_pos = Some(pos);
+        st.anchor_at = Some(now);
+    } else {
+        // 过期数据：绝不输出倒退，宁可滑行或冻结
+        let elapsed = st
+            .anchor_at
+            .map(|t| now.duration_since(t).as_secs_f64().max(0.0))
+            .unwrap_or(0.0);
+        let smooth = st.fresh_seen && (age - st.last_age - dt).abs() <= 1.0 && age >= st.last_age;
+        let next_stale = st.stale_for + dt;
+        if st.stale_frozen && !raw_changed {
+            // 冻结中，等 fresh 或 raw 变化
+            pos = clamp(st.last_pos);
+            kind = Kind::Frozen;
+            fresh = false;
+            stale = true;
+            st.stale_for = next_stale;
+        } else if st.fresh_seen && smooth {
+            if next_stale >= COAST_FREEZE_SECS {
+                pos = clamp(st.last_pos);
+                kind = Kind::Frozen;
+                st.stale_frozen = true;
+            } else {
+                pos = clamp(st.anchor_pos.unwrap_or(raw) + elapsed);
+                kind = Kind::Coasting;
+                st.anchor_pos = Some(pos);
+                st.anchor_at = Some(now);
+            }
+            fresh = false;
+            stale = true;
+            st.stale_for = next_stale;
+        } else if raw_changed {
+            // 从未新鲜或 age 跳变后 raw 有新值：重锚（不算 seek）
+            pos = clamp(raw);
+            kind = Kind::Reported;
+            fresh = false;
+            stale = true;
+            st.fresh_seen = false;
+            st.stale_for = 0.0;
+            st.stale_frozen = false;
+            st.anchor_pos = Some(pos);
+            st.anchor_at = Some(now);
+        } else {
+            if st.anchor_pos.is_none() {
+                st.anchor_pos = Some(clamp(raw));
+                st.anchor_at = Some(now);
+            }
+            if next_stale >= COAST_FREEZE_SECS {
+                pos = clamp(st.last_pos);
+                kind = Kind::Frozen;
+                st.stale_frozen = true;
+            } else {
+                pos = clamp(st.anchor_pos.unwrap_or(raw) + elapsed);
+                kind = Kind::Coasting;
+                st.anchor_pos = Some(pos);
+                st.anchor_at = Some(now);
+            }
+            fresh = false;
+            stale = true;
+            st.stale_for = next_stale;
+        }
+    }
+
+    let estimated = kind != Kind::Reported;
+    st.last_raw = raw;
+    st.last_age = age;
+    st.last_at = Some(now);
+    st.last_pos = pos;
+    st.was_playing = playing;
+
+    Est {
+        pos,
+        raw,
+        age,
+        fresh,
+        stale,
+        estimated,
+        kind,
+        seeked,
+    }
 }
 
 #[cfg(windows)]
@@ -248,7 +468,7 @@ pub fn spawn(app: AppHandle) {
         let mut last_app = String::new();
         let mut last_playing = true;
         let mut was_alive = false;
-        let mut pause = PauseState::default();
+        let mut pause = SyncState::default();
         let mut ticks: u64 = 0;
 
         loop {
@@ -692,41 +912,50 @@ struct DiagState {
 
 static DIAG: Mutex<Option<DiagState>> = Mutex::new(None);
 
-fn diag_sync(raw: f64, pos: f64, age: f64, playing: bool, fresh: bool, seeked: bool) {
+fn diag_sync(e: &Est, playing: bool, last_kind: &mut Option<String>) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TICK_NO: AtomicU64 = AtomicU64::new(0);
 
     let now = std::time::Instant::now();
     let Ok(mut g) = DIAG.lock() else { return };
+    let kind_s = e.kind.as_str().to_string();
+    let kind_changed = last_kind.as_deref() != Some(kind_s.as_str());
     let (gap_ms, force) = match g.as_ref() {
         Some(s) => {
             let gap = now.duration_since(s.at).as_millis() as u64;
-            // 迟到的一拍最值得看：前端会拿"距上次 raw 变化的时间"再外推一次，
-            // 这一拍一慢，多算的就是整整一拍。
-            (gap, seeked || gap > 600 || pos + 0.3 < s.pos)
+            (
+                gap,
+                e.seeked || e.stale || kind_changed || gap > 600 || e.pos + 0.3 < s.pos,
+            )
         }
         None => (0, true),
     };
-    // 同一拍的重复采样（词板/设置窗各读一次）别刷屏
     if gap_ms < 200 && !force {
         return;
     }
     if !force && gap_ms < 8000 {
         return;
     }
-    *g = Some(DiagState { at: now, pos });
+    *g = Some(DiagState { at: now, pos: e.pos });
+    *last_kind = Some(kind_s.clone());
 
     let n = TICK_NO.fetch_add(1, Ordering::Relaxed) + 1;
     crate::logbuf::info(&format!(
-        "同步#{n} pos={pos:.3}s raw={raw:.3}s age={age:.3}s gap={gap_ms}ms play={} fresh={} seek={}",
+        "同步#{n} pos={:.3}s raw={:.3}s age={:.3}s kind={} stale={} est={} gap={gap_ms}ms play={} fresh={} seek={}",
+        e.pos,
+        e.raw,
+        e.age,
+        kind_s,
+        e.stale as u8,
+        e.estimated as u8,
         playing as u8,
-        fresh as u8,
-        seeked as u8
+        e.fresh as u8,
+        e.seeked as u8
     ));
 }
 
 #[cfg(windows)]
-fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
+fn read_snapshot(st: &mut SyncState) -> Option<NowPlaying> {
     // 复用缓存的管理器。**绝对不要在这里 RequestAsync**，那会每秒 4 次泄漏线程池线程。
     let mgr = manager()?;
     let t_all = std::time::Instant::now();
@@ -796,79 +1025,41 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
         }
     }
 
-    let (position, duration, fresh, seeked) = match tl {
-        Some(t) => {
-            // SMTC 给的 Position 是「上次更新时间那一刻」的位置，不是现在。
-            // 播放器往往几秒才更新一次 timeline，直接用就会整体滞后 ——
-            // 歌词慢半句就是这么来的。这里按 LastUpdatedTime 外推到现在。
-            let elapsed = t
-                .LastUpdatedTime()
-                .ok()
-                .map(|dt| now_unix() - (dt.UniversalTime as f64 / 1e7 - EPOCH_DIFF_SECS))
-                .unwrap_or(0.0);
+    // 换歌重置同步状态：上一首的滑行/冻结不能带进新曲
+    switch_track(st, &format!("{}\u{1}{}", title, artist));
 
-            // age = 这条 timeline 距现在多久没刷新过。
-            // 播放器的刷新间隔普遍在 1~5 秒，所以外推不能只认 2 秒内的：
-            // 只认 2 秒会让歌词恒定落后半句（读到的一直是几秒前的进度）。
-            // 但也不能无限外推 —— 有些播放器干脆不维护 LastUpdatedTime，
-            // 那 elapsed 会是个天文数字，直接加进去就把歌词推到片尾。
-            const MAX_AGE: f64 = 15.0;
-            const FRESH_SECS: f64 = 2.5;
-            // ---- seek 检测 ----
-            // 进度条被拖（不管是我们发的还是用户在播放器里拖的）时，Position 会跳一下，
-            // 跳变量远超"这段时间正常播放该走的量"。这时**不能**再用 age 外推：
-            // 播放器往往没同步刷新 LastUpdatedTime，按旧 age 加回去就把刚跳到的位置
-            // 又推歪了；反过来 raw 没变、age 继续涨，则会沿着旧轨迹一直走，
-            // 表现就是"拖完进度条歌词不跟着动"。
-            let now_instant = std::time::Instant::now();
-            let seeked = match st.last_at {
-                Some(prev) => {
-                    let dt = now_instant.duration_since(prev).as_secs_f64();
-                    let jump = (raw - st.last_raw).abs();
-                    jump > 1.5 && jump > dt * 1.5 + 1.0
-                }
-                None => false,
-            };
-            st.last_at = Some(now_instant);
+    let mut out_pos = 0.0f64;
+    let mut out_raw = 0.0f64;
+    let mut out_age = 0.0f64;
+    let mut out_fresh = false;
+    let mut out_stale = false;
+    let mut out_est = false;
+    let mut out_kind = Kind::Reported;
+    let mut out_seeked = false;
+    let duration = end;
 
-            let age = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 };
-            let valid = age <= MAX_AGE;
-            let extrapolate = if seeked {
-                // 刚 seek：Position 就是"现在"的位置，别再补年龄
-                0.0
-            } else if valid {
-                age
-            } else {
-                0.0
-            };
-            let fresh = seeked || age <= FRESH_SECS;
-            let now_pos = (raw + extrapolate).max(0.0);
-
-            // 暂停时 timeline 不再刷新，外推值会一直往上走，所以只能取一次。
-            // 取的就是"这一刻"的外推值 —— 它才是按下暂停时真正的播放位置。
-            let raw_changed = (raw - st.last_raw).abs() > 0.05;
-            let pos = if playing {
-                st.frozen = None;
-                st.was_playing = true;
-                st.last_raw = raw;
-                now_pos
-            } else {
-                let take = st.was_playing || st.frozen.is_none() || raw_changed;
-                if take {
-                    st.frozen = Some(now_pos);
-                    st.last_raw = raw;
-                }
-                st.was_playing = false;
-                st.frozen.unwrap_or(now_pos)
-            };
-            let pos = if end > 0.0 { pos.min(end) } else { pos };
-            if crate::about::LOG_BUILD {
-                diag_sync(raw, pos, age, playing, fresh, seeked);
-            }
-            (pos, end, fresh, seeked)
+    if let Some(t) = tl {
+        // SMTC 给的 Position 是「上次更新时间那一刻」的位置，按 LastUpdatedTime 算 age。
+        // age 离谱（有些播放器不维护 LastUpdatedTime）时不拿它外推，交给状态机滑行/冻结。
+        let elapsed = t
+            .LastUpdatedTime()
+            .ok()
+            .map(|dt| now_unix() - (dt.UniversalTime as f64 / 1e7 - EPOCH_DIFF_SECS))
+            .unwrap_or(0.0);
+        let age = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 };
+        let e = estimate(st, raw, age, end, playing, std::time::Instant::now());
+        if crate::about::LOG_BUILD {
+            diag_sync(&e, playing, &mut st.last_diag_kind);
         }
-        None => (0.0, 0.0, false, false),
-    };
+        out_pos = e.pos;
+        out_raw = e.raw;
+        out_age = e.age;
+        out_fresh = e.fresh;
+        out_stale = e.stale;
+        out_est = e.estimated;
+        out_kind = e.kind;
+        out_seeked = e.seeked;
+    }
 
     Some(NowPlaying {
         app,
@@ -876,21 +1067,184 @@ fn read_snapshot(st: &mut PauseState) -> Option<NowPlaying> {
         artist,
         album,
         duration,
-        position,
-        fresh,
-        seeked,
+        position: out_pos,
+        raw_position: out_raw,
+        age: out_age,
         playing,
+        fresh: out_fresh,
+        stale: out_stale,
+        estimated: out_est,
+        kind: out_kind.as_str().to_string(),
+        seeked: out_seeked,
     })
 }
 
 #[cfg(not(windows))]
-fn read_snapshot(_st: &mut PauseState) -> Option<NowPlaying> {
+fn read_snapshot(_st: &mut SyncState) -> Option<NowPlaying> {
     None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::app_name;
+    use super::{
+        app_name, estimate, switch_track, Kind, SyncState, COAST_FREEZE_SECS, FRESH_SECS,
+    };
+    use std::time::{Duration, Instant};
+
+    /// 按拍喂数据，返回 (pos, kind, fresh, stale, seeked)
+    struct Rig {
+        st: SyncState,
+        t: Instant,
+    }
+    impl Rig {
+        fn new() -> Self {
+            Rig {
+                st: SyncState::default(),
+                t: Instant::now(),
+            }
+        }
+        fn step(&mut self, raw: f64, age: f64, playing: bool) -> (f64, Kind, bool, bool, bool) {
+            self.t += Duration::from_millis(250);
+            let e = estimate(&mut self.st, raw, age, 300.0, playing, self.t);
+            (e.pos, e.kind, e.fresh, e.stale, e.seeked)
+        }
+    }
+
+    #[test]
+    fn age_crosses_15_without_backjump() {
+        let mut r = Rig::new();
+        let mut last = 0.0;
+        // 新鲜起步
+        let (p, k, f, st, _) = r.step(0.021, 0.1, true);
+        assert!((p - 0.121).abs() < 0.01 && f && !st && k == Kind::Extrapolated);
+        last = p;
+        // timeline 不再刷新，age 每拍 +0.25 直到越过 15 秒
+        let mut age = 2.5;
+        let mut saw_coast = false;
+        for _ in 0..90 {
+            age += 0.25;
+            let (p, k, f, st, _) = r.step(0.021, age, true);
+            assert!(p + 0.001 >= last, "age={age:.2} pos {p:.3} 倒退于 {last:.3}");
+            assert!(!f && st);
+            if k == Kind::Coasting {
+                saw_coast = true;
+            }
+            last = p;
+        }
+        assert!(saw_coast && last > 15.0, "应滑行跨过 15 秒，last={last}");
+    }
+
+    #[test]
+    fn stale_raw_from_start_coasts_then_freezes() {
+        let mut r = Rig::new();
+        let (p0, k0, f0, st0, _) = r.step(0.028, 74.0, true);
+        assert!((p0 - 0.028).abs() < 0.01 && !f0 && st0);
+        assert!(matches!(k0, Kind::Reported | Kind::Coasting));
+        // 30 秒 raw 不变、age 一直很大
+        let mut last = p0;
+        let mut froze = false;
+        for i in 1..=120 {
+            let age = 74.0 + i as f64 * 0.25;
+            let (p, k, _, st, _) = r.step(0.028, age, true);
+            assert!(p + 0.001 >= last);
+            if k == Kind::Frozen {
+                froze = true;
+                assert!((p - last).abs() < 0.01, "冻结后不应再前进");
+            }
+            last = p;
+        }
+        assert!(froze, "超过 {:?} 秒应冻结", COAST_FREEZE_SECS);
+        // 冻结后再过几拍仍然不动
+        let (p, k, _, _, _) = r.step(0.028, 140.0, true);
+        assert!(k == Kind::Frozen && (p - last).abs() < 0.01);
+    }
+
+    #[test]
+    fn fresh_recovery_calibrates_without_backjump() {
+        let mut r = Rig::new();
+        r.step(0.021, 0.02, true);
+        let mut last = 0.0;
+        for i in 1..=100 {
+            let age = 0.02 + i as f64 * 0.25;
+            let (p, _, _, _, _) = r.step(0.021, age, true);
+            last = p;
+        }
+        assert!(last > 20.0);
+        // 播放器终于刷新 timeline，真实位置已经追上滑行
+        let raw = last + 0.5;
+        let (p, _, f, st, _) = r.step(raw, 0.02, true);
+        assert!(f && !st);
+        assert!(p + 0.1 >= last, "恢复时不应倒退");
+    }
+
+    #[test]
+    fn real_backward_seek_is_seeked() {
+        let mut r = Rig::new();
+        r.step(100.0, 0.01, true);
+        let (p, _, f, _, seeked) = r.step(20.0, 0.01, true);
+        assert!(seeked && f);
+        assert!((p - 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn stale_wild_jump_is_not_seek() {
+        let mut r = Rig::new();
+        r.step(10.0, 0.01, true);
+        // stale 期间的 raw 乱跳：不算 seek
+        for i in 1..=10 {
+            let (_, _, _, st, seeked) = r.step(10.0, 2.6 + i as f64 * 0.25, true);
+            assert!(st && !seeked);
+        }
+        let (p, _, f, st, seeked) = r.step(3.0, 5.0, true);
+        assert!(!seeked && !f && st);
+        assert!((p - 3.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn pause_resume_keeps_continuity() {
+        let mut r = Rig::new();
+        r.step(20.0, 0.01, true);
+        let mut last = 0.0;
+        for i in 1..=40 {
+            let (p, _, _, _, _) = r.step(20.0, 0.01 + i as f64 * 0.25, true);
+            last = p;
+        }
+        assert!(last > 29.0);
+        // 暂停：raw 仍停在 20（旧 timeline），对外冻结在估算位置
+        let (p, k, _, _, _) = r.step(20.0, 10.2, false);
+        assert!(k == Kind::Frozen);
+        assert!(p + 0.01 >= last && (p - last).abs() < 0.6, "p={p} last={last}");
+        // 停 30 秒（raw 不变）
+        let mut frozen_pos = p;
+        for i in 1..=120 {
+            let (p2, k2, _, _, _) = r.step(20.0, 10.2 + i as f64 * 0.25, false);
+            assert!(k2 == Kind::Frozen);
+            assert!((p2 - frozen_pos).abs() < 0.01);
+            frozen_pos = p2;
+        }
+        // 恢复播放：timeline 仍旧（raw 20、age 更大），位置不能把暂停时长算进去、也不能弹回 20
+        let (p3, _, _, _, _) = r.step(20.0, 40.5, true);
+        assert!((p3 - frozen_pos).abs() < 1.0, "p3={p3} frozen={frozen_pos}");
+    }
+
+    #[test]
+    fn track_change_resets_state() {
+        let mut st = SyncState::default();
+        st.last_raw = 100.0;
+        st.last_at = Some(Instant::now());
+        st.fresh_seen = true;
+        st.stale_for = 30.0;
+        st.track = "A\u{1}B".into();
+        switch_track(&mut st, "C\u{1}D");
+        assert_eq!(st.track, "C\u{1}D");
+        assert!(!st.fresh_seen && st.stale_for == 0.0 && st.last_at.is_none() && st.last_raw == 0.0);
+        // 同一首不重置
+        st.last_raw = 5.0;
+        switch_track(&mut st, "C\u{1}D");
+        assert_eq!(st.last_raw, 5.0);
+        // 防止未使用常量警告
+        assert!(FRESH_SECS > 0.0);
+    }
 
     #[test]
     fn reads_desktop_exe_names() {

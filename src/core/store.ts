@@ -993,8 +993,10 @@ export interface Runtime {
   preview: boolean
   playing: boolean
   time: number
-  /** SMTC 报上来的原始进度与总时长（秒），用于设置页显示"到底有没有在走" */
+  /** 采样时刻的估算进度（秒）：进度条与歌词同源 */
   position: number
+  /** SMTC 原始上报进度（秒）：设置页诊断"进度不走时是不是播放器没给数" */
+  rawPosition: number
   duration: number
   doc: LyricDoc | null
   loading: boolean
@@ -1062,6 +1064,7 @@ export const runtime = reactive<Runtime>({
   playing: false,
   time: 0,
   position: 0,
+  rawPosition: 0,
   duration: 0,
   doc: null,
   loading: false,

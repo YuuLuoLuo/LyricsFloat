@@ -52,13 +52,9 @@ export class PlayClock {
     }
 
     // 读数比外推值小：几乎总是"采样延迟 / 播放器 timeline 滞后"，
-    // 而不是真的倒回去了。以前把它当误差吸收，等于每 250ms 把时钟往回拽一次，
-    // 时间就卡在句子边界上来回跳 —— 也就是"上下两句抽搐"。
-    // 只有大跨度倒退（用户拖了进度条）才真的回跳。
-    if (diff < 0) {
-      if (diff < -8000) this.seek(pos)
-      return
-    }
+    // 而不是真的倒回去了。这里一律不往回拽；真实向后拖动由
+    // 调用方按可信信号（seeked / 连续新鲜采样）显式 seek()。
+    if (diff < 0) return
 
     if (diff > this.seekThreshold) {
       this.seek(pos)
@@ -112,6 +108,23 @@ export class PlayClock {
     this.anchorPos = Math.max(0, pos)
     this.anchorWall = performance.now()
     this.drift = 0
+  }
+
+  /**
+   * 暂停推进：时钟停在当前位置（或指定位置）。
+   *
+   * 后端判定进度数据已冻结（kind=frozen，长时间没有新 timeline）时用 ——
+   * 歌词跟着停住，不会自己一路往前跑；恢复时 setPlaying(true) 从停下处继续。
+   */
+  halt(pos?: number): void {
+    if (pos !== undefined) {
+      this.anchorPos = Math.max(0, pos)
+    } else if (this.running) {
+      this.anchorPos = this.read()
+    }
+    this.anchorWall = performance.now()
+    this.drift = 0
+    this.running = false
   }
 }
 
