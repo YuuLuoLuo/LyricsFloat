@@ -1,0 +1,75 @@
+name: 问题反馈
+description: 报告一个 bug、异常行为或体验问题
+title: "[问题] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量把下面的信息填全，尤其是**导出的日志**，能省掉很多来回确认。
+        日志导出方式：打开设置页 → **通用 → 日志 → 导出日志**，文件会生成在软件所在目录。
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本
+      description: 设置页「关于」里显示的版本号，或 exe 文件名
+      placeholder: 例如 26.12_44
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 系统
+      options:
+        - Windows 11
+        - Windows 10
+        - 其他（请在下方补充）
+    validations:
+      required: true
+  - type: dropdown
+    id: scene
+    attributes:
+      label: 发生在什么场景
+      options:
+        - 日常使用（桌面、浏览器等）
+        - 玩游戏时（全屏 / 无边框窗口）
+        - 看全屏视频或全屏应用时
+        - 刚启动或退出软件时
+        - 其他（请在下方补充）
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 看到了什么、和预期有什么不一样
+      placeholder: 例如：歌词面板切歌后闪一下就不见了……
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按什么顺序操作会出现；是每次都出现还是偶尔出现
+      placeholder: |
+        1. 打开……
+        2. 播放……
+        3. 观察到……
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: 设置页 → 通用 → 日志 → 导出日志，把导出的 .txt 文件直接拖进这个输入框即可上传。问题出现后尽快导出；复现时间比较久时可以只截取出问题前后的一段。
+      placeholder: 把导出的日志文件拖到这里（或粘贴关键片段，保留时间戳）
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 截图 / 录屏 / 相关设置项 / 使用的播放器和常放歌曲来源等，可选
+      placeholder: 截图可以直接拖进来
+    validations:
+      required: false

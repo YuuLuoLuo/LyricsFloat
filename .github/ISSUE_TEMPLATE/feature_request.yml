@@ -1,0 +1,40 @@
+name: 建议反馈
+description: 提一个功能想法、改进建议或新需求
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢建议！说清楚「想做什么」和「现在的难处」就够了，不需要考虑怎么实现。
+  - type: textarea
+    id: idea
+    attributes:
+      label: 想要的功能 / 改进
+      description: 一句话说清希望软件变成什么样
+      placeholder: 例如：希望歌词面板支持……
+    validations:
+      required: true
+  - type: textarea
+    id: scene
+    attributes:
+      label: 使用场景 / 现在遇到的问题
+      description: 你在什么情况下需要它，现在是怎么绕过去的
+      placeholder: 例如：平时用 XX 播放器听歌时，每次都要手动……
+    validations:
+      required: true
+  - type: textarea
+    id: expect
+    attributes:
+      label: 期望的效果
+      description: 如果有具体的交互、样式或行为想法可以写在这里，可选
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 截图、参考的软件 / 界面等，可选
+      placeholder: 截图可以直接拖进来
+    validations:
+      required: false
