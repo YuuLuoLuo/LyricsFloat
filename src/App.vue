@@ -14,6 +14,7 @@ import {
   setBoardParked,
   setPlayerPin,
   setPlayerPref,
+  setAudioProbe,
   showSelf,
   applyBoard,
   setLocked,
@@ -271,6 +272,10 @@ watch(
   () => settings.lyric.pinPlayer,
   (v) => void setPlayerPin(v),
 )
+watch(
+  () => settings.lyric.audioProbe,
+  (v) => void setAudioProbe(v),
+)
 
 onMounted(async () => {
   raf = requestAnimationFrame(loop)
@@ -337,6 +342,7 @@ onMounted(async () => {
     pushGameMarked()
     await setPlayerPref(settings.lyric.player)
     await setPlayerPin(settings.lyric.pinPlayer)
+    await setAudioProbe(settings.lyric.audioProbe)
     await applyBoard(settings)
     await setAlwaysOnTop(settings.behavior.alwaysOnTop)
     // 启动时按设置显式对齐一次（true/false 都要下发）：

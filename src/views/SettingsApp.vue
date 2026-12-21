@@ -86,6 +86,7 @@ import {
   setLocked,
   setPlayerPin,
   setPlayerPref,
+  setAudioProbe,
   settingsPickImport,
   startDragging,
 } from '../core/bridge'
@@ -154,6 +155,7 @@ const lyricTab = ref<(typeof LYRIC_TABS)[number]['k']>('source')
 const SRC_TABS = [
   { k: 'play', label: '播放与歌词' },
   { k: 'sources', label: '词源管理' },
+  { k: 'exp', label: '实验性设置' },
 ] as const
 const srcTab = ref<(typeof SRC_TABS)[number]['k']>('play')
 
@@ -1199,6 +1201,12 @@ function togglePin(v: boolean): void {
   void setPlayerPin(v)
 }
 
+function toggleAudioProbe(v: boolean): void {
+  settings.lyric.audioProbe = v
+  saveSettings()
+  void setAudioProbe(v)
+}
+
 /** 锁定的播放器叫什么 —— 列表里没有（已退出）就退回系统给的 id */
 const pinnedLabel = computed(() => {
   const id = settings.lyric.player
@@ -1916,6 +1924,7 @@ onMounted(async () => {
   // 播放来源偏好推给 Rust（词板窗口也会推，两边都推才不会互相覆盖）
   await setPlayerPref(settings.lyric.player)
   await setPlayerPin(settings.lyric.pinPlayer)
+  await setAudioProbe(settings.lyric.audioProbe)
   await setGlassAlways(settings.glass.always)
   await refreshPlayers()
 
@@ -2338,7 +2347,7 @@ onBeforeUnmount(() => {
                   </template>
 
                   <!-- ------- 词源管理：排序 / 启停 / 导入本地 ------- -->
-                  <template v-else>
+                  <template v-else-if="srcTab === 'sources'">
                   <h3>词源排序</h3>
                   <div class="srclist" :class="{ off: runtime.searching }">
                     <div
@@ -2385,6 +2394,25 @@ onBeforeUnmount(() => {
                     </button>
                   </div>
                   <p class="hint">长按可拖动排序，排在上面的优先使用。</p>
+                  </template>
+
+                  <!-- ------- 实验性设置 ------- -->
+                  <template v-else>
+                  <h3>音频检测</h3>
+                  <div class="swrow single">
+                    <label class="switch">
+                      <span>音频检测辅助验证（实验性）</span>
+                      <input
+                        type="checkbox"
+                        :checked="settings.lyric.audioProbe"
+                        @change="toggleAudioProbe(($event.target as HTMLInputElement).checked)"
+                      />
+                      <i></i>
+                    </label>
+                  </div>
+                  <p class="hint">
+                    默认关闭。开启后读取当前播放器音频会话的输出电平，用来判断播放器是否真的在出声：缓冲、断网无声时更快冻结歌词进度，播放器只是不刷新进度但仍在出声时则继续跟随。探测不到（静音、独占模式等）会自动退回普通逻辑。
+                  </p>
                   </template>
                   </template>
                   <template v-else>

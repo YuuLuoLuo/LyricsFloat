@@ -50,6 +50,17 @@ let loadedPrefer = ''
 let loadedPick = ''
 /** 上一次取词用的「手动匹配关键词」（空串 = 自动匹配），改了它也要重取 */
 let loadedQuery = ''
+/** 失败重试：下次允许重新取词的时刻（epoch ms），0 = 不重试 */
+let retryAt = 0
+/** 连续失败次数（决定退避时长） */
+let failCount = 0
+/** 本窗口是否有一次取词正在路上（避免同一请求每拍重发） */
+let fetching = false
+
+/** 失败退避：2s → 4s → 8s → 16s → 30s 封顶（断网恢复后最多 30 秒内自动重搜） */
+function nextRetryDelay(): number {
+  return Math.min(30_000, 2000 * 2 ** Math.min(Math.max(failCount - 1, 0), 4))
+}
 
 /**
  * 当前启用的词源（按优先级）。
@@ -159,7 +170,16 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   const prefer = sourceSig()
   const { pick, query, qsig } = activeChoice(np)
   // 词源顺序/启停变了、改了候选、或换了匹配关键词，同一首歌也要重新取一次
-  if (sameTrack && prefer === loadedPrefer && pick === loadedPick && qsig === loadedQuery) return
+  const sameReq = sameTrack && prefer === loadedPrefer && pick === loadedPick && qsig === loadedQuery
+  const retryDue = retryAt > 0 && Date.now() >= retryAt
+  // 同一请求正在路上就别重复发；失败后未到重试时间也先等着
+  if (sameReq && fetching) return
+  if (sameReq && !retryDue) return
+  // 换了请求（换歌/换源/换候选/改关键词）：重试计数归零
+  if (!sameReq) {
+    failCount = 0
+    retryAt = 0
+  }
   /**
    * 只是换了词源：不重置封面、不置 loading。
    *
@@ -183,6 +203,7 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   // 换歌时上一条命令的乐观值作废，交给新歌自己的采样
   assumed = null
   const token = ++loadToken
+  fetching = true
 
   runtime.trackTitle = np.title
   runtime.trackArtist = np.artist
@@ -206,7 +227,14 @@ async function loadLyric(np: NowPlaying): Promise<void> {
       pick,
       query,
     )
-    if (token !== loadToken) return
+    if (token !== loadToken) {
+      // 结果回来时已有更新的一次请求（或已停止播放）：丢弃是正常并发，但留一行便于排查
+      void logLine(
+        'WARN',
+        `歌词结果已到达但请求已被更新，丢弃：${np.title} - ${np.artist}（${payload ? payload.source : '空'}）`,
+      )
+      return
+    }
 
     if (!payload) {
       // 同一首歌换源失败时不要把已经在放的歌词清掉 ——
@@ -222,9 +250,13 @@ async function loadLyric(np: NowPlaying): Promise<void> {
       runtime.notice = specs.length
         ? `没有找到《${np.title}》的歌词`
         : '所有歌词源都已停用'
+      // 失败不能当"已经取过"：安排退避重试，联网恢复后自动重搜
+      failCount++
+      const delay = nextRetryDelay()
+      retryAt = Date.now() + delay
       void logLine(
         'WARN',
-        `歌词为空：${np.title} - ${np.artist}（词源：${specs.map((s) => s.id).join(' → ') || '无'}）`,
+        `歌词为空：${np.title} - ${np.artist}（词源：${specs.map((s) => s.id).join(' → ') || '无'}，${Math.round(delay / 1000)} 秒后重试）`,
       )
       return
     }
@@ -234,13 +266,27 @@ async function loadLyric(np: NowPlaying): Promise<void> {
     runtime.source = payload.source
     runtime.sourceId = payload.source_id || ''
     runtime.notice = runtime.doc ? '' : '歌词内容为空'
+    failCount = 0
+    retryAt = 0
     void logLine(
       'INFO',
       `歌词已装载：${np.title}（${payload.source}，${runtime.doc?.lines.length ?? 0} 行）`,
     )
+  } catch (err) {
+    // 请求异常 / 歌词解析异常：不吞掉，记下来并按退避重试
+    if (token === loadToken) {
+      failCount++
+      const delay = nextRetryDelay()
+      retryAt = Date.now() + delay
+      void logLine(
+        'WARN',
+        `歌词装载异常：${np.title} - ${np.artist} → ${String(err)}（${Math.round(delay / 1000)} 秒后重试）`,
+      )
+    }
   } finally {
     // 只有"最新那次"才能解锁：旧的请求结束不该把新搜索的锁打开
     if (token === loadToken) {
+      fetching = false
       runtime.loading = false
       endSearch()
     }
@@ -371,7 +417,8 @@ function diagSync(posMs: number, rawMs: number, playing: boolean, np: NowPlaying
   const now = performance.now()
   const shown = clock.read()
   const diff = shown - posMs
-  const gap = diagAt ? Math.round(now - diagAt) : 0
+  // 首次调用 diagAt=0：不能算成“距上次 0ms”否则永远早退不记录（旧 bug）
+  const gap = diagAt ? Math.round(now - diagAt) : 999_999
   // 偏差大时立刻记，但最多每秒一行：持续偏着的时候不该把日志刷爆
   const force = Math.abs(diff) > 250 && gap >= 1000
   if (!force && gap < 8000) return
@@ -655,6 +702,10 @@ export async function initPlayer(): Promise<() => void> {
       loadedPrefer = ''
       loadedPick = ''
       loadedQuery = ''
+      retryAt = 0
+      failCount = 0
+      fetching = false
+      loadToken++
       raw = null
       lastRawMs = Number.NaN
       lastAdvanceAt = 0
@@ -706,11 +757,14 @@ function handleTick(np: NowPlaying): void {
   if (newTrack) runtime.loading = true
   applyTick(np, newTrack)
   const c = activeChoice(np)
+  // 失败后到点自动重试（联网恢复 / 源临时限流恢复了不用手动再点一次）
+  const wantRetry = retryAt > 0 && !fetching && Date.now() >= retryAt
   if (
     `${np.title}\u0001${np.artist}` !== currentKey ||
     sourceSig() !== loadedPrefer ||
     c.pick !== loadedPick ||
-    c.qsig !== loadedQuery
+    c.qsig !== loadedQuery ||
+    wantRetry
   ) {
     void loadLyric(np)
   }

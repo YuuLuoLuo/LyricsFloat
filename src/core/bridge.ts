@@ -533,6 +533,11 @@ export async function setPlayerPin(pin: boolean): Promise<void> {
   await call('set_player_pin', { pin })
 }
 
+/** 实验性：音频检测辅助验证（读目标播放器音频会话电平，帮助判断缓冲/卡顿） */
+export async function setAudioProbe(on: boolean): Promise<void> {
+  await call('set_audio_probe', { on })
+}
+
 /** 无播放时关闭词板：true = 把词板窗口整个藏起来 */
 export async function setBoardParked(parked: boolean): Promise<void> {
   await call('set_board_parked', { parked })

@@ -157,6 +157,7 @@ pub fn run() {
             tray_lyrics::tray_playing,
             tray_lyrics::tray_line,
             player::set_player_pin,
+            player::set_audio_probe,
             fonts::list_fonts,
             settings_io::settings_path_cmd,
             settings_io::settings_load,

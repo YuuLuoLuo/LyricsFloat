@@ -352,7 +352,7 @@ fn fetch_sync(
             .lock()
             .ok()
             .and_then(|g| g.as_ref().cloned())
-            .filter(|(t, s, q, _, _)| *t == track && *s == sig && *q == qkey)
+            .filter(|(t, s, q, c, _)| *t == track && *s == sig && *q == qkey && !c.is_empty())
     };
 
     if let Some(hit) = read_cache(&key) {
@@ -479,6 +479,9 @@ fn fetch_sync(
                             }
                         }
                         let (cands, handles) = got;
+                        if cands.is_empty() {
+                            return;
+                        }
                         let chosen = cands.iter().position(|c| {
                             c.source_id == want.0 && c.title == want.1 && c.artist == want.2
                         });
@@ -520,14 +523,18 @@ fn fetch_sync(
         None => {
             let got = collect(&q_title, &q_artist, duration, sources);
             // 留一份给"点候选"用。句柄里只有元数据和 lrc.cx 那一份文本，不大。
-            if let Ok(mut g) = LAST_SEARCH.lock() {
-                *g = Some((
-                    track.clone(),
-                    sig.clone(),
-                    qkey.clone(),
-                    got.0.clone(),
-                    got.1.clone(),
-                ));
+            // **空结果不存**：断网时搜出 0 条也会写进来，之后联网了点候选会一直
+            // "复用上次搜索结果（0 条候选）"，歌词永远装不上。
+            if !got.0.is_empty() {
+                if let Ok(mut g) = LAST_SEARCH.lock() {
+                    *g = Some((
+                        track.clone(),
+                        sig.clone(),
+                        qkey.clone(),
+                        got.0.clone(),
+                        got.1.clone(),
+                    ));
+                }
             }
             got
         }
@@ -559,7 +566,10 @@ fn fetch_sync(
     }
 
     publish_candidates(title, artist, &sig, &cands, None, started);
-    pick_best(&q_title, &q_artist, sources, &key, t0, started, cands, handles)
+    // 候选板/清单的曲目身份必须用**原始**标题歌手（与播放器 current_track 一致），
+    // 不能用清洗后的搜索词：否则 board.track 对不上 current，设置页会一直停在
+    // "正在换成这首歌的搜索结果…"。
+    pick_best(title, artist, sources, &key, t0, started, cands, handles)
 }
 
 /// 按词源优先级挑首选：从上往下找第一个"歌名对得上"的源，取它分数最高的那条。

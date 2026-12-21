@@ -39,6 +39,19 @@ static MGR_BUILDS: AtomicU32 = AtomicU32::new(0);
 /// 每拍重试等于把泄漏原路搬回来，所以失败后隔一会儿再试。
 static MGR_RETRY_AT: AtomicU64 = AtomicU64::new(0);
 
+/// 实验性「音频检测辅助验证」开关（设置页手动开启，默认关闭）。
+/// 开启后只在进度过期滑行时读目标播放器的音频会话电平，用来更早判定缓冲/出声。
+static AUDIO_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+pub fn set_audio_probe(on: bool) {
+    AUDIO_PROBE.store(on, Ordering::Relaxed);
+    crate::logbuf::info(&format!(
+        "音频检测辅助验证 → {}",
+        if on { "开" } else { "关" }
+    ));
+}
+
 /// 用户指定的播放器（SMTC 的 AUMID）。None = 自动挑选。
 ///
 /// 前端把设置里的选择推过来，播放线程每拍都读它 —— 换了播放器不用重启线程。
@@ -180,12 +193,17 @@ struct SyncState {
     track: String,
     /// 上一次同步诊断的 kind（变化时强制记日志）
     last_diag_kind: Option<String>,
+    /// 目标播放器连续静音了多久（秒，仅音频检测开启时有意义）
+    audio_silent_for: f64,
 }
 
 const FRESH_SECS: f64 = 2.5;
 const SEEK_JUMP: f64 = 1.5;
-/// 滑行超过这么久且 raw 没变化 → 冻结（防缓冲/断网时歌词一直往前跑）
-const COAST_FREEZE_SECS: f64 = 25.0;
+/// 滑行超过这么久且 raw 没变化 → 冻结（防缓冲/断网时歌词一直往前跑）。
+/// 音频检测开启且检测到目标播放器在出声时不受此限；检不到/关闭时按这个兜底。
+const COAST_FREEZE_SECS: f64 = 12.0;
+/// 音频检测判定目标播放器连续静音这么久 → 立即冻结（缓冲/断网）
+const AUDIO_SILENT_FREEZE: f64 = 1.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -215,6 +233,7 @@ struct Est {
     estimated: bool,
     kind: Kind,
     seeked: bool,
+    audio: Option<bool>,
 }
 
 /// 换曲时重置同步状态（曲目身份变了才重置）
@@ -226,7 +245,15 @@ fn switch_track(st: &mut SyncState, key: &str) {
 }
 
 /// 单拍估算（纯状态机，不依赖 WinRT，便于单测）。
-fn estimate(st: &mut SyncState, raw: f64, age: f64, end: f64, playing: bool, now: std::time::Instant) -> Est {
+fn estimate(
+    st: &mut SyncState,
+    raw: f64,
+    age: f64,
+    end: f64,
+    playing: bool,
+    now: std::time::Instant,
+    audio: Option<bool>,
+) -> Est {
     let dt = st
         .last_at
         .map(|t| now.duration_since(t).as_secs_f64().clamp(0.0, 5.0))
@@ -281,6 +308,7 @@ fn estimate(st: &mut SyncState, raw: f64, age: f64, end: f64, playing: bool, now
         // 暂停期间锚点钉在冻结位置：恢复播放时不能把暂停时长算进滑行
         st.anchor_pos = Some(pos);
         st.anchor_at = Some(now);
+        st.audio_silent_for = 0.0;
     } else if fresh_age {
         // 新鲜：直接信任 raw + age
         pos = clamp(if seeked { raw } else { raw + age });
@@ -294,6 +322,7 @@ fn estimate(st: &mut SyncState, raw: f64, age: f64, end: f64, playing: bool, now
         st.fresh_seen = true;
         st.stale_for = 0.0;
         st.stale_frozen = false;
+        st.audio_silent_for = 0.0;
         st.anchor_pos = Some(pos);
         st.anchor_at = Some(now);
     } else {
@@ -304,15 +333,34 @@ fn estimate(st: &mut SyncState, raw: f64, age: f64, end: f64, playing: bool, now
             .unwrap_or(0.0);
         let smooth = st.fresh_seen && (age - st.last_age - dt).abs() <= 1.0 && age >= st.last_age;
         let next_stale = st.stale_for + dt;
+        if let Some(a) = audio {
+            if a {
+                st.audio_silent_for = 0.0;
+            } else {
+                st.audio_silent_for += dt;
+            }
+        }
+        let audible = audio == Some(true);
+        // 音频检测明确静音一段时间 → 立即冻结；检测不到/关闭时按滑行上限兜底
+        let want_freeze = (audio == Some(false) && st.audio_silent_for >= AUDIO_SILENT_FREEZE)
+            || (!audible && next_stale >= COAST_FREEZE_SECS);
         if st.stale_frozen && !raw_changed {
-            // 冻结中，等 fresh 或 raw 变化
-            pos = clamp(st.last_pos);
-            kind = Kind::Frozen;
+            if audible {
+                // 冻住期间音频重新出声了：从冻结位置恢复滑行
+                pos = clamp(st.last_pos + dt);
+                kind = Kind::Coasting;
+                st.stale_frozen = false;
+                st.anchor_pos = Some(pos);
+                st.anchor_at = Some(now);
+            } else {
+                pos = clamp(st.last_pos);
+                kind = Kind::Frozen;
+            }
             fresh = false;
             stale = true;
             st.stale_for = next_stale;
         } else if st.fresh_seen && smooth {
-            if next_stale >= COAST_FREEZE_SECS {
+            if want_freeze {
                 pos = clamp(st.last_pos);
                 kind = Kind::Frozen;
                 st.stale_frozen = true;
@@ -341,7 +389,7 @@ fn estimate(st: &mut SyncState, raw: f64, age: f64, end: f64, playing: bool, now
                 st.anchor_pos = Some(clamp(raw));
                 st.anchor_at = Some(now);
             }
-            if next_stale >= COAST_FREEZE_SECS {
+            if want_freeze {
                 pos = clamp(st.last_pos);
                 kind = Kind::Frozen;
                 st.stale_frozen = true;
@@ -373,6 +421,7 @@ fn estimate(st: &mut SyncState, raw: f64, age: f64, end: f64, playing: bool, now
         estimated,
         kind,
         seeked,
+        audio,
     }
 }
 
@@ -940,18 +989,158 @@ fn diag_sync(e: &Est, playing: bool, last_kind: &mut Option<String>) {
     *last_kind = Some(kind_s.clone());
 
     let n = TICK_NO.fetch_add(1, Ordering::Relaxed) + 1;
+    let audio_s = match e.audio {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "-",
+    };
     crate::logbuf::info(&format!(
-        "同步#{n} pos={:.3}s raw={:.3}s age={:.3}s kind={} stale={} est={} gap={gap_ms}ms play={} fresh={} seek={}",
+        "同步#{n} pos={:.3}s raw={:.3}s age={:.3}s kind={} stale={} est={} audio={} gap={gap_ms}ms play={} fresh={} seek={}",
         e.pos,
         e.raw,
         e.age,
         kind_s,
         e.stale as u8,
         e.estimated as u8,
+        audio_s,
         playing as u8,
         e.fresh as u8,
         e.seeked as u8
     ));
+}
+
+/// 从 SMTC 的 AUMID 取可执行文件名（桌面播放器形如 `CloudMusic.exe`）。
+/// UWP 包标识拿不到进程名，直接放弃检测（返回 None，按无音频检测兜底）。
+fn target_exe_of(aumid: &str) -> Option<String> {
+    let n = aumid.trim();
+    if !n.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    let base = n.rsplit(['\\', '/']).next().unwrap_or(n);
+    Some(base.to_ascii_lowercase())
+}
+
+/// 目标播放器进程及其子进程（有些播放器音频放在渲染/子进程里）。
+#[cfg(windows)]
+fn process_tree(target_exe: &str) -> Option<std::collections::HashSet<u32>> {
+    use std::collections::HashSet;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut list: Vec<(u32, u32, String)> = Vec::new();
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase();
+            list.push((e.th32ProcessID, e.th32ParentProcessID, name));
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        let mut set: HashSet<u32> = HashSet::new();
+        for (pid, _, name) in &list {
+            if name == target_exe {
+                set.insert(*pid);
+            }
+        }
+        if set.is_empty() {
+            return None;
+        }
+        loop {
+            let mut added = false;
+            for (pid, ppid, _) in &list {
+                if set.contains(ppid) && !set.contains(pid) {
+                    set.insert(*pid);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        Some(set)
+    }
+}
+
+/// 方案 A：读目标播放器的音频会话电平。
+///
+/// 返回 `Some(true)` 正在出声、`Some(false)` 会话存在但静音/无电平，
+/// `None` 探测失败或无法判断（播放器静音、独占模式、找不到会话、UWP 等），
+/// 调用方按原有滑行上限兜底。
+#[cfg(windows)]
+fn probe_audio(aumid: &str) -> Option<bool> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    let target = target_exe_of(aumid)?;
+    let pids = process_tree(&target)?;
+    unsafe {
+        let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = enumr.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let sessions = mgr.GetSessionEnumerator().ok()?;
+        let count = sessions.GetCount().ok()?;
+        let mut any_matched = false;
+        let mut any_unmuted = false;
+        for i in 0..count {
+            let Ok(ctrl) = sessions.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(pid) = ctrl2.GetProcessId() else { continue };
+            if !pids.contains(&pid) {
+                continue;
+            }
+            any_matched = true;
+            // 用户把这一路静音/拉到 0：电平也是 0，不能当卡顿证据
+            let muted = ctrl
+                .cast::<ISimpleAudioVolume>()
+                .ok()
+                .map(|v| {
+                    let m = v.GetMute().map(|b| b.0 != 0).unwrap_or(false);
+                    let vol = v.GetMasterVolume().unwrap_or(1.0);
+                    m || vol <= 0.001
+                })
+                .unwrap_or(false);
+            if muted {
+                continue;
+            }
+            any_unmuted = true;
+            if let Ok(state) = ctrl.GetState() {
+                if state != AudioSessionStateActive {
+                    continue;
+                }
+            }
+            if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
+                if let Ok(peak) = meter.GetPeakValue() {
+                    if peak > 1e-4 {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        if !any_matched {
+            return None;
+        }
+        if !any_unmuted {
+            return None;
+        }
+        Some(false)
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_audio(_aumid: &str) -> Option<bool> {
+    None
 }
 
 #[cfg(windows)]
@@ -1047,7 +1236,13 @@ fn read_snapshot(st: &mut SyncState) -> Option<NowPlaying> {
             .map(|dt| now_unix() - (dt.UniversalTime as f64 / 1e7 - EPOCH_DIFF_SECS))
             .unwrap_or(0.0);
         let age = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 };
-        let e = estimate(st, raw, age, end, playing, std::time::Instant::now());
+        // 音频检测只在「开启 + 正在播 + 数据已过期」时才查，平时零开销
+        let audio = if AUDIO_PROBE.load(Ordering::Relaxed) && playing && age > FRESH_SECS {
+            probe_audio(&aumid)
+        } else {
+            None
+        };
+        let e = estimate(st, raw, age, end, playing, std::time::Instant::now(), audio);
         if crate::about::LOG_BUILD {
             diag_sync(&e, playing, &mut st.last_diag_kind);
         }
@@ -1095,17 +1290,19 @@ mod tests {
     struct Rig {
         st: SyncState,
         t: Instant,
+        audio: Option<bool>,
     }
     impl Rig {
         fn new() -> Self {
             Rig {
                 st: SyncState::default(),
                 t: Instant::now(),
+                audio: None,
             }
         }
         fn step(&mut self, raw: f64, age: f64, playing: bool) -> (f64, Kind, bool, bool, bool) {
             self.t += Duration::from_millis(250);
-            let e = estimate(&mut self.st, raw, age, 300.0, playing, self.t);
+            let e = estimate(&mut self.st, raw, age, 300.0, playing, self.t, self.audio);
             (e.pos, e.kind, e.fresh, e.stale, e.seeked)
         }
     }
@@ -1113,12 +1310,13 @@ mod tests {
     #[test]
     fn age_crosses_15_without_backjump() {
         let mut r = Rig::new();
-        let mut last = 0.0;
         // 新鲜起步
         let (p, k, f, st, _) = r.step(0.021, 0.1, true);
         assert!((p - 0.121).abs() < 0.01 && f && !st && k == Kind::Extrapolated);
-        last = p;
-        // timeline 不再刷新，age 每拍 +0.25 直到越过 15 秒
+        let mut last = p;
+        // timeline 不再刷新，age 每拍 +0.25 直到越过 15 秒。
+        // 启用音频检测且目标播放器持续出声：只滑行、不冻结
+        r.audio = Some(true);
         let mut age = 2.5;
         let mut saw_coast = false;
         for _ in 0..90 {
@@ -1145,7 +1343,7 @@ mod tests {
         let mut froze = false;
         for i in 1..=120 {
             let age = 74.0 + i as f64 * 0.25;
-            let (p, k, _, st, _) = r.step(0.028, age, true);
+            let (p, k, _, _st, _) = r.step(0.028, age, true);
             assert!(p + 0.001 >= last);
             if k == Kind::Frozen {
                 froze = true;
@@ -1163,13 +1361,13 @@ mod tests {
     fn fresh_recovery_calibrates_without_backjump() {
         let mut r = Rig::new();
         r.step(0.021, 0.02, true);
-        let mut last = 0.0;
-        for i in 1..=100 {
+        r.audio = Some(true);
+        let last = (1..=100).fold(0.0, |_, i| {
             let age = 0.02 + i as f64 * 0.25;
-            let (p, _, _, _, _) = r.step(0.021, age, true);
-            last = p;
-        }
+            r.step(0.021, age, true).0
+        });
         assert!(last > 20.0);
+        r.audio = None;
         // 播放器终于刷新 timeline，真实位置已经追上滑行
         let raw = last + 0.5;
         let (p, _, f, st, _) = r.step(raw, 0.02, true);
@@ -1225,6 +1423,61 @@ mod tests {
         // 恢复播放：timeline 仍旧（raw 20、age 更大），位置不能把暂停时长算进去、也不能弹回 20
         let (p3, _, _, _, _) = r.step(20.0, 40.5, true);
         assert!((p3 - frozen_pos).abs() < 1.0, "p3={p3} frozen={frozen_pos}");
+    }
+
+    #[test]
+    fn audio_silent_freezes_early() {
+        let mut r = Rig::new();
+        r.step(0.0, 0.1, true);
+        r.step(0.0, 2.4, true);
+        r.audio = Some(false);
+        let mut froze_at = None;
+        for i in 1..=12 {
+            let age = 2.4 + i as f64 * 0.25;
+            let (_, k, _, _, _) = r.step(0.0, age, true);
+            if k == Kind::Frozen && froze_at.is_none() {
+                froze_at = Some(i as f64 * 0.25);
+            }
+        }
+        let t = froze_at.expect("音频静音应触发冻结");
+        assert!(t <= 1.75, "过期后应在约 1.5 秒内冻结，实际 {t}s");
+    }
+
+    #[test]
+    fn audio_active_holds_coasting_and_resumes() {
+        let mut r = Rig::new();
+        r.step(5.0, 0.1, true);
+        r.step(5.0, 2.4, true);
+        r.audio = Some(true);
+        let mut last = f64::NEG_INFINITY;
+        let mut base_age = 2.4;
+        for i in 1..=160 {
+            base_age += 0.25;
+            let (p, k, _, st, _) = r.step(5.0, base_age, true);
+            assert!(st);
+            assert!(p + 0.001 >= last, "有声滑行不应倒退");
+            if k == Kind::Frozen {
+                panic!("有声时不应冻结（i={i}）");
+            }
+            last = p;
+        }
+        assert!(last > 40.0);
+        // 转静音：约 1.5 秒后冻结
+        r.audio = Some(false);
+        let mut frozen = false;
+        for _ in 1..=12 {
+            base_age += 0.25;
+            let (_, k, _, _, _) = r.step(5.0, base_age, true);
+            if k == Kind::Frozen {
+                frozen = true;
+            }
+        }
+        assert!(frozen, "转静音后应冻结");
+        // 再次出声：从冻结位置恢复滑行
+        r.audio = Some(true);
+        base_age += 0.25;
+        let (_, k, _, _, _) = r.step(5.0, base_age, true);
+        assert_eq!(k, Kind::Coasting);
     }
 
     #[test]

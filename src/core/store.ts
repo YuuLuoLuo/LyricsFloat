@@ -289,6 +289,11 @@ export interface AppSettings {
     /** 锁定已选择的播放器：它退出后不退回自动，读不到就当没有播放 */
     pinPlayer: boolean
     /**
+     * 实验性：音频检测辅助验证（默认关闭）。
+     * 读取当前播放器音频会话的输出电平，区分"播放器只是没刷新进度"和"缓冲/没出声"。
+     */
+    audioProbe: boolean
+    /**
      * 词源列表。数组顺序 = 优先级（上面优先），`enabled` 决定这次搜不搜。
      * 启用的源全搜，但**优先级优先**：从上往下第一个能对上这首歌的源说了算，
      * 它取不出歌词才顺延；全都不够格时才按分数兜底。
@@ -501,6 +506,7 @@ export const DEFAULTS: AppSettings = {
     offsetMs: 0,
     player: '',
     pinPlayer: false,
+    audioProbe: false,
     sources: BUILTIN_SOURCES.map((s) => ({ ...s })),
     picks: {},
     matches: {},
@@ -788,6 +794,7 @@ function tame(s: AppSettings): AppSettings {
     matches[k] = { title, artist, pick }
   }
   s.lyric.cacheLimit = Math.max(0, Math.min(9999, Math.round(Number(s.lyric.cacheLimit) || 0)))
+  s.lyric.audioProbe = !!s.lyric.audioProbe
 
   // 任务栏歌词：数值夹紧，枚举不认识就回默认
   const tr = s.tray
