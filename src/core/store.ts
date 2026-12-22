@@ -173,6 +173,11 @@ export interface AppSettings {
      * center = 当前播放行；top / bottom = 词板上下边缘
      */
     wavePos: 'bar' | 'top' | 'center' | 'bottom'
+    /**
+     * 歌词隐藏时（无歌词 / 暂停自动隐藏）的可视化位置。
+     * same = 沿用上面的「位置」不变。
+     */
+    wavePosHidden: 'top' | 'center' | 'bottom' | 'bar' | 'same'
     /** -80~80 px，叠在基线位置上 */
     waveOffset: number
     /** 柱子往哪边跳 */
@@ -219,8 +224,19 @@ export interface AppSettings {
     hideOnPause: boolean
     /** 暂停多久后隐藏（秒）。用户手填，10~3600 之间收敛 */
     pauseDelaySec: number
-    /** 自动隐藏时把信息栏和控件一起藏掉；关着就只藏歌词 */
-    hideMediaOnPause: boolean
+    /** 暂停自动隐藏时，除了歌词之外还要一起隐藏哪些项 */
+    hideOnPauseParts: {
+      /** 封面 */
+      cover: boolean
+      /** 歌名歌手 */
+      meta: boolean
+      /** 媒体控件 */
+      media: boolean
+      /** 进度条 */
+      progress: boolean
+      /** 音频可视化 */
+      viz: boolean
+    }
   }
   /** 歌词信息：词板上的曲名与封面 */
   info: {
@@ -496,6 +512,7 @@ export const DEFAULTS: AppSettings = {
   viz: {
     on: false,
     wavePos: 'bar',
+    wavePosHidden: 'same',
     waveOffset: 0,
     waveDir: 'up',
     waveWidth: 100,
@@ -519,7 +536,7 @@ export const DEFAULTS: AppSettings = {
     hideWhenIdle: false,
     hideOnPause: false,
     pauseDelaySec: 60,
-    hideMediaOnPause: false,
+    hideOnPauseParts: { cover: false, meta: false, media: false, progress: false, viz: false },
   },
   info: {
     show: false,
@@ -734,11 +751,27 @@ function migrateSources(raw: Record<string, unknown>): void {
   delete ly.source
 }
 
+/**
+ * 旧版「同时隐藏歌词信息与控件」是一个开关（hideMediaOnPause）：
+ * 开 = 封面/歌名歌手/媒体控件/进度条/音频可视化全藏，关 = 都不藏。
+ * 拆成五项自选后按原语义映射过去。
+ */
+function migratePauseHide(raw: Record<string, unknown>): void {
+  const b = raw.behavior as Record<string, unknown> | undefined
+  if (!b) return
+  if (typeof b.hideMediaOnPause === 'boolean' && b.hideOnPauseParts === undefined) {
+    const all = b.hideMediaOnPause
+    b.hideOnPauseParts = { cover: all, meta: all, media: all, progress: all, viz: all }
+  }
+  delete b.hideMediaOnPause
+}
+
 function adopt(raw: unknown): AppSettings {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   const migrated = migrate(obj)
   fixInfo(migrated)
   migrateSources(migrated)
+  migratePauseHide(migrated)
   return tame(prune(DEFAULTS, migrated) as AppSettings)
 }
 
@@ -814,6 +847,16 @@ function tame(s: AppSettings): AppSettings {
   s.game.marked = marked
   s.game.opacity = Math.min(255, Math.max(1, Math.round(s.game.opacity || 200)))
 
+  // 暂停隐藏的可选项：只认五个布尔键，导入的怪值一律当 false
+  {
+    const hp = s.behavior.hideOnPauseParts
+    hp.cover = hp.cover === true
+    hp.meta = hp.meta === true
+    hp.media = hp.media === true
+    hp.progress = hp.progress === true
+    hp.viz = hp.viz === true
+  }
+
   // 音频可视化：数值夹到合法区间，枚举不认识就回默认（导入的 json 可能是手写的）
   const v = s.viz
   v.waveOffset = Math.min(160, Math.max(-160, Math.round(Number(v.waveOffset) || 0)))
@@ -828,6 +871,9 @@ function tame(s: AppSettings): AppSettings {
   v.waveScroll = Math.min(100, Math.max(0, Math.round(Number(v.waveScroll ?? 40))))
   v.coverTint = Math.min(100, Math.max(-100, Math.round(Number(v.coverTint ?? -35))))
   if (!['bar', 'top', 'center', 'bottom'].includes(v.wavePos)) v.wavePos = 'bar'
+  if (!['top', 'center', 'bottom', 'bar', 'same'].includes(v.wavePosHidden)) {
+    v.wavePosHidden = 'same'
+  }
   if (!['up', 'down', 'both'].includes(v.waveDir)) v.waveDir = 'up'
   if (v.smooth !== 'follow') v.smooth = 'soft'
   if (typeof v.waveColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(v.waveColor)) {

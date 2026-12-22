@@ -569,9 +569,12 @@ export interface CustomTestResult {
 }
 
 /** 导出自定义词源：弹「另存为」写出 json，返回路径；取消返回空串 */
-export async function exportCustomSources(json: string): Promise<string> {
+export async function exportCustomSources(
+  json: string,
+  file = 'LyricsFloat自定义词源.json',
+): Promise<string> {
   if (!isTauri) return ''
-  return (await call<string>('custom_sources_export', { json })) ?? ''
+  return (await call<string>('custom_sources_export', { json, file })) ?? ''
 }
 
 /** 选一个自定义词源 json 文件（系统打开对话框），返回路径 */

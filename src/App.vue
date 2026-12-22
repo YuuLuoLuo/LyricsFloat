@@ -374,8 +374,15 @@ onMounted(async () => {
     // 只处理 true 的话，一旦上次是"异常退出 + Rust 默认值"，词板和图标就对不上
     await setLocked(settings.behavior.locked, true)
     await restorePosition()
-    await showSelf()
-    // 启动时就该按当前状态决定要不要藏（比如开机自启时根本没有播放器）
+    // 启动时先按「无播放时关闭词板」的现有判定决定一开始显不显示：
+    // 判定为隐藏（没开播放器/没有曲目、或总开关关着）就直接保持停放，
+    // 不再先弹出来等 900ms 再消失。之后有曲目时由下面的 watch(syncPark) 放出来。
+    if (parkWant()) {
+      parked = true
+      if (isTauri) await setBoardParked(true)
+    } else {
+      await showSelf()
+    }
     syncPark()
 
     // 跨窗口同步：storage 事件即时，轮询兜住极端情况

@@ -737,11 +737,11 @@ export async function initPlayer(): Promise<() => void> {
     },
   })
 
-  // 事件只推变化：窗口刚起来时先拉一次快照，别等下一次换歌
-  void getNowPlaying().then((np) => {
-    if (!np) return
-    handleTick(np)
-  })
+  // 事件只推变化：窗口刚起来时先拉一次快照，别等下一次换歌。
+  // 这里要 await：启动流程紧接着就要按「现在有没有曲目」决定词板显不显示，
+  // 等异步回调的话 trackTitle 还是空的，会先弹出来再藏（启动闪一下）。
+  const np = await getNowPlaying()
+  if (np) handleTick(np)
 
   return off
 }

@@ -132,6 +132,21 @@ const TABS = [
 
 const tab = ref<(typeof TABS)[number]['id']>('general')
 
+/**
+ * 换页首帧禁止子元素做 CSS 过渡：任务栏歌词页有几处 v-model 开关，
+ * 挂载后才写入 checked，会从"关"滑到"开"播一遍动画（其它页用 :checked 没这问题）。
+ * 首帧结束（两帧 rAF）后放开，正常操作开关的动画不受影响。
+ */
+const pgReady = ref(false)
+function armPgReady(): void {
+  requestAnimationFrame(() => requestAnimationFrame(() => (pgReady.value = true)))
+}
+watch(tab, () => {
+  pgReady.value = false
+  armPgReady()
+})
+onMounted(armPgReady)
+
 /** 换页时整块内容被替换，滚动位置要跟着归零，否则新页直接从半中间开始 */
 const scrollEl = ref<HTMLElement | null>(null)
 
@@ -1290,13 +1305,9 @@ function openCustomDoc(): void {
   else window.open(CUSTOM_DOC_URL, '_blank')
 }
 
-/** 导出全部自定义词源成一个 json 文件，方便发给别人导入 */
-async function exportCustom(): Promise<void> {
-  const list = customSources.value
-  if (!list.length) {
-    say('还没有可导出的自定义词源')
-    return
-  }
+/** 导出单个自定义词源成一个 json 文件，方便单独分享（导入时仍直接识别） */
+async function exportCustomOne(s: LyricSource): Promise<void> {
+  if (!s.custom) return
   if (!isTauri) {
     say('浏览器预览里不能导出文件')
     return
@@ -1305,10 +1316,11 @@ async function exportCustom(): Promise<void> {
     schema: 'lyricsfloat.custom-sources',
     version: 1,
     exportedAt: new Date().toISOString(),
-    sources: list.map((s) => ({ name: s.name, custom: s.custom })),
+    sources: [{ name: s.name, custom: s.custom }],
   }
-  const p = await exportCustomSources(JSON.stringify(payload, null, 2))
-  if (p) say(`已导出到 ${p}`)
+  const safe = s.name.replace(/[\\/:*?"<>|]/g, ' ').trim() || '自定义词源'
+  const p = await exportCustomSources(JSON.stringify(payload, null, 2), `LyricsFloat词源-${safe}.json`)
+  if (p) say(`已导出「${s.name}」到 ${p}`)
 }
 
 /** 从 json 文件导入自定义词源：合并进现有列表，完全相同的跳过，不覆盖已有条目 */
@@ -2244,7 +2256,7 @@ onBeforeUnmount(() => {
         <div ref="scrollEl" class="scroll">
           <!-- 一级页签跟二级页签用同一套过渡：换页是淡出淡入 + 轻微位移 -->
           <transition name="lk" mode="out-in" @before-enter="onPaneEnter">
-            <div :key="tab" class="pgpane">
+            <div :key="tab" class="pgpane" :class="{ 'pg-ready': pgReady }">
             <!-- ---------------------------------------------------- 常规 -->
             <section v-show="tab === 'general'">
               <h3>启动</h3>
@@ -2599,7 +2611,7 @@ onBeforeUnmount(() => {
                       </p>
                     </ExpRow>
 
-                    <ExpRow v-model:open="expOpen.audio" title="音频检测辅助验证（实验性）">
+                    <ExpRow v-model:open="expOpen.audio" title="音频检测辅助验证">
                       <template #ctl>
                         <label class="switch exp-switch">
                           <input
@@ -2631,20 +2643,13 @@ onBeforeUnmount(() => {
                       <div class="custom-bar">
                         <button type="button" class="mini" @click="openCustomAdd">＋ 添加自定义词源</button>
                         <button type="button" class="mini" @click="importCustom">导入</button>
-                        <button
-                          type="button"
-                          class="mini"
-                          :disabled="!customSources.length"
-                          @click="exportCustom"
-                        >
-                          导出
-                        </button>
                         <button type="button" class="linkbtn" @click="openCustomDoc">填写说明（GitHub）↗</button>
                       </div>
                       <div v-if="customSources.length" class="custom-list">
                         <div v-for="s in customSources" :key="s.id" class="custom-row">
                           <span class="cname" :title="s.custom?.searchUrl || s.name">{{ s.name }}</span>
                           <span class="ckind">自定义</span>
+                          <button type="button" class="mini" @click="exportCustomOne(s)">导出</button>
                           <button type="button" class="mini" @click="openCustomEdit(s)">编辑</button>
                           <button type="button" class="rowdel" @click="removeSource(s.id)">删除</button>
                         </div>
@@ -2909,21 +2914,64 @@ onBeforeUnmount(() => {
                       <span class="val"></span>
                     </div>
                     <Collapse :show="settings.behavior.hideOnPause">
-                      <label class="switch">
-                        <span>同时隐藏歌词信息与控件</span>
-                        <input
-                          type="checkbox"
-                          :checked="settings.behavior.hideMediaOnPause"
-                          @change="
-                            settings.behavior.hideMediaOnPause = (
-                              $event.target as HTMLInputElement
-                            ).checked
-                          "
-                        />
-                        <i></i>
-                      </label>
+                      <div class="row">
+                        <span class="lbl">同时隐藏</span>
+                        <div class="grow partchips">
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.behavior.hideOnPauseParts.cover }"
+                            @click="
+                              settings.behavior.hideOnPauseParts.cover =
+                                !settings.behavior.hideOnPauseParts.cover
+                            "
+                          >
+                            封面
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.behavior.hideOnPauseParts.meta }"
+                            @click="
+                              settings.behavior.hideOnPauseParts.meta =
+                                !settings.behavior.hideOnPauseParts.meta
+                            "
+                          >
+                            歌名歌手
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.behavior.hideOnPauseParts.media }"
+                            @click="
+                              settings.behavior.hideOnPauseParts.media =
+                                !settings.behavior.hideOnPauseParts.media
+                            "
+                          >
+                            媒体控件
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.behavior.hideOnPauseParts.progress }"
+                            @click="
+                              settings.behavior.hideOnPauseParts.progress =
+                                !settings.behavior.hideOnPauseParts.progress
+                            "
+                          >
+                            进度条
+                          </button>
+                          <button
+                            class="chipbtn"
+                            :class="{ on: settings.behavior.hideOnPauseParts.viz }"
+                            @click="
+                              settings.behavior.hideOnPauseParts.viz =
+                                !settings.behavior.hideOnPauseParts.viz
+                            "
+                          >
+                            音频可视化
+                          </button>
+                        </div>
+                        <span class="val"></span>
+                      </div>
                       <p class="hint">
-                        暂停超过这个时间就先把歌词收起来。解锁时鼠标移到词板上会重新显示，锁定后要等重新播放。
+                        暂停超过这个时间就先把歌词收起来，点选的这些也一起隐藏（不选则保留）。解锁时鼠标移到词板上会重新显示，锁定后要等重新播放。
                       </p>
                     </Collapse>
 
@@ -3420,6 +3468,42 @@ onBeforeUnmount(() => {
                               @click="settings.viz.wavePos = 'bottom'"
                             >
                               下
+                            </button>
+                          </div>
+                          <span class="val"></span>
+                        </div>
+                        <div class="row">
+                          <span class="lbl">歌词隐藏时</span>
+                          <div class="seg grow hiddenpos">
+                            <button
+                              :class="{ on: settings.viz.wavePosHidden === 'top' }"
+                              @click="settings.viz.wavePosHidden = 'top'"
+                            >
+                              上
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.wavePosHidden === 'center' }"
+                              @click="settings.viz.wavePosHidden = 'center'"
+                            >
+                              居中
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.wavePosHidden === 'bottom' }"
+                              @click="settings.viz.wavePosHidden = 'bottom'"
+                            >
+                              下
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.wavePosHidden === 'bar' }"
+                              @click="settings.viz.wavePosHidden = 'bar'"
+                            >
+                              跟随进度条
+                            </button>
+                            <button
+                              :class="{ on: settings.viz.wavePosHidden === 'same' }"
+                              @click="settings.viz.wavePosHidden = 'same'"
+                            >
+                              原位置
                             </button>
                           </div>
                           <span class="val"></span>
@@ -5636,6 +5720,7 @@ section > h3:first-child {
 .seg button {
   flex: 1;
   height: 26px;
+  white-space: nowrap;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.045);
@@ -5665,6 +5750,12 @@ section > h3:first-child {
   background: transparent;
   border-color: transparent;
   color: #a6e3ff;
+}
+
+/* 五个选项的分段控件（音频可视化「歌词隐藏时」）：字稍微收一点，避免「跟随进度条」折行 */
+.seg.hiddenpos button {
+  padding: 0 2px;
+  font-size: 11px;
 }
 
 .paper-empty {
@@ -6045,6 +6136,13 @@ section > h3:first-child {
  * 留着不重绘，文字就出现一层错位的影子。只在真的要过渡时提升图层。 */
 .pgpane {
   will-change: auto;
+}
+
+/* 换页首帧禁用子元素过渡（见 script 里的 pgReady） */
+.pgpane:not(.pg-ready) *,
+.pgpane:not(.pg-ready) *::before,
+.pgpane:not(.pg-ready) *::after {
+  transition: none !important;
 }
 
 /* 预览条只在「词板样式」页，展开/收起时高度一起收放，内容不会被"顶"一下 */

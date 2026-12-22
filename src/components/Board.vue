@@ -537,8 +537,15 @@ function calcVizTop(): void {
     return r.top + r.height / 2 - cr.top
   }
 
+  // 歌词不可见时（无歌词 / 暂停自动隐藏收起歌词）可以换一个位置；
+  // 选了「原位置」（same）或歌词正常显示时，仍按原「位置」设置
+  const lyricsGone = pausedLyricsHidden.value || !stageDoc.value
+  const pos =
+    lyricsGone && settings.viz.wavePosHidden !== 'same'
+      ? settings.viz.wavePosHidden
+      : settings.viz.wavePos
   let y: number
-  switch (settings.viz.wavePos) {
+  switch (pos) {
     case 'top':
       y = 0
       break
@@ -585,7 +592,11 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
       locked: runtime.locked,
       'glass-always': glassAlways,
       'pause-hidden': pausedLyricsHidden,
-      'pause-hidden-all': pausedLyricsHidden && settings.behavior.hideMediaOnPause,
+      'pause-hide-cover': pausedLyricsHidden && settings.behavior.hideOnPauseParts.cover,
+      'pause-hide-meta': pausedLyricsHidden && settings.behavior.hideOnPauseParts.meta,
+      'pause-hide-media': pausedLyricsHidden && settings.behavior.hideOnPauseParts.media,
+      'pause-hide-progress': pausedLyricsHidden && settings.behavior.hideOnPauseParts.progress,
+      'pause-hide-viz': pausedLyricsHidden && settings.behavior.hideOnPauseParts.viz,
     }"
     @pointerdown="onPointerDown"
     @contextmenu="onContextMenu"
@@ -810,7 +821,8 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
   pointer-events: auto;
 }
 
-/* 暂停超时：只藏歌词，信息栏和控件看设置 */
+/* 暂停超时：歌词必藏；封面 / 歌名歌手 / 媒体控件 / 进度条 / 音频可视化按设置逐项隐藏。
+   逐项只淡出、保留占位，避免暂停时控件来回跳位。 */
 .stage-wrap {
   transition: opacity 240ms ease;
 }
@@ -819,11 +831,19 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
   opacity: 0;
 }
 
-.board.pause-hidden-all .card-head,
-.board.pause-hidden-all .mprogress {
+.cover,
+.meta,
+.media-slot,
+.mprogress {
+  transition: opacity 240ms ease;
+}
+
+.board.pause-hide-cover .cover,
+.board.pause-hide-meta .meta,
+.board.pause-hide-media .media-slot,
+.board.pause-hide-progress .mprogress {
   opacity: 0;
   pointer-events: none;
-  transition: opacity 240ms ease;
 }
 
 .title {
@@ -959,7 +979,7 @@ const lockOnTop = computed(() => cardHead.value && headSide.value === 'bottom')
 :deep(canvas.viz) {
   transition: opacity 240ms ease;
 }
-.board.pause-hidden :deep(canvas.viz) {
+.board.pause-hide-viz :deep(canvas.viz) {
   opacity: 0;
 }
 

@@ -638,12 +638,15 @@ fn run_test(
 }
 
 /// 导出自定义词源：弹「另存为」，把前端拼好的 JSON 写出去。返回写出的路径，取消返回空串。
+/// `file` 是建议的默认文件名（前端按词源名生成，已去掉非法字符）。
 #[tauri::command]
-pub fn custom_sources_export(json: String) -> String {
-    let Some(path) = crate::settings_io::pick_save_path(
-        "导出自定义词源",
-        "LyricsFloat自定义词源.json",
-    ) else {
+pub fn custom_sources_export(json: String, file: String) -> String {
+    let default_name = if file.trim().is_empty() {
+        "LyricsFloat自定义词源.json".to_string()
+    } else {
+        file.trim().to_string()
+    };
+    let Some(path) = crate::settings_io::pick_save_path("导出自定义词源", &default_name) else {
         return String::new();
     };
     match std::fs::write(&path, json) {
