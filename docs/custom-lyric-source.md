@@ -21,7 +21,7 @@
 
 ### 三个基本概念
 
-- **URL（地址）**：接口的网址，比如 `https://lrclib.net/api/search?track_name=晴天`。`?` 后面是参数，`&` 隔开多个参数。
+- **URL（地址）**：接口的网址，比如 `https://example.com/api/search?track_name={q}`。`?` 后面是参数，`&` 隔开多个参数。
 - **占位符**：地址里的 `{q}`、`{artist}`、`{duration}`、`{id}` 是"空位"。搜索时 LyricsFloat 会把当前歌名/歌手/时长替换进去（自动做 URL 编码，中文会变成 `%E6%99%B4...`）；取歌词时把候选的 id 替换进 `{id}`。
 - **JSON 与路径**：JSON 是用花括号、方括号组织的数据，例如：
 
@@ -29,7 +29,7 @@
 {
   "result": {
     "songs": [
-      { "id": 11, "name": "晴天", "ar": [{ "name": "周杰伦" }], "dt": 269000 }
+      { "id": 11, "name": "示例歌曲", "ar": [{ "name": "示例歌手" }], "dt": 240000 }
     ]
   }
 }
@@ -47,7 +47,7 @@
 
 ### 2.1 名称
 
-显示在「词源管理」和候选列表里的名字，随便起，比如「LRCLIB 自建」「自建接口」。最多 60 个字。
+显示在「词源管理」和候选列表里的名字，随便起，比如「LRCLIB 示例」「自建接口」。最多 60 个字。
 
 ### 2.2 搜索
 
@@ -84,11 +84,11 @@
 
 ## 3. 从零配一个：以 LRCLIB 为例
 
-LRCLIB（`lrclib.net`）是免密钥的公开歌词库，接口简单，很适合当模板。依次填入：
+LRCLIB（`lrclib.net`）是免密钥的公开歌词库，接口简单。下面用一份完整配置演示各项该怎么填：
 
 | 字段 | 填入内容 |
 |---|---|
-| 名称 | `LRCLIB 模板` |
+| 名称 | `LRCLIB 示例` |
 | **搜索** | |
 | 搜索 URL | `https://lrclib.net/api/search?track_name={q}&artist_name={artist}` |
 | 请求头 | 留空 |
@@ -112,18 +112,18 @@ LRCLIB（`lrclib.net`）是免密钥的公开歌词库，接口简单，很适�
 ```json
 [
   {
-    "id": 3396226,
-    "trackName": "晴天",
-    "artistName": "周杰伦",
-    "duration": 269,
-    "syncedLyrics": "[00:00.00] 晴天 - 周杰伦\n[00:29.00] 故事的小黄花\n..."
+    "id": 123456,
+    "trackName": "示例歌曲",
+    "artistName": "示例歌手",
+    "duration": 240,
+    "syncedLyrics": "[00:00.00] 示例歌曲 - 示例歌手\n[00:12.00] 第一句歌词\n[00:25.00] 第二句歌词\n..."
   }
 ]
 ```
 
 - 顶层是数组 → 候选列表路径留空；
 - 每条里的 `id`、`trackName`、`artistName`、`duration` 对应各个取值路径；
-- 取歌词时请求 `/api/get/3396226`，`syncedLyrics` 就是带时间码的 LRC。
+- 取歌词时请求 `/api/get/123456`，`syncedLyrics` 就是带时间码的 LRC。
 - 有些条目只有纯文本 `plainLyrics`（没有时间码），`syncedLyrics` 会为空，这时这条候选会被判为"没有有效歌词"，自动顺延到下一条，属于正常现象。
 
 ---
@@ -220,7 +220,7 @@ LRCLIB（`lrclib.net`）是免密钥的公开歌词库，接口简单，很适�
   "exportedAt": "2026-12-22T12:00:00.000Z",
   "sources": [
     {
-      "name": "LRCLIB 模板",
+      "name": "LRCLIB 示例",
       "custom": {
         "searchUrl": "https://lrclib.net/api/search?track_name={q}&artist_name={artist}",
         "searchHeaders": [],
@@ -265,6 +265,7 @@ LRCLIB（`lrclib.net`）是免密钥的公开歌词库，接口简单，很适�
 - 需要登录、需要签名/加密参数、需要 POST 或验证码的接口无法直接使用；部分接口要求特定 `Referer`，填在「请求头」里即可。
 - 每个词源最多 16 条请求头；请求头名字和值里的换行会被去掉，防止请求头注入。
 - 自定义源默认走软件内置的网络通道（带系统代理和 DNS 兜底），不需要额外配置代理。
+- 请遵守目标接口自己的使用条款和频率限制；例如 LRCLIB 的 API 条款允许各类应用免费接入，但要求客户端表明身份并遵守速率限制，歌词内容本身可能受第三方版权保护。
 
 ---
 

@@ -120,6 +120,7 @@ pub fn run() {
             window::set_board_alpha,
             window::set_media_clickable,
             window::set_click_delay,
+            window::set_pause_hover,
             window::set_media_rects,
             updater::update_discard,
             splash_done,

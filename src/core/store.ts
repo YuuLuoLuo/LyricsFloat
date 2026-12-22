@@ -224,6 +224,13 @@ export interface AppSettings {
     hideOnPause: boolean
     /** 暂停多久后隐藏（秒）。用户手填，10~3600 之间收敛 */
     pauseDelaySec: number
+    /**
+     * 暂停隐藏后，鼠标在词板上悬停够设定时长就恢复显示（锁定/未锁定都生效）；
+     * 移开后延迟约 0.6 秒重新隐藏。关着时沿用旧逻辑（未锁定时悬停即恢复，锁定后等重新播放）。
+     */
+    hideOnPauseHover: boolean
+    /** 悬停恢复需要的停留时长（秒），0~30，可带小数 */
+    hideOnPauseHoverSec: number
     /** 暂停自动隐藏时，除了歌词之外还要一起隐藏哪些项 */
     hideOnPauseParts: {
       /** 封面 */
@@ -536,6 +543,8 @@ export const DEFAULTS: AppSettings = {
     hideWhenIdle: false,
     hideOnPause: false,
     pauseDelaySec: 60,
+    hideOnPauseHover: false,
+    hideOnPauseHoverSec: 1,
     hideOnPauseParts: { cover: false, meta: false, media: false, progress: false, viz: false },
   },
   info: {
@@ -847,6 +856,13 @@ function tame(s: AppSettings): AppSettings {
   s.game.marked = marked
   s.game.opacity = Math.min(255, Math.max(1, Math.round(s.game.opacity || 200)))
 
+  // 悬停恢复的停留时长：0~30 秒，允许小数
+  s.behavior.hideOnPauseHover = s.behavior.hideOnPauseHover === true
+  {
+    const hs = Number(s.behavior.hideOnPauseHoverSec)
+    s.behavior.hideOnPauseHoverSec = Number.isFinite(hs) ? Math.min(30, Math.max(0, hs)) : 1
+  }
+
   // 暂停隐藏的可选项：只认五个布尔键，导入的怪值一律当 false
   {
     const hp = s.behavior.hideOnPauseParts
@@ -1136,6 +1152,8 @@ export function resetSettings(): void {
 export interface Runtime {
   locked: boolean
   revealed: boolean
+  /** 暂停隐藏期间的悬停恢复状态（Rust 悬停轮询按停留时长判定后推送） */
+  pauseHover: boolean
   preview: boolean
   playing: boolean
   time: number
@@ -1206,6 +1224,7 @@ export function vizCanvasHeight(v: AppSettings['viz']): number {
 export const runtime = reactive<Runtime>({
   locked: false,
   revealed: false,
+  pauseHover: false,
   preview: false,
   playing: false,
   time: 0,

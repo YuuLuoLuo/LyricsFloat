@@ -184,14 +184,85 @@ function onKey(e: KeyboardEvent): void {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKey))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+/* 点遮罩关闭：必须在遮罩上按下并抬起才算。
+   在输入框里拖选文本不小心拖到弹窗外松开时，click 的目标会变成遮罩，
+   只判断 click.self 会误关弹窗。 */
+const maskDown = ref(false)
+function onMaskDown(): void {
+  maskDown.value = true
+}
+function onMaskUp(): void {
+  if (maskDown.value) emit('close')
+  maskDown.value = false
+}
+function onAnyUp(): void {
+  maskDown.value = false
+}
+
+/* 标题栏拖动弹窗 */
+const panel = ref<HTMLElement | null>(null)
+const pos = ref<{ left: number; top: number } | null>(null)
+const dragging = ref(false)
+let dragDx = 0
+let dragDy = 0
+
+function startDrag(e: MouseEvent): void {
+  if (e.button !== 0) return
+  if ((e.target as HTMLElement).closest('button')) return
+  const el = panel.value
+  if (!el) return
+  e.preventDefault()
+  const r = el.getBoundingClientRect()
+  pos.value = { left: r.left, top: r.top }
+  dragDx = e.clientX - r.left
+  dragDy = e.clientY - r.top
+  dragging.value = true
+  window.addEventListener('mousemove', onDragMove)
+  window.addEventListener('mouseup', endDrag)
+}
+
+function onDragMove(e: MouseEvent): void {
+  const el = panel.value
+  if (!el) return
+  const w = el.offsetWidth
+  // 整宽留在屏内，纵向至少让标题栏留在屏内
+  const maxL = Math.max(0, window.innerWidth - w)
+  const maxT = Math.max(0, window.innerHeight - 44)
+  pos.value = {
+    left: Math.min(maxL, Math.max(0, e.clientX - dragDx)),
+    top: Math.min(maxT, Math.max(0, e.clientY - dragDy)),
+  }
+}
+
+function endDrag(): void {
+  dragging.value = false
+  window.removeEventListener('mousemove', onDragMove)
+  window.removeEventListener('mouseup', endDrag)
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('mouseup', onAnyUp)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('mouseup', onAnyUp)
+  endDrag()
+})
 </script>
 
 <template>
-  <div class="csf-mask" @click.self="emit('close')">
-    <div class="csf-panel" role="dialog" aria-modal="true" aria-label="自定义在线词源">
-      <div class="csf-head">
+  <div class="csf-mask" @mousedown.self="onMaskDown" @mouseup.self="onMaskUp">
+    <div
+      ref="panel"
+      class="csf-panel"
+      :class="{ dragging }"
+      :style="pos ? { position: 'fixed', left: `${pos.left}px`, top: `${pos.top}px` } : undefined"
+      role="dialog"
+      aria-modal="true"
+      aria-label="自定义在线词源"
+    >
+      <div class="csf-head" @mousedown="startDrag">
         <span class="csf-title">{{ props.initial ? '编辑自定义词源' : '添加自定义词源' }}</span>
         <button type="button" class="csf-x" title="关闭" @click="emit('close')">✕</button>
       </div>
@@ -392,6 +463,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   align-items: center;
   justify-content: space-between;
   padding: 14px 16px 10px;
+  cursor: grab;
+  user-select: none;
+}
+
+.csf-panel.dragging {
+  user-select: none;
+}
+
+.csf-panel.dragging .csf-head {
+  cursor: grabbing;
 }
 
 .csf-title {

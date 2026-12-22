@@ -33,6 +33,10 @@ pub(crate) static MEDIA_CLICKABLE: AtomicBool = AtomicBool::new(false);
 /// 锁定可点时的"防误触"延迟（毫秒）：光标停够这么久才让点击落到控件上。
 /// 0 = 不延迟（老行为）。
 pub(crate) static CLICK_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// 暂停隐藏后的「悬停恢复」：开着时悬停轮询每拍检测光标（不管锁没锁），
+/// 停够 HOVER_PAUSE_MS 后发 `pause-hover` true，离开延迟约 0.6 秒发 false。
+pub(crate) static HOVER_PAUSE_ON: AtomicBool = AtomicBool::new(false);
+pub(crate) static HOVER_PAUSE_MS: AtomicU64 = AtomicU64::new(1000);
 /// 媒体控件在窗口内的物理像素矩形，可以有多块（按钮栏 + 进度条）
 pub(crate) static MEDIA_RECTS: Mutex<Vec<(i32, i32, i32, i32)>> = Mutex::new(Vec::new());
 
@@ -47,6 +51,13 @@ pub fn set_media_clickable(on: bool) {
 #[tauri::command]
 pub fn set_click_delay(ms: u64) {
     CLICK_DELAY_MS.store(ms.min(60_000), Ordering::Relaxed);
+}
+
+/// 暂停隐藏的悬停恢复开关与停留时长（毫秒），由词板前端按设置下发。
+#[tauri::command]
+pub fn set_pause_hover(on: bool, dwell_ms: u64) {
+    HOVER_PAUSE_MS.store(dwell_ms.min(30_000), Ordering::Relaxed);
+    HOVER_PAUSE_ON.store(on, Ordering::Relaxed);
 }
 
 #[tauri::command]

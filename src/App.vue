@@ -323,6 +323,9 @@ onMounted(async () => {
       onReveal: (v) => {
         runtime.revealed = v
       },
+      onPauseHover: (v) => {
+        runtime.pauseHover = v
+      },
       onLocked: (e) => {
         runtime.locked = e.locked
         if (e.locked) runtime.revealed = false

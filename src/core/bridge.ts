@@ -657,6 +657,11 @@ export async function setClickDelay(ms: number): Promise<void> {
   await call('set_click_delay', { ms })
 }
 
+/** 暂停隐藏的悬停恢复：on 关掉时不检测；dwellMs 是悬停多久才恢复 */
+export async function setPauseHover(on: boolean, dwellMs: number): Promise<void> {
+  await call('set_pause_hover', { on, dwellMs })
+}
+
 /** 上报控件在窗口内的物理像素矩形（按钮栏 + 进度条），供 WM_NCHITTEST 判断 */
 export async function setMediaRects(rects: [number, number, number, number][]): Promise<void> {
   await call('set_media_rects', { rects })
@@ -761,6 +766,7 @@ export interface LockPayload {
 
 export interface NativeHandlers {
   onReveal?: (on: boolean) => void
+  onPauseHover?: (on: boolean) => void
   onLocked?: (e: LockPayload) => void
   onOpenSettings?: () => void
   onTrackChanged?: (p: unknown) => void
@@ -779,6 +785,7 @@ export async function listenNative(h: NativeHandlers): Promise<() => void> {
     const { listen } = await import('@tauri-apps/api/event')
     const offs = [
       await listen<boolean>('hover-changed', (e) => h.onReveal?.(e.payload)),
+      await listen<boolean>('pause-hover', (e) => h.onPauseHover?.(e.payload)),
       await listen<LockPayload>('locked-changed', (e) => h.onLocked?.(e.payload)),
       await listen('open-settings', () => h.onOpenSettings?.()),
       await listen('track-changed', (e) => h.onTrackChanged?.(e.payload)),

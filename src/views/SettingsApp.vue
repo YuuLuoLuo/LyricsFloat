@@ -1514,6 +1514,21 @@ const {
   max: 3600,
 })
 
+/** 悬停恢复的停留时长（秒）：0~30，可带小数；本地草稿避免轮询覆盖输入 */
+const {
+  draft: hoverSecDraft,
+  onInput: onHoverSecInput,
+  onChange: onHoverSecChange,
+} = useNumDraft({
+  get: () => settings.behavior.hideOnPauseHoverSec,
+  set: (v) => {
+    settings.behavior.hideOnPauseHoverSec = v
+    saveSettings()
+  },
+  min: 0,
+  max: 30,
+})
+
 async function doExportLog(): Promise<void> {
   if (!isTauri) {
     say('浏览器预览里没有日志')
@@ -2885,33 +2900,64 @@ onBeforeUnmount(() => {
                         没有播放时词板整个关闭；有歌在放但没有歌词时会留着信息和控件。
                       </p>
                     </Collapse>
-                    <!-- 开关和它对应的秒数放一行：分开两行时总要多找一次 -->
-                    <div class="row">
-                      <label class="switch">
-                        <span>暂停后自动隐藏</span>
-                        <input
-                          type="checkbox"
-                          :checked="settings.behavior.hideOnPause"
-                          @change="
-                            settings.behavior.hideOnPause = ($event.target as HTMLInputElement).checked
-                          "
-                        />
-                        <i></i>
-                      </label>
-                      <template v-if="settings.behavior.hideOnPause">
-                        <span class="lbl auto">延迟</span>
-                        <input
-                          class="num"
-                          type="number"
-                          min="1"
-                          max="3600"
-                          :value="delayDraft"
-                          @input="onDelayDraftInput"
-                          @change="onPauseDelayInput"
-                        />
-                        <span class="val unit">秒</span>
-                      </template>
-                      <span class="val"></span>
+                    <!-- 两个并列开关同一行：左=暂停隐藏+延迟，右=悬停恢复+停留时长 -->
+                    <div class="swrow pause-row">
+                      <div class="paircell">
+                        <label class="switch">
+                          <span>暂停时隐藏歌词与控件</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.behavior.hideOnPause"
+                            @change="
+                              settings.behavior.hideOnPause = ($event.target as HTMLInputElement)
+                                .checked
+                            "
+                          />
+                          <i></i>
+                        </label>
+                        <template v-if="settings.behavior.hideOnPause">
+                          <span class="lbl auto">延迟</span>
+                          <input
+                            class="num"
+                            type="number"
+                            min="1"
+                            max="3600"
+                            :value="delayDraft"
+                            @input="onDelayDraftInput"
+                            @change="onPauseDelayInput"
+                          />
+                          <span class="val unit">秒</span>
+                        </template>
+                      </div>
+                      <div class="paircell">
+                        <label class="switch">
+                          <span>鼠标悬停时恢复</span>
+                          <input
+                            type="checkbox"
+                            :checked="settings.behavior.hideOnPauseHover"
+                            @change="
+                              settings.behavior.hideOnPauseHover = (
+                                $event.target as HTMLInputElement
+                              ).checked
+                            "
+                          />
+                          <i></i>
+                        </label>
+                        <template v-if="settings.behavior.hideOnPauseHover">
+                          <span class="lbl auto">悬停</span>
+                          <input
+                            class="num"
+                            type="number"
+                            min="0"
+                            max="30"
+                            step="0.5"
+                            :value="hoverSecDraft"
+                            @input="onHoverSecInput"
+                            @change="onHoverSecChange"
+                          />
+                          <span class="val unit">秒</span>
+                        </template>
+                      </div>
                     </div>
                     <Collapse :show="settings.behavior.hideOnPause">
                       <div class="row">
@@ -2971,7 +3017,7 @@ onBeforeUnmount(() => {
                         <span class="val"></span>
                       </div>
                       <p class="hint">
-                        暂停超过这个时间就先把歌词收起来，点选的这些也一起隐藏（不选则保留）。解锁时鼠标移到词板上会重新显示，锁定后要等重新播放。
+                        暂停超过这个时间就先把歌词收起来，点选的这些也一起隐藏（不选则保留）。开启「鼠标悬停时恢复」后，鼠标在词板上停够设定时间会重新显示（锁定也生效），移开后重新隐藏。
                       </p>
                     </Collapse>
 
@@ -6182,6 +6228,30 @@ section > h3:first-child {
   align-items: center;
   gap: 12px;
   min-width: 0;
+}
+
+/* 暂停隐藏那一行：两列都带开关+秒数，收紧间距和数字框宽度免得挤 */
+.pause-row {
+  gap: 10px 26px;
+}
+
+.pause-row .paircell {
+  gap: 7px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.pause-row .switch {
+  flex: none;
+}
+
+.pause-row .switch span {
+  white-space: nowrap;
+}
+
+.pause-row .num {
+  width: 52px;
+  padding: 0 4px;
 }
 
 /* 跟在父项后面的附加设置：缩进一点，和下一组标题拉开。

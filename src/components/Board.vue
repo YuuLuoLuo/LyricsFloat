@@ -24,6 +24,7 @@ import {
   setBoardAlpha,
   setGlassColor,
   setClickDelay,
+  setPauseHover,
   setMediaClickable,
   setMediaRects,
   startDragging,
@@ -270,25 +271,72 @@ function clearPauseTimer(): void {
   }
 }
 
+/** 悬停恢复过：鼠标离开（Rust 已按宽限延迟后才报）直接收起，不用再等一遍暂停延迟 */
+let wokeByHover = false
+
+/** 暂停隐藏的悬停恢复：只有开着「暂停时隐藏歌词与控件」才让 Rust 做光标检测 */
+watch(
+  () => [settings.behavior.hideOnPause, settings.behavior.hideOnPauseHover, settings.behavior.hideOnPauseHoverSec] as const,
+  ([on, hover, sec]) => {
+    if (isTauri) void setPauseHover(on && hover, Math.round(Math.max(0, sec) * 1000))
+  },
+  { immediate: true },
+)
+
 /**
  * 暂停隐藏的重置规则：
- * - 非锁定：鼠标移到词板上（revealed）就算"在看"，立刻放出来；离开后重新计时
- * - 锁定：revealed 永远是 false，所以只有重新播放才会放出来
+ * - 开着「鼠标悬停时恢复」：停够设定时长（Rust 判定后推 pauseHover）就恢复显示，
+ *   锁定/未锁定都生效；鼠标移开延迟约 0.6 秒后重新隐藏
+ * - 关着：旧逻辑 —— 非锁定时鼠标移到词板上（revealed）立即恢复，锁定后等重新播放
  */
 watch(
   () => [
     runtime.playing,
-    revealed.value,
+    runtime.pauseHover,
     settings.behavior.hideOnPause,
+    settings.behavior.hideOnPauseHover,
     settings.behavior.pauseDelaySec,
     !!stageDoc.value,
+    runtime.locked,
+    settings.behavior.hideOnPauseHover ? false : revealed.value,
   ] as const,
-  ([playing, revealNow, on, sec, hasDoc]) => {
+  ([playing, pauseHoverNow, on, hoverOn, sec, hasDoc, , revealNow]) => {
     clearPauseTimer()
-    if (!on || playing || !hasDoc || (revealNow && !runtime.locked)) {
+    if (!on || playing || !hasDoc) {
+      wokeByHover = false
       pausedHidden.value = false
       return
     }
+    if (hoverOn) {
+      if (pauseHoverNow) {
+        wokeByHover = true
+        pausedHidden.value = false
+        return
+      }
+      if (wokeByHover) {
+        wokeByHover = false
+        pausedHidden.value = true
+        return
+      }
+      if (pausedHidden.value) return
+      const ms = Math.max(1, sec) * 1000
+      pauseTimer = window.setTimeout(() => {
+        // 倒计时期间光标一直停在词板上（Rust 已经报过 pauseHover）：保持恢复显示
+        if (runtime.pauseHover) {
+          wokeByHover = true
+          pausedHidden.value = false
+          return
+        }
+        pausedHidden.value = true
+      }, ms)
+      return
+    }
+    wokeByHover = false
+    if (revealNow && !runtime.locked) {
+      pausedHidden.value = false
+      return
+    }
+    if (pausedHidden.value) return
     const ms = Math.max(1, sec) * 1000
     pauseTimer = window.setTimeout(() => {
       pausedHidden.value = true

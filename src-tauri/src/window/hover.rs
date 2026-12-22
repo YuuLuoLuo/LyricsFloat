@@ -5,8 +5,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use super::{
-    effects, now_ms, ALWAYS_TOP, CLICK_DELAY_MS, GLASS_ALWAYS, GLASS_COLOR, LOCKED,
-    MEDIA_CLICKABLE, PARKED, PEEK_UNTIL, REVEALED,
+    effects, now_ms, ALWAYS_TOP, CLICK_DELAY_MS, GLASS_ALWAYS, GLASS_COLOR, HOVER_PAUSE_MS,
+    HOVER_PAUSE_ON, LOCKED, MEDIA_CLICKABLE, PARKED, PEEK_UNTIL, REVEALED,
 };
 
 /// 16ms ≈ 60Hz。鼠标穿透时 WebView 收不到 mousemove，只能读全局光标。
@@ -36,6 +36,10 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
         let mut board_topmost = true;
         // 锁定态下「背景常显」已经应用过没有 —— 只在状态变化时动窗口样式
         let mut locked_always_done = false;
+        // 暂停隐藏的悬停恢复：光标在词板上的起始时刻 / 已发出 true / 离开后的起始时刻
+        let mut ph_since: Option<std::time::Instant> = None;
+        let mut ph_sent = false;
+        let mut ph_left: Option<std::time::Instant> = None;
 
         loop {
             thread::sleep(Duration::from_millis(TICK_MS));
@@ -46,6 +50,12 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
             // 所以每秒核对一次"它真的还藏着、而且带穿透样式"，不对劲就纠正。
             if PARKED.load(Ordering::Relaxed) {
                 leave_ticks = 0;
+                ph_since = None;
+                ph_left = None;
+                if ph_sent {
+                    ph_sent = false;
+                    let _ = app.emit("pause-hover", false);
+                }
                 parked_checks += 1;
                 if parked_checks >= PARKED_CHECK_TICKS {
                     parked_checks = 0;
@@ -92,6 +102,51 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
             let always = GLASS_ALWAYS.load(Ordering::Relaxed);
             let current = REVEALED.load(Ordering::Relaxed);
             let locked_now = LOCKED.load(Ordering::Relaxed);
+
+            // 暂停隐藏后的悬停恢复：锁没锁都要检测光标，停够时长才发 true，
+            // 移开后延迟一小段（和媒体控件延迟点击同量级）再发 false，避免边缘抖动。
+            if !HOVER_PAUSE_ON.load(Ordering::Relaxed) {
+                ph_since = None;
+                ph_left = None;
+                if ph_sent {
+                    ph_sent = false;
+                    let _ = app.emit("pause-hover", false);
+                }
+            } else {
+                let over = cursor_over(&app, &win, current || ph_sent);
+                let now_ph = std::time::Instant::now();
+                if over {
+                    ph_left = None;
+                    if ph_since.is_none() {
+                        ph_since = Some(now_ph);
+                    }
+                    if !ph_sent {
+                        let need = HOVER_PAUSE_MS.load(Ordering::Relaxed);
+                        if ph_since
+                            .map(|t| t.elapsed().as_millis() as u64 >= need)
+                            .unwrap_or(false)
+                        {
+                            ph_sent = true;
+                            let _ = app.emit("pause-hover", true);
+                        }
+                    }
+                } else {
+                    ph_since = None;
+                    if ph_sent {
+                        if ph_left.is_none() {
+                            ph_left = Some(now_ph);
+                        }
+                        if ph_left
+                            .map(|t| t.elapsed() >= Duration::from_millis(CLICK_GRACE_MS))
+                            .unwrap_or(false)
+                        {
+                            ph_sent = false;
+                            ph_left = None;
+                            let _ = app.emit("pause-hover", false);
+                        }
+                    }
+                }
+            }
             // 锁定 + 媒体控件可点：**只在光标真的落在控件上时**才取消穿透。
             //
             // 不能用 WM_NCHITTEST 返回 HTTRANSPARENT 来做局部放行 —— 那个码只对
