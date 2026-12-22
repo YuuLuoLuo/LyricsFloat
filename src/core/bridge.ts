@@ -5,7 +5,7 @@
  * 不装 Rust 也能预览观感。Tauri 下磨砂与穿透完全由 Rust 主导。
  */
 
-import type { AppSettings } from './store'
+import type { AppSettings, CustomSourceConfig } from './store'
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -43,6 +43,8 @@ export interface LyricSourceSpec {
   id: string
   kind: string
   path: string
+  name?: string
+  custom?: CustomSourceConfig
 }
 
 /** 手动匹配用的搜索关键词。给了就替代自动清洗的结果去搜 */
@@ -541,6 +543,41 @@ export async function setAudioProbe(on: boolean): Promise<void> {
 /** 标题清洗开关：true = 清洗后搜索；false = 原样用播放器报的歌名/歌手 */
 export async function setTitleClean(on: boolean): Promise<void> {
   await call('set_title_clean', { on })
+}
+
+/** 自定义源测试：返回的阶段信息与预览（「测试」按钮用） */
+export interface CustomTestCandidate {
+  id: string
+  title: string
+  artist: string
+  duration: number
+  score: number
+}
+
+export interface CustomTestResult {
+  ok: boolean
+  stage: string
+  message: string
+  searchUrl: string
+  lyricUrl: string
+  total: number
+  candidates: CustomTestCandidate[]
+  usedTitle: string
+  usedArtist: string
+  lines: number
+  preview: string[]
+}
+
+/** 按配置真实跑一遍「搜索 → 取最佳候选歌词」，给自定义源弹窗的测试按钮用 */
+export async function customSourceTest(
+  name: string,
+  config: CustomSourceConfig,
+  title: string,
+  artist: string,
+  duration = 0,
+): Promise<CustomTestResult | null> {
+  if (!isTauri) return null
+  return call<CustomTestResult>('custom_source_test', { name, config, title, artist, duration })
 }
 
 /** 无播放时关闭词板：true = 把词板窗口整个藏起来 */

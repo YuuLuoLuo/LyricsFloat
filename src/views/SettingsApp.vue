@@ -5,6 +5,8 @@ import AppPicker from '../components/AppPicker.vue'
 import FontSelect from '../components/FontSelect.vue'
 import RangeNum from '../components/RangeNum.vue'
 import Collapse from '../components/Collapse.vue'
+import ExpRow from '../components/ExpRow.vue'
+import CustomSourceForm from '../components/CustomSourceForm.vue'
 import AutoH from '../components/AutoH.vue'
 import GameOpts from '../components/GameOpts.vue'
 import {
@@ -31,7 +33,7 @@ import { installGlide } from '../core/glide'
 import { applyBoardOn, applyTrayOn } from '../core/panelSync'
 import { trayArtist, trayColor, trayText, trayTitle } from '../core/trayLine'
 import type { LyricLine } from '../core/types'
-import type { GameApp, GameOverrides } from '../core/store'
+import type { CustomSourceConfig, GameApp, GameOverrides, LyricSource } from '../core/store'
 import type { PlayerInfo } from '../core/bridge'
 import type {
   CacheInfo,
@@ -759,12 +761,15 @@ function toggleSource(id: string, on: boolean): void {
   commitSources()
 }
 
-/** 只有本地词源能删；内置的三个一直留着，只允许停用 */
+/** 本地词源和自定义词源能删；内置的三个一直留着，只允许停用 */
 function removeSource(id: string): void {
-  const i = settings.lyric.sources.findIndex((s) => s.id === id && s.kind === 'local')
+  const i = settings.lyric.sources.findIndex(
+    (s) => s.id === id && (s.kind === 'local' || s.kind === 'custom'),
+  )
   if (i < 0) return
-  settings.lyric.sources.splice(i, 1)
+  const [gone] = settings.lyric.sources.splice(i, 1)
   commitSources()
+  say(`已删除词源：${gone.name}`)
 }
 
 /** 选一个文件夹加进词源。同一个路径不重复加 */
@@ -842,7 +847,13 @@ const outDir = ref('')
 function dlSources(): LyricSourceSpec[] {
   return settings.lyric.sources
     .filter((s) => s.enabled)
-    .map((s) => ({ id: s.id, kind: s.kind, path: s.path ?? '' }))
+    .map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      path: s.path ?? '',
+      name: s.name,
+      ...(s.custom ? { custom: s.custom } : {}),
+    }))
 }
 
 /** 只保留用户在下载页选中的那一个词源 */
@@ -1213,6 +1224,66 @@ function toggleTitleClean(v: boolean): void {
   settings.lyric.titleClean = v
   saveSettings()
   void setTitleClean(v)
+}
+
+/* ------------------------------------------------------------- 实验性设置 */
+
+/** 每行默认收起；展开状态不写入设置文件 */
+const expOpen = reactive({ clean: false, audio: false, custom: false })
+
+const customSources = computed(() => settings.lyric.sources.filter((s) => s.kind === 'custom'))
+const csOpen = ref(false)
+const csEditingId = ref('')
+const csForm = ref<{ name: string; config: CustomSourceConfig } | null>(null)
+
+const CUSTOM_DOC_URL =
+  'https://github.com/YuuLuoLuo/LyricsFloat/blob/main/docs/custom-lyric-source.md'
+
+function openCustomAdd(): void {
+  csEditingId.value = ''
+  csForm.value = null
+  csOpen.value = true
+}
+
+function openCustomEdit(s: LyricSource): void {
+  if (!s.custom) return
+  csEditingId.value = s.id
+  csForm.value = { name: s.name, config: JSON.parse(JSON.stringify(s.custom)) }
+  csOpen.value = true
+}
+
+function closeCustomForm(): void {
+  csOpen.value = false
+  csForm.value = null
+  csEditingId.value = ''
+}
+
+function saveCustom(name: string, config: CustomSourceConfig): void {
+  if (csEditingId.value) {
+    const s = settings.lyric.sources.find((x) => x.id === csEditingId.value && x.kind === 'custom')
+    if (s) {
+      s.name = name
+      s.custom = config
+      commitSources()
+      say(`已更新词源：${name}`)
+    }
+  } else {
+    settings.lyric.sources.push({
+      id: `custom:${Date.now()}`,
+      kind: 'custom',
+      name,
+      custom: config,
+      enabled: true,
+    })
+    commitSources()
+    say(`已添加自定义词源：${name}`)
+  }
+  closeCustomForm()
+}
+
+function openCustomDoc(): void {
+  if (isTauri) void openUrl(CUSTOM_DOC_URL)
+  else window.open(CUSTOM_DOC_URL, '_blank')
 }
 
 /** 锁定的播放器叫什么 —— 列表里没有（已退出）就退回系统给的 id */
@@ -2379,8 +2450,8 @@ onBeforeUnmount(() => {
                       @pointerdown="onSrcPointerDown($event, i)"
                     >
                       <span class="grab" title="按住拖动调整优先级">⋮⋮</span>
-                      <span class="sname" :title="s.path || s.name">{{ s.name }}</span>
-                      <span class="skind">{{ s.kind === 'local' ? '本地' : '内置' }}</span>
+                      <span class="sname" :title="s.path || s.custom?.searchUrl || s.name">{{ s.name }}</span>
+                      <span class="skind">{{ s.kind === 'local' ? '本地' : s.kind === 'custom' ? '自定义' : '内置' }}</span>
                       <label class="tinyswitch">
                         <input
                           type="checkbox"
@@ -2391,10 +2462,10 @@ onBeforeUnmount(() => {
                         <i></i>
                       </label>
                       <button
-                        v-if="s.kind === 'local'"
+                        v-if="s.kind !== 'builtin'"
                         class="rowdel"
                         :disabled="runtime.searching"
-                        title="删除这个本地词源"
+                        :title="s.kind === 'custom' ? '删除这个自定义词源' : '删除这个本地词源'"
                         @click="removeSource(s.id)"
                       >
                         删除
@@ -2409,38 +2480,70 @@ onBeforeUnmount(() => {
                   <p class="hint">长按可拖动排序，排在上面的优先使用。</p>
                   </template>
 
-                  <!-- ------- 实验性设置 ------- -->
+                  <!-- ------- 实验性设置：一行一个功能，点标题展开描述 ------- -->
                   <template v-else>
-                  <h3>歌词搜索</h3>
-                  <div class="swrow single">
-                    <label class="switch">
-                      <span>歌名清洗</span>
-                      <input
-                        type="checkbox"
-                        :checked="settings.lyric.titleClean"
-                        @change="toggleTitleClean(($event.target as HTMLInputElement).checked)"
-                      />
-                      <i></i>
-                    </label>
+                  <p class="hint exp-tip">点击功能名称可展开详细描述。</p>
+                  <div class="explist">
+                    <ExpRow v-model:open="expOpen.clean" title="歌名清洗">
+                      <template #ctl>
+                        <label class="switch exp-switch">
+                          <input
+                            type="checkbox"
+                            :checked="settings.lyric.titleClean"
+                            @change="toggleTitleClean(($event.target as HTMLInputElement).checked)"
+                          />
+                          <i></i>
+                        </label>
+                      </template>
+                      <p class="hint">
+                        默认开启。搜索歌词前会把视频标题里常见的站点后缀、书名号、括注和「官方MV」之类装饰词去掉。播放器报的歌名本身很准时可以关掉，直接用原始歌名和歌手搜索。
+                      </p>
+                    </ExpRow>
+
+                    <ExpRow v-model:open="expOpen.audio" title="音频检测辅助验证（实验性）">
+                      <template #ctl>
+                        <label class="switch exp-switch">
+                          <input
+                            type="checkbox"
+                            :checked="settings.lyric.audioProbe"
+                            @change="toggleAudioProbe(($event.target as HTMLInputElement).checked)"
+                          />
+                          <i></i>
+                        </label>
+                      </template>
+                      <p class="hint">
+                        默认关闭。开启后读取当前播放器音频会话的输出电平，用来判断播放器是否真的在出声：缓冲、断网无声时更快冻结歌词进度，播放器只是不刷新进度但仍在出声时则继续跟随。探测不到（静音、独占模式等）会自动退回普通逻辑。
+                      </p>
+                    </ExpRow>
+
+                    <ExpRow
+                      v-model:open="expOpen.custom"
+                      title="自定义在线词源"
+                      :badge="customSources.length ? `已添加 ${customSources.length} 个` : ''"
+                    >
+                      <template #ctl>
+                        <button type="button" class="mini" @click="expOpen.custom = !expOpen.custom">
+                          {{ expOpen.custom ? '收起' : '展开' }}
+                        </button>
+                      </template>
+                      <p class="hint">
+                        接入任意返回 JSON 的在线歌词接口：自己填搜索 URL、JSON 路径和歌词 URL。只发 GET 请求，不发送 Cookie。添加后它会出现在「词源管理」里，可排序、启停和删除。
+                      </p>
+                      <div class="custom-bar">
+                        <button type="button" class="mini" @click="openCustomAdd">＋ 添加自定义词源</button>
+                        <button type="button" class="linkbtn" @click="openCustomDoc">填写说明（GitHub）↗</button>
+                      </div>
+                      <div v-if="customSources.length" class="custom-list">
+                        <div v-for="s in customSources" :key="s.id" class="custom-row">
+                          <span class="cname" :title="s.custom?.searchUrl || s.name">{{ s.name }}</span>
+                          <span class="ckind">自定义</span>
+                          <button type="button" class="mini" @click="openCustomEdit(s)">编辑</button>
+                          <button type="button" class="rowdel" @click="removeSource(s.id)">删除</button>
+                        </div>
+                      </div>
+                      <p v-else class="hint">还没有添加自定义词源。</p>
+                    </ExpRow>
                   </div>
-                  <p class="hint">
-                    默认开启。搜索歌词前会把视频标题里常见的站点后缀、书名号、括注和「官方MV」之类装饰词去掉。播放器报的歌名本身就很准时可以关掉，直接用原始歌名和歌手搜索。
-                  </p>
-                  <h3>音频检测</h3>
-                  <div class="swrow single">
-                    <label class="switch">
-                      <span>音频检测辅助验证（实验性）</span>
-                      <input
-                        type="checkbox"
-                        :checked="settings.lyric.audioProbe"
-                        @change="toggleAudioProbe(($event.target as HTMLInputElement).checked)"
-                      />
-                      <i></i>
-                    </label>
-                  </div>
-                  <p class="hint">
-                    默认关闭。开启后读取当前播放器音频会话的输出电平，用来判断播放器是否真的在出声：缓冲、断网无声时更快冻结歌词进度，播放器只是不刷新进度但仍在出声时则继续跟随。探测不到（静音、独占模式等）会自动退回普通逻辑。
-                  </p>
                   </template>
                   </template>
                   <template v-else>
@@ -4331,6 +4434,17 @@ onBeforeUnmount(() => {
       {{ tip.text }}
     </div>
 
+    <!-- 自定义在线词源：添加 / 编辑弹窗 -->
+    <CustomSourceForm
+      v-if="csOpen"
+      :initial="csForm"
+      :song-title="runtime.trackTitle"
+      :song-artist="runtime.trackArtist"
+      :song-duration="runtime.duration"
+      @close="closeCustomForm"
+      @save="saveCustom"
+    />
+
     <!-- 启动时查到的更新：只提示，不跳转；点确定关掉 -->
     <div v-if="updateNotice" class="upmodal-mask" @click.self="updateNotice = ''">
       <div class="upmodal">
@@ -5992,6 +6106,81 @@ section > h3:first-child {
   opacity: 0.32;
   pointer-events: none;
   user-select: none;
+}
+
+/* 实验性设置：一行一个功能，点标题展开描述 */
+.exp-tip {
+  margin: -4px 0 6px;
+}
+
+.explist {
+  margin: 0 0 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.055);
+}
+
+.exp-switch {
+  margin-bottom: 0;
+}
+
+.custom-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 6px 0 8px;
+}
+
+.linkbtn {
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: rgba(127, 212, 255, 0.78);
+  cursor: pointer;
+}
+
+.linkbtn:hover {
+  color: #cfeeff;
+  text-decoration: underline;
+}
+
+.custom-list {
+  margin: 0 0 4px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.custom-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.74);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.custom-row:first-child {
+  box-shadow: none;
+}
+
+.custom-row .cname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.custom-row .ckind {
+  flex: none;
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.custom-row .rowdel {
+  padding: 0 3px;
 }
 
 .upmodal-mask {

@@ -1,6 +1,7 @@
 mod about;
 mod autostart;
 mod clean;
+mod custom_source;
 mod fonts;
 mod game;
 mod logbuf;
@@ -134,6 +135,7 @@ pub fn run() {
             lyrics::fetch_lyric,
             lyrics::lyric_terms,
             lyrics::set_title_clean,
+            custom_source::custom_source_test,
             lyrics::last_candidates,
             lyrics::clear_lyric_cache,
             lyrics::lyric_cache_info,

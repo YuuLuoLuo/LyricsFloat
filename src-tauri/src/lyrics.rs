@@ -42,7 +42,7 @@ fn auto_terms(title: &str, artist: &str) -> (String, String) {
 
 use serde::{Deserialize, Serialize};
 
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+pub(crate) const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 /// 匹配算法版本，参与缓存 key 的哈希。
@@ -55,7 +55,7 @@ const SRC_LRCCX: &str = "lrccx";
 const SRC_LOCAL: &str = "local";
 
 /// 低于这个分不算"有效歌词"。宁可报没有，也别把营销号条目放上词板。
-const MIN_SCORE: f64 = 30.0;
+pub(crate) const MIN_SCORE: f64 = 30.0;
 
 /// 词源优先级成立的门槛：歌名完全相同就是 60 分。
 /// 高于它说明这一条至少"就是这首歌"，才值得为它压过下面的词源。
@@ -72,23 +72,38 @@ pub struct SearchQuery {
 }
 
 /// 前端传来的词源项。数组顺序 = 用户的优先级（上面优先）。
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct SourceSpec {
-    /// 内置源是 netease/lrclib/lrccx；本地源是 `local:<路径哈希>`
+    /// 内置源是 netease/lrclib/lrccx；本地源是 `local:<路径哈希>`；自定义源是 `custom:<时间戳>`
     pub id: String,
-    /// `builtin` 或 `local`
+    /// `builtin`、`local` 或 `custom`
     #[serde(default)]
     pub kind: String,
     /// 仅本地源：文件夹绝对路径
     #[serde(default)]
     pub path: String,
+    /// 显示名（自定义源/本地源用；内置源可留空）
+    #[serde(default)]
+    pub name: String,
+    /// 仅自定义源：URL 模板与 JSON 路径配置
+    #[serde(default)]
+    pub custom: Option<crate::custom_source::CustomConfig>,
 }
 
 /// 词源组合的稳定签名，进缓存 key：换了词源、改了顺序、换了本地文件夹都要重搜。
 fn source_sig(sources: &[SourceSpec]) -> String {
     sources
         .iter()
-        .map(|s| format!("{}#{}", s.id, s.path))
+        .map(|s| match &s.custom {
+            // 自定义源的整份配置都进签名：改了模板/路径后旧缓存自动不命中
+            Some(c) => format!(
+                "{}#{}#{}",
+                s.id,
+                s.path,
+                serde_json::to_string(c).unwrap_or_default()
+            ),
+            None => format!("{}#{}", s.id, s.path),
+        })
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -736,6 +751,61 @@ enum Handle {
         artist: String,
         source: String,
     },
+    /// 自定义在线源：句柄里留着配置和候选 id，取歌词时再按 lyricUrl 请求一次
+    Custom {
+        cfg: crate::custom_source::CustomConfig,
+        id: String,
+        title: String,
+        artist: String,
+        source: String,
+        source_id: String,
+    },
+}
+
+/// 自定义源：搜一次并包成统一的候选 + 取词句柄。
+fn custom_candidates(
+    source_id: &str,
+    label: &str,
+    cfg: &crate::custom_source::CustomConfig,
+    title: &str,
+    artist: &str,
+    duration: f64,
+) -> Vec<(LyricCandidate, Handle)> {
+    match crate::custom_source::search(cfg, title, artist, duration) {
+        Ok(out) => out
+            .hits
+            .into_iter()
+            .map(|h| {
+                (
+                    LyricCandidate {
+                        source: label.to_string(),
+                        source_id: source_id.to_string(),
+                        title: h.title.clone(),
+                        artist: h.artist.clone(),
+                        duration: h.duration,
+                        synced: true,
+                        score: h.score,
+                        chosen: false,
+                    },
+                    Handle::Custom {
+                        cfg: cfg.clone(),
+                        id: h.id,
+                        title: h.title,
+                        artist: h.artist,
+                        source: label.to_string(),
+                        source_id: source_id.to_string(),
+                    },
+                )
+            })
+            .collect(),
+        Err(e) => {
+            crate::logbuf::warn(&format!(
+                "自定义词源 {label} 搜索失败（{}）：{}",
+                e.stage, e.message
+            ));
+            Vec::new()
+        }
+    }
 }
 
 /// 按用户排好的优先级搜一遍全部词源。
@@ -760,20 +830,37 @@ fn collect(
                 parts.push((i, got));
                 continue;
             }
-            let id = spec.id.clone();
+            let spec = spec.clone();
             let t = title.to_string();
             let a = artist.to_string();
             jobs.push((
                 i,
                 scope.spawn(move || {
                     let t0 = Instant::now();
-                    let got: Vec<(LyricCandidate, Handle)> = match id.as_str() {
-                        SRC_NETEASE => netease_candidates(&t, &a, duration),
-                        SRC_LRCLIB => lrclib_candidates(&t, &a, duration),
-                        SRC_LRCCX => lrccx_candidates(&t, &a, duration),
-                        _ => Vec::new(),
+                    // 日志里的显示名：自定义源用自己的名字，内置源用固定标签
+                    let label = if spec.kind == "custom" && !spec.name.trim().is_empty() {
+                        spec.name.trim().to_string()
+                    } else if spec.kind == "custom" {
+                        "自定义".to_string()
+                    } else {
+                        source_label(&spec.id).to_string()
                     };
-                    log_source(&id, &got, t0);
+                    let got: Vec<(LyricCandidate, Handle)> = if spec.kind == "custom" {
+                        match spec.custom.as_ref() {
+                            Some(cfg) => {
+                                custom_candidates(&spec.id, &label, cfg, &t, &a, duration)
+                            }
+                            None => Vec::new(),
+                        }
+                    } else {
+                        match spec.id.as_str() {
+                            SRC_NETEASE => netease_candidates(&t, &a, duration),
+                            SRC_LRCLIB => lrclib_candidates(&t, &a, duration),
+                            SRC_LRCCX => lrccx_candidates(&t, &a, duration),
+                            _ => Vec::new(),
+                        }
+                    };
+                    log_source(&label, &got, t0);
                     got
                 }),
             ));
@@ -933,7 +1020,7 @@ fn local_candidates(
     out
 }
 
-fn log_source(id: &str, got: &[(LyricCandidate, Handle)], t0: Instant) {
+fn log_source(label: &str, got: &[(LyricCandidate, Handle)], t0: Instant) {
     let best = got
         .iter()
         .map(|(c, _)| c.score)
@@ -941,7 +1028,7 @@ fn log_source(id: &str, got: &[(LyricCandidate, Handle)], t0: Instant) {
     if got.is_empty() {
         crate::logbuf::info(&format!(
             "歌词源 {}：0 条候选（{}ms）",
-            source_label(id),
+            label,
             t0.elapsed().as_millis()
         ));
         return;
@@ -957,7 +1044,7 @@ fn log_source(id: &str, got: &[(LyricCandidate, Handle)], t0: Instant) {
         .unwrap();
     crate::logbuf::info(&format!(
         "歌词源 {}：{} 条候选，最佳 {} 分（{} / {} / {}s / {}）（{}ms）",
-        source_label(id),
+        label,
         got.len(),
         best as i64,
         top.title,
@@ -1315,6 +1402,31 @@ fn take_lyric(handle: &Handle) -> Option<LyricResult> {
             matched_title: title.clone(),
             matched_artist: artist.clone(),
         }),
+        Handle::Custom {
+            cfg,
+            id,
+            title,
+            artist,
+            source,
+            source_id,
+        } => match crate::custom_source::lyric_for(cfg, id) {
+            Ok((lrc, _)) => Some(LyricResult {
+                lrc,
+                trans: String::new(),
+                yrc: String::new(),
+                source: source.clone(),
+                source_id: source_id.clone(),
+                matched_title: title.clone(),
+                matched_artist: artist.clone(),
+            }),
+            Err(e) => {
+                crate::logbuf::warn(&format!(
+                    "自定义词源 {source} 取歌词失败（{}）：{}",
+                    e.stage, e.message
+                ));
+                None
+            }
+        },
         Handle::Local {
             path,
             title,
@@ -1354,7 +1466,7 @@ fn read_text(path: &Path) -> Option<String> {
 
 /// GBK(936) -> UTF-8。用来读老歌词文件，别的地方用不上。
 #[cfg(windows)]
-fn gbk_to_string(bytes: &[u8]) -> Option<String> {
+pub(crate) fn gbk_to_string(bytes: &[u8]) -> Option<String> {
     use windows::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
     const CP_GBK: u32 = 936;
     const CP_UTF8: u32 = 65001;
@@ -1400,7 +1512,7 @@ fn gbk_to_string(bytes: &[u8]) -> Option<String> {
 /// - 时长只在双方都 ≥ 90 秒时参与：±2s +24、±6s +10、差超过 25s 扣 15。
 ///   SMTC 报试听片段（60s）时整个时长维度失效，不能拿它去扣正版的分
 /// - 没有时间轴的候选 -40：桌面歌词要的是能对齐的 LRC，纯文本等于没有
-fn unified_score(
+pub(crate) fn unified_score(
     target_title: &str,
     target_artist: &str,
     target_dur: f64,
@@ -1467,7 +1579,7 @@ fn artist_hit(target: &str, cand: &str) -> bool {
 
 /// 去掉制作人名单、过滤"暂无歌词"这类占位文本。
 /// 只剩不到两句就认为没拿到真歌词。
-fn sanitize(raw: &str) -> Option<String> {
+pub(crate) fn sanitize(raw: &str) -> Option<String> {
     const PLACEHOLDER: [&str; 5] = [
         "暂无歌词",
         "纯音乐",
@@ -1758,6 +1870,15 @@ fn resolve_host(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
         .collect())
 }
 
+/// 带 DNS 兜底的 ureq agent（自定义源等地方复用）。
+pub(crate) fn build_agent(connect: Duration, total: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(connect)
+        .timeout(total)
+        .resolver(resolve_host)
+        .build()
+}
+
 fn http_get(url: &str, referer: Option<&str>) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -1819,7 +1940,7 @@ fn norm(s: &str) -> String {
     out
 }
 
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.as_bytes() {
         match *b {
@@ -2582,11 +2703,13 @@ mod tests {
                 id: "local:1".into(),
                 kind: "local".into(),
                 path: "D:/lrc".into(),
+                ..Default::default()
             },
             SourceSpec {
                 id: "netease".into(),
                 kind: "builtin".into(),
                 path: String::new(),
+                ..Default::default()
             },
         ];
         let cands = vec![fake("netease", 110.0), fake("local:1", 86.0)];
@@ -2601,11 +2724,13 @@ mod tests {
                 id: "local:1".into(),
                 kind: "local".into(),
                 path: "D:/lrc".into(),
+                ..Default::default()
             },
             SourceSpec {
                 id: "netease".into(),
                 kind: "builtin".into(),
                 path: String::new(),
+                ..Default::default()
             },
         ];
         let cands = vec![fake("local:1", 45.0), fake("netease", 110.0)];
@@ -2709,6 +2834,7 @@ mod tests {
                 id: (*id).into(),
                 kind: "builtin".into(),
                 path: String::new(),
+                ..Default::default()
             })
             .collect();
         let (cands, _handles) = collect("搁浅", "周杰伦", 60.0, &specs);
@@ -2750,6 +2876,7 @@ mod tests {
             id: SRC_LRCLIB.into(),
             kind: "builtin".into(),
             path: String::new(),
+            ..Default::default()
         }];
         let q = SearchQuery {
             title: "晴天".into(),

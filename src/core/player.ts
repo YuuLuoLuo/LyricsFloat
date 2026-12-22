@@ -70,13 +70,19 @@ function nextRetryDelay(): number {
 function enabledSources(): LyricSourceSpec[] {
   return settings.lyric.sources
     .filter((s) => s.enabled)
-    .map((s) => ({ id: s.id, kind: s.kind, path: s.path ?? '' }))
+    .map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      path: s.path ?? '',
+      name: s.name,
+      ...(s.custom ? { custom: s.custom } : {}),
+    }))
 }
 
 /** 词源组合的签名：顺序、启停、本地路径变了都要重取同一首歌 */
 function sourceSig(): string {
   return enabledSources()
-    .map((s) => `${s.id}#${s.path}`)
+    .map((s) => `${s.id}#${s.path}${s.custom ? '#' + JSON.stringify(s.custom) : ''}`)
     .join(';')
 }
 

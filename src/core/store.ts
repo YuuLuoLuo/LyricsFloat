@@ -2,16 +2,90 @@ import { reactive } from 'vue'
 import type { LyricDoc } from './types'
 import type { VizFrame } from './bridge'
 
-/** 一个词源。内置三源 + 用户导入的本地文件夹 */
+/** 自定义在线词源的一条请求头 */
+export interface CustomHeader {
+  name: string
+  value: string
+}
+
+/**
+ * 自定义在线词源的配置（实验性）。
+ * 只发 http/https GET，不执行脚本；路径语法只有 `a.b[0].c`。
+ */
+export interface CustomSourceConfig {
+  /** 搜索 URL 模板，占位符 {q} {artist} {duration} */
+  searchUrl: string
+  /** 搜索与取歌词都会带上的请求头（Cookie 会被丢弃） */
+  searchHeaders: CustomHeader[]
+  /** 候选数组的 JSON 路径，空 = 顶层数组 */
+  listPath: string
+  idPath: string
+  titlePath: string
+  artistPath: string
+  durationPath: string
+  /** 候选时长的单位：ms 或 s */
+  durationUnit: 'ms' | 's'
+  /** 歌词 URL 模板，占位符 {id} */
+  lyricUrl: string
+  /** 歌词文本的 JSON 路径，空 = 整个响应体就是歌词 */
+  lyricPath: string
+  lyricEncoding: 'utf-8' | 'gbk'
+  /** 取到的歌词文本是否先做 Base64 解码 */
+  lyricDecode: 'none' | 'base64'
+  /** 是否反转义 \n \uXXXX / HTML 实体 */
+  unescape: boolean
+}
+
+/** 一个词源。内置三源 + 用户导入的本地文件夹 + 自定义在线源 */
 export interface LyricSource {
-  /** 内置源：netease / lrclib / lrccx；本地源：local:<时间戳> */
+  /** 内置源：netease / lrclib / lrccx；本地源：local:<时间戳>；自定义源：custom:<时间戳> */
   id: string
-  kind: 'builtin' | 'local'
+  kind: 'builtin' | 'local' | 'custom'
   /** 界面显示名。本地源用文件夹名 */
   name: string
   /** 仅本地源：文件夹绝对路径 */
   path?: string
+  /** 仅自定义源：URL 模板与 JSON 路径配置 */
+  custom?: CustomSourceConfig
   enabled: boolean
+}
+
+/** 校验并收敛一份自定义源配置；地址不合法就返回 null（这条词源直接丢弃） */
+function tameCustom(raw: unknown): CustomSourceConfig | null {
+  if (!raw || typeof raw !== 'object') return null
+  const c = raw as Record<string, unknown>
+  const str = (v: unknown, max = 2000): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')
+  const searchUrl = str(c.searchUrl)
+  const lyricUrl = str(c.lyricUrl)
+  if (!/^https?:\/\//i.test(searchUrl) || !/^https?:\/\//i.test(lyricUrl)) return null
+  const headers: CustomHeader[] = []
+  if (Array.isArray(c.searchHeaders)) {
+    for (const h of c.searchHeaders) {
+      if (!h || typeof h !== 'object') continue
+      const name = str((h as Record<string, unknown>).name, 80).replace(/[\r\n]/g, '')
+      const value = str((h as Record<string, unknown>).value, 1000).replace(/[\r\n]/g, '')
+      if (!name || /^cookie$/i.test(name)) continue
+      if (headers.some((x) => x.name.toLowerCase() === name.toLowerCase())) continue
+      if (headers.length >= 16) break
+      headers.push({ name, value })
+    }
+  }
+  const path = (v: unknown): string => str(v, 200)
+  return {
+    searchUrl,
+    searchHeaders: headers,
+    listPath: path(c.listPath),
+    idPath: path(c.idPath),
+    titlePath: path(c.titlePath),
+    artistPath: path(c.artistPath),
+    durationPath: path(c.durationPath),
+    durationUnit: c.durationUnit === 's' ? 's' : 'ms',
+    lyricUrl,
+    lyricPath: path(c.lyricPath),
+    lyricEncoding: c.lyricEncoding === 'gbk' ? 'gbk' : 'utf-8',
+    lyricDecode: c.lyricDecode === 'base64' ? 'base64' : 'none',
+    unescape: c.unescape === true,
+  }
 }
 
 /** 内置词源，顺序即默认优先级。内置源不可删除 */
@@ -766,8 +840,20 @@ function tame(s: AppSettings): AppSettings {
   const list: LyricSource[] = []
   for (const it of raw) {
     if (!it || typeof it.id !== 'string') continue
-    if (it.kind !== 'local' && it.kind !== 'builtin') continue
+    if (it.kind !== 'local' && it.kind !== 'builtin' && it.kind !== 'custom') continue
     if (list.some((x) => x.id === it.id)) continue
+    if (it.kind === 'custom') {
+      const custom = tameCustom((it as LyricSource).custom)
+      if (!custom) continue
+      list.push({
+        id: it.id,
+        kind: 'custom',
+        name: String(it.name || '自定义').trim().slice(0, 60) || '自定义',
+        custom,
+        enabled: it.enabled !== false,
+      })
+      continue
+    }
     list.push({
       id: it.id,
       kind: it.kind,
