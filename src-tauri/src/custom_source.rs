@@ -637,6 +637,33 @@ fn run_test(
     out
 }
 
+/// 导出自定义词源：弹「另存为」，把前端拼好的 JSON 写出去。返回写出的路径，取消返回空串。
+#[tauri::command]
+pub fn custom_sources_export(json: String) -> String {
+    let Some(path) = crate::settings_io::pick_save_path(
+        "导出自定义词源",
+        "LyricsFloat自定义词源.json",
+    ) else {
+        return String::new();
+    };
+    match std::fs::write(&path, json) {
+        Ok(()) => {
+            crate::logbuf::info(&format!("自定义词源已导出：{}", path.display()));
+            path.to_string_lossy().to_string()
+        }
+        Err(e) => {
+            crate::logbuf::error(&format!("导出自定义词源失败：{e}"));
+            String::new()
+        }
+    }
+}
+
+/// 选一个要导入的自定义词源 json 文件，返回路径（取消返回 None）。
+#[tauri::command]
+pub fn custom_sources_pick_import() -> Option<String> {
+    crate::settings_io::pick_open_path("导入自定义词源")
+}
+
 #[tauri::command]
 pub async fn custom_source_test(
     name: String,

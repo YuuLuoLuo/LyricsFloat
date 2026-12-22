@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
- * 通用下拉选择器 —— 交互和「字体」那个一致：点开是一个带搜索框的浮层。
+ * 通用下拉选择器 —— 交互和「字体」那个一致：点开是一个浮层，默认带搜索框。
  *
- * 用 Teleport 挂到 body 上，避免被设置页的滚动容器裁掉；
+ * 选项很短（如时长单位、编码）时传 `:searchable="false"` 去掉搜索框，
+ * 只留选项列表。用 Teleport 挂到 body 上，避免被滚动容器裁掉；
  * 只负责"选一个值"，选中后把值抛出去、自己关掉，不关心调用方拿它做什么。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -24,8 +25,10 @@ const props = withDefaults(
     placeholder?: string
     /** 空列表时的提示 */
     empty?: string
+    /** 是否显示搜索框（默认显示；选项很少时可关掉） */
+    searchable?: boolean
   }>(),
-  { footer: '', placeholder: '搜索…', empty: '没有可选项' },
+  { footer: '', placeholder: '搜索…', empty: '没有可选项', searchable: true },
 )
 
 const emit = defineEmits<{
@@ -72,7 +75,10 @@ function openNow(): void {
   open.value = true
   query.value = ''
   active.value = 0
-  void nextTick(() => search.value?.focus())
+  void nextTick(() => {
+    if (props.searchable) search.value?.focus()
+    else popup.value?.focus()
+  })
 }
 
 function close(): void {
@@ -173,10 +179,12 @@ onBeforeUnmount(() => {
         v-if="open"
         ref="popup"
         class="pop"
+        tabindex="-1"
         :class="{ up: geo.up }"
         :style="{ top: `${geo.top}px`, left: `${geo.left}px`, width: `${geo.width}px` }"
+        @keydown="onKey"
       >
-        <div class="search">
+        <div v-if="props.searchable" class="search">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <circle cx="11" cy="11" r="6.2" />
             <path d="M15.6 15.6L20 20" stroke-linecap="round" />
@@ -275,6 +283,7 @@ onBeforeUnmount(() => {
     0 0 0 1px rgba(255, 255, 255, 0.1),
     0 18px 46px rgba(0, 0, 0, 0.6);
   overflow: hidden;
+  outline: none;
   animation: pop-in 120ms ease;
 }
 

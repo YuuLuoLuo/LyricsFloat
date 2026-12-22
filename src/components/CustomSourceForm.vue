@@ -6,7 +6,8 @@
  * 用示例歌曲真实跑一遍搜索 + 取最佳候选歌词，把实际请求地址、候选和歌词预览
  * 都摆出来，失败时指出卡在哪一步。
  */
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import AppPicker from './AppPicker.vue'
 import type { CustomHeader, CustomSourceConfig } from '../core/store'
 import { customSourceTest, isTauri } from '../core/bridge'
 import type { CustomTestResult } from '../core/bridge'
@@ -46,6 +47,29 @@ const cfg = reactive<CustomSourceConfig>(
   props.initial ? JSON.parse(JSON.stringify(props.initial.config)) : blank(),
 )
 const formError = ref('')
+
+/* 选项都很短，用软件统一的下拉样式（无搜索框），不用浏览器原生 select */
+const DURATION_ITEMS = [
+  { value: 'ms', label: '毫秒（ms）' },
+  { value: 's', label: '秒（s）' },
+]
+const ENCODING_ITEMS = [
+  { value: 'utf-8', label: 'UTF-8' },
+  { value: 'gbk', label: 'GBK' },
+]
+const DECODE_ITEMS = [
+  { value: 'none', label: '不处理' },
+  { value: 'base64', label: 'Base64（先解码再按文本编码读）' },
+]
+const unitLabel = computed(
+  () => DURATION_ITEMS.find((x) => x.value === cfg.durationUnit)?.label ?? '毫秒（ms）',
+)
+const encodingLabel = computed(
+  () => ENCODING_ITEMS.find((x) => x.value === cfg.lyricEncoding)?.label ?? 'UTF-8',
+)
+const decodeLabel = computed(
+  () => DECODE_ITEMS.find((x) => x.value === cfg.lyricDecode)?.label ?? '不处理',
+)
 
 /** 测试用的示例歌曲，默认填当前正在播放的 */
 const testTitle = ref(props.songTitle)
@@ -213,10 +237,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </div>
           <div class="csf-field">
             <label class="csf-lbl">时长单位</label>
-            <select v-model="cfg.durationUnit" class="csf-in">
-              <option value="ms">毫秒（ms）</option>
-              <option value="s">秒（s）</option>
-            </select>
+            <AppPicker
+              class="csf-picker"
+              :label="unitLabel"
+              :items="DURATION_ITEMS"
+              :searchable="false"
+              @pick="cfg.durationUnit = $event === 's' ? 's' : 'ms'"
+            />
           </div>
           <div class="csf-field">
             <label class="csf-lbl">id 路径</label>
@@ -256,17 +283,23 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <div class="csf-grid">
           <div class="csf-field">
             <label class="csf-lbl">文本编码</label>
-            <select v-model="cfg.lyricEncoding" class="csf-in">
-              <option value="utf-8">UTF-8</option>
-              <option value="gbk">GBK</option>
-            </select>
+            <AppPicker
+              class="csf-picker"
+              :label="encodingLabel"
+              :items="ENCODING_ITEMS"
+              :searchable="false"
+              @pick="cfg.lyricEncoding = $event === 'gbk' ? 'gbk' : 'utf-8'"
+            />
           </div>
           <div class="csf-field">
             <label class="csf-lbl">额外解码</label>
-            <select v-model="cfg.lyricDecode" class="csf-in">
-              <option value="none">不处理</option>
-              <option value="base64">Base64（先解码再按上面的编码读）</option>
-            </select>
+            <AppPicker
+              class="csf-picker"
+              :label="decodeLabel"
+              :items="DECODE_ITEMS"
+              :searchable="false"
+              @pick="cfg.lyricDecode = $event === 'base64' ? 'base64' : 'none'"
+            />
           </div>
         </div>
         <label class="csf-check">
@@ -450,9 +483,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   border-color: rgba(127, 212, 255, 0.45);
 }
 
-select.csf-in {
-  appearance: none;
-  padding-right: 4px;
+.csf-picker {
+  flex: none;
+  width: 100%;
 }
 
 .csf-tip {

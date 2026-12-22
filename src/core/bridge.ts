@@ -568,6 +568,18 @@ export interface CustomTestResult {
   preview: string[]
 }
 
+/** 导出自定义词源：弹「另存为」写出 json，返回路径；取消返回空串 */
+export async function exportCustomSources(json: string): Promise<string> {
+  if (!isTauri) return ''
+  return (await call<string>('custom_sources_export', { json })) ?? ''
+}
+
+/** 选一个自定义词源 json 文件（系统打开对话框），返回路径 */
+export async function pickCustomSourcesImport(): Promise<string> {
+  if (!isTauri) return ''
+  return (await call<string>('custom_sources_pick_import')) ?? ''
+}
+
 /** 按配置真实跑一遍「搜索 → 取最佳候选歌词」，给自定义源弹窗的测试按钮用 */
 export async function customSourceTest(
   name: string,

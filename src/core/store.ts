@@ -50,8 +50,8 @@ export interface LyricSource {
   enabled: boolean
 }
 
-/** 校验并收敛一份自定义源配置；地址不合法就返回 null（这条词源直接丢弃） */
-function tameCustom(raw: unknown): CustomSourceConfig | null {
+/** 校验并收敛一份自定义源配置；地址不合法就返回 null（这条词源直接丢弃）。导入/保存共用 */
+export function tameCustom(raw: unknown): CustomSourceConfig | null {
   if (!raw || typeof raw !== 'object') return null
   const c = raw as Record<string, unknown>
   const str = (v: unknown, max = 2000): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')

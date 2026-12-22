@@ -21,6 +21,7 @@ import {
   matchOf,
   setMatch,
   trimTables,
+  tameCustom,
 } from '../core/store'
 import { clock } from '../core/clock'
 import { findLineIndex } from '../core/parser'
@@ -71,6 +72,9 @@ import {
   lyricTerms,
   searchLyrics,
   pickLyricFolder,
+  exportCustomSources,
+  pickCustomSourcesImport,
+  settingsImportFile,
   getAutostart,
   isTauri,
   lastCandidates,
@@ -1284,6 +1288,101 @@ function saveCustom(name: string, config: CustomSourceConfig): void {
 function openCustomDoc(): void {
   if (isTauri) void openUrl(CUSTOM_DOC_URL)
   else window.open(CUSTOM_DOC_URL, '_blank')
+}
+
+/** 导出全部自定义词源成一个 json 文件，方便发给别人导入 */
+async function exportCustom(): Promise<void> {
+  const list = customSources.value
+  if (!list.length) {
+    say('还没有可导出的自定义词源')
+    return
+  }
+  if (!isTauri) {
+    say('浏览器预览里不能导出文件')
+    return
+  }
+  const payload = {
+    schema: 'lyricsfloat.custom-sources',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    sources: list.map((s) => ({ name: s.name, custom: s.custom })),
+  }
+  const p = await exportCustomSources(JSON.stringify(payload, null, 2))
+  if (p) say(`已导出到 ${p}`)
+}
+
+/** 从 json 文件导入自定义词源：合并进现有列表，完全相同的跳过，不覆盖已有条目 */
+async function importCustom(): Promise<void> {
+  if (!isTauri) {
+    say('浏览器预览里不能导入文件')
+    return
+  }
+  const path = await pickCustomSourcesImport()
+  if (!path) return
+  const text = await settingsImportFile(path)
+  if (!text) {
+    say('导入失败：读不到文件或不是 json')
+    return
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    say('导入失败：文件不是合法 JSON')
+    return
+  }
+  let items: unknown[] = []
+  if (Array.isArray(raw)) {
+    items = raw
+  } else if (raw && typeof raw === 'object') {
+    const o = raw as Record<string, unknown>
+    if (Array.isArray(o.sources)) items = o.sources
+    else if (o.custom || o.searchUrl) items = [o]
+  }
+  if (!items.length) {
+    say('导入失败：文件里没有自定义词源')
+    return
+  }
+  let added = 0
+  let skipped = 0
+  const base = Date.now()
+  for (const it of items) {
+    if (!it || typeof it !== 'object') {
+      skipped++
+      continue
+    }
+    const o = it as Record<string, unknown>
+    const name = (typeof o.name === 'string' ? o.name.trim().slice(0, 60) : '') || '自定义'
+    const custom = tameCustom(o.custom ?? o)
+    if (!custom) {
+      skipped++
+      continue
+    }
+    const sig = JSON.stringify(custom)
+    if (
+      settings.lyric.sources.some(
+        (s) => s.kind === 'custom' && s.name === name && JSON.stringify(s.custom) === sig,
+      )
+    ) {
+      skipped++
+      continue
+    }
+    let id = `custom:${base}-${added}`
+    while (settings.lyric.sources.some((s) => s.id === id)) id += 'x'
+    settings.lyric.sources.push({ id, kind: 'custom', name, custom, enabled: true })
+    added++
+  }
+  if (added > 0) {
+    commitSources()
+    expOpen.custom = true
+    say(
+      skipped > 0
+        ? `已导入 ${added} 个自定义词源（跳过 ${skipped} 个重复或无效）`
+        : `已导入 ${added} 个自定义词源`,
+    )
+  } else {
+    say(skipped > 0 ? '没有导入：条目都无效或已存在' : '没有可导入的词源')
+  }
 }
 
 /** 锁定的播放器叫什么 —— 列表里没有（已退出）就退回系统给的 id */
@@ -2531,6 +2630,15 @@ onBeforeUnmount(() => {
                       </p>
                       <div class="custom-bar">
                         <button type="button" class="mini" @click="openCustomAdd">＋ 添加自定义词源</button>
+                        <button type="button" class="mini" @click="importCustom">导入</button>
+                        <button
+                          type="button"
+                          class="mini"
+                          :disabled="!customSources.length"
+                          @click="exportCustom"
+                        >
+                          导出
+                        </button>
                         <button type="button" class="linkbtn" @click="openCustomDoc">填写说明（GitHub）↗</button>
                       </div>
                       <div v-if="customSources.length" class="custom-list">

@@ -136,6 +136,8 @@ pub fn run() {
             lyrics::lyric_terms,
             lyrics::set_title_clean,
             custom_source::custom_source_test,
+            custom_source::custom_sources_export,
+            custom_source::custom_sources_pick_import,
             lyrics::last_candidates,
             lyrics::clear_lyric_cache,
             lyrics::lyric_cache_info,

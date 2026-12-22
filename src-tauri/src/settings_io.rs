@@ -193,7 +193,7 @@ pub fn settings_export_dialog(json: String) -> String {
     let Some(text) = export_body(&json) else {
         return String::new();
     };
-    let Some(path) = pick_save_path(&format!("LyricsFloat设置-{}.json", timestamp())) else {
+    let Some(path) = pick_save_path("导出设置文件", &format!("LyricsFloat设置-{}.json", timestamp())) else {
         return String::new();
     };
     match fs::write(&path, text) {
@@ -208,7 +208,7 @@ pub fn settings_export_dialog(json: String) -> String {
 /// 导入设置：弹系统的「打开」，返回选中的文件路径（取消返回 None）
 #[tauri::command]
 pub fn settings_pick_import() -> Option<String> {
-    pick_open_path()
+    pick_open_path("导入设置文件")
 }
 
 /// 实际在用的数据目录：优先 settings.json 的父目录。
@@ -277,7 +277,7 @@ fn desktop_dir() -> Option<PathBuf> {
 /// 用 Win32 的 GetSaveFileNameW（comdlg32），不为一个对话框引 tauri-plugin-dialog ——
 /// 那个插件还要配权限、加前端包，为一个按钮不值。
 #[cfg(target_os = "windows")]
-fn pick_save_path(default_name: &str) -> Option<PathBuf> {
+pub(crate) fn pick_save_path(dialog_title: &str, default_name: &str) -> Option<PathBuf> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
         GetSaveFileNameW, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -288,7 +288,7 @@ fn pick_save_path(default_name: &str) -> Option<PathBuf> {
     let filter: Vec<u16> = "设置文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "导出设置文件\0".encode_utf16().collect();
+    let title: Vec<u16> = format!("{dialog_title}\0").encode_utf16().collect();
 
     let mut buf = vec![0u16; 1024];
     for (i, u) in default_name.encode_utf16().enumerate() {
@@ -402,7 +402,7 @@ pub fn pick_exe_path() -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn pick_open_path() -> Option<String> {
+pub(crate) fn pick_open_path(dialog_title: &str) -> Option<String> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -412,7 +412,7 @@ fn pick_open_path() -> Option<String> {
     let filter: Vec<u16> = "设置文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "导入设置文件\0".encode_utf16().collect();
+    let title: Vec<u16> = format!("{dialog_title}\0").encode_utf16().collect();
 
     let mut buf = vec![0u16; 1024];
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
@@ -433,12 +433,12 @@ fn pick_open_path() -> Option<String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn pick_save_path(_default_name: &str) -> Option<PathBuf> {
+pub(crate) fn pick_save_path(_dialog_title: &str, _default_name: &str) -> Option<PathBuf> {
     None
 }
 
 #[cfg(not(target_os = "windows"))]
-fn pick_open_path() -> Option<String> {
+pub(crate) fn pick_open_path(_dialog_title: &str) -> Option<String> {
     None
 }
 
