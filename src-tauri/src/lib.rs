@@ -126,6 +126,7 @@ pub fn run() {
             ncm_enhance::ncm_status,
             ncm_enhance::ncm_detect_env,
             ncm_enhance::ncm_install_plugin,
+            ncm_enhance::ncm_check_update,
             ncm_enhance::ncm_pick_plugin_dir,
             ncm_enhance::ncm_plugin_location,
             ncm_enhance::ncm_lyric_info,

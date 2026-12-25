@@ -99,6 +99,7 @@ import {
   startDragging,
   ncmConfigure,
   ncmStatus,
+  ncmCheckUpdate,
   ncmInstallPlugin,
   ncmPickPluginDir,
   ncmPluginLocation,
@@ -1268,6 +1269,14 @@ function toggleTitleClean(v: boolean): void {
 /** 每行默认收起；展开状态不写入设置文件 */
 const expOpen = reactive({ clean: false, audio: false, custom: false, ncm: false })
 
+// 展开网易云增强时顺便刷新一次插件最新版本（Rust 侧 30 秒节流）
+watch(
+  () => expOpen.ncm,
+  (v) => {
+    if (v) void checkNcmUpdate()
+  },
+)
+
 const customSources = computed(() => settings.lyric.sources.filter((s) => s.kind === 'custom'))
 const csOpen = ref(false)
 const csEditingId = ref('')
@@ -1324,9 +1333,14 @@ function openCustomDoc(): void {
 }
 
 const BETTERNCM_URL = 'https://github.com/std-microblock/chromatic/tree/v2?tab=readme-ov-file'
+const NCM_PLUGIN_REPO_URL = 'https://github.com/YuuLuoLuo/LyricsFloat-ncm-plugin'
 
 function openBetterNcm(): void {
   void openLink(BETTERNCM_URL)
+}
+
+function openNcmRepo(): void {
+  void openLink(NCM_PLUGIN_REPO_URL)
 }
 
 /* ---------------------------------------------------- 网易云增强（实验性） */
@@ -1348,6 +1362,13 @@ const ncmInstalled = computed(
 async function refreshNcm(): Promise<void> {
   if (!isTauri) return
   const s = await ncmStatus()
+  if (s) ncmStatusVal.value = s
+}
+
+/** 联网查一次最新插件版本（Rust 侧 30 秒内不重复请求） */
+async function checkNcmUpdate(): Promise<void> {
+  if (!isTauri) return
+  const s = await ncmCheckUpdate()
   if (s) ncmStatusVal.value = s
 }
 
@@ -1414,8 +1435,9 @@ async function confirmNcmInstall(): Promise<void> {
   ncmBusy.value = true
   try {
     let r = await ncmInstallPlugin()
-    // 自动没找到 BetterNCM：让用户手动选插件目录再装
-    if (!r || !r.ok) {
+    // 只有自动没找到 BetterNCM 目录时才让用户手动选目录再下载一次；
+    // 下载/校验失败不让选目录，直接提示（提示里带插件仓库地址，可手动下载安装）
+    if (r && !r.ok && r.need_dir) {
       const dir = await ncmPickPluginDir()
       if (dir) r = await ncmInstallPlugin(dir)
     }
@@ -2278,6 +2300,7 @@ onMounted(async () => {
   if (isTauri) {
     void ncmConfigure(settings.lyric.ncmEnhance)
     void refreshNcm()
+    void checkNcmUpdate()
     ncmPoll = setInterval(() => void refreshNcm(), 1000)
   }
   // 启动时后台查到的更新在这里取走：没打开设置就一直不提示
@@ -2848,7 +2871,13 @@ onBeforeUnmount(() => {
                       <p class="hint">
                         借助 BetterNCM 插件直接读取网易云客户端的播放进度、歌曲信息与原生歌词，并接管词板和任务栏歌词的播放控制与进度条拖动。需要网易云 2.10.x + BetterNCM 1.x；未连接或当前播放来源不是网易云时自动回退普通模式。
                       </p>
+                      <p class="hint">
+                        插件为独立开源项目（GPL-3.0），下载安装时会从 GitHub Release 获取最新插件包，校验通过后放入 BetterNCM 插件目录。
+                      </p>
                       <div class="custom-bar">
+                        <button type="button" class="linkbtn" @click="openNcmRepo">
+                          插件仓库（GitHub）↗
+                        </button>
                         <button type="button" class="linkbtn" @click="openBetterNcm">
                           了解 BetterNCM 项目（GitHub）↗
                         </button>
@@ -2859,7 +2888,7 @@ onBeforeUnmount(() => {
                         </p>
                         <div class="custom-bar">
                           <button type="button" class="mini" :disabled="ncmBusy" @click="openNcmRisk">
-                            {{ ncmBusy ? '安装中…' : '安装增强插件' }}
+                            {{ ncmBusy ? '下载中…' : '下载安装' }}
                           </button>
                         </div>
                       </template>
@@ -2894,11 +2923,17 @@ onBeforeUnmount(() => {
                         <div class="custom-bar">
                           <button type="button" class="mini" @click="openNcmLocate">定位到插件位置</button>
                           <button type="button" class="mini" :disabled="ncmBusy" @click="openNcmRisk">
-                            重新安装
+                            {{
+                              ncmBusy
+                                ? '下载中…'
+                                : ncmStatusVal?.plugin_update_available
+                                  ? '下载更新'
+                                  : '重新安装'
+                            }}
                           </button>
                         </div>
                         <p v-if="ncmStatusVal?.plugin_update_available" class="hint">
-                          插件有更新：已安装 {{ ncmStatusVal.plugin_installed_version || settings.lyric.ncmEnhance.pluginVersion }}，最新 {{ ncmStatusVal.plugin_latest_version || '—' }}。点「重新安装」即可更新，重启网易云后生效。
+                          插件有更新：已安装 {{ ncmStatusVal.plugin_installed_version || settings.lyric.ncmEnhance.pluginVersion }}，最新 {{ ncmStatusVal.plugin_latest_version || '—' }}。点「下载更新」即可更新，重启网易云后生效。
                         </p>
                         <p v-if="settings.lyric.ncmEnhance.enabled && ncmStatusVal && !ncmStatusVal.connected" class="hint">
                           插件装好后需要重启网易云音乐；若已重启仍未连接，请确认 BetterNCM 中该插件已启用、「启用数据桥」已打开。
@@ -4920,8 +4955,9 @@ onBeforeUnmount(() => {
     <!-- 网易云增强：安装风险确认 -->
     <div v-if="ncmModal === 'risk'" class="upmodal-mask" @click.self="closeNcmModal">
       <div class="upmodal ncm-modal">
-        <p class="upmodal-title">安装网易云增强插件</p>
+        <p class="upmodal-title">下载安装网易云增强插件</p>
         <div class="ncm-warn">
+          <p>确认后会从 GitHub 下载插件包到本软件数据目录，校验通过后自动放入 BetterNCM 的插件目录（下载的临时文件会随即删除）。</p>
           <p>本功能依赖第三方插件框架 BetterNCM 向网易云客户端注入脚本，属于非官方修改：</p>
           <p>· 可能导致网易云客户端崩溃、升级后插件失效，或被安全软件误报；</p>
           <p>· 不保证账号安全；</p>
@@ -4936,7 +4972,7 @@ onBeforeUnmount(() => {
             :disabled="ncmCountdown > 0"
             @click="confirmNcmInstall"
           >
-            {{ ncmCountdown > 0 ? `我已知晓，继续安装（${ncmCountdown}s）` : '我已知晓，继续安装' }}
+            {{ ncmCountdown > 0 ? `我已知晓，继续下载（${ncmCountdown}s）` : '我已知晓，继续下载' }}
           </button>
         </div>
       </div>

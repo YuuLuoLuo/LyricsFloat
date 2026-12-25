@@ -3,7 +3,8 @@
 //! 架构（与 `future.md` 一致，入口改到实验性设置）：
 //! - 本机回环 WebSocket 服务（127.0.0.1 随机端口 + 随机 token，发现文件写在应用数据目录，
 //!   同时写到已安装插件目录的 `bridge.json`）；
-//! - BetterNCM 插件（仓库 `ncm-plugin/`，安装时从内嵌资源释放成 `plugins/lyricsfloat-enhance/`）
+//! - BetterNCM 插件（独立仓库 `YuuLuoLuo/LyricsFloat-ncm-plugin`，安装时从它的最新 Release
+//!   下载 `.plugin`，校验 SHA-256 后放进 BetterNCM 的 plugins 目录）
 //!   推送曲目、播放状态、原生歌词，并执行播放控制；
 //! - 接管判定纯函数 + 运行时覆盖：播放线程拿到插件快照时覆盖 NowPlaying；
 //!   原生歌词走 `ncm_lyric_info` 给前端，失败时由前端只回落网易云在线源；
@@ -22,10 +23,15 @@ use tauri::{AppHandle, Emitter};
 
 use crate::player::NowPlaying;
 
-pub const PLUGIN_VERSION: &str = "1.0.10";
 const PLUGIN_SLUG: &str = "lyricsfloat-enhance";
-const MANIFEST_JSON: &str = include_str!("../../ncm-plugin/manifest.json");
-const PLUGIN_JS: &str = include_str!("../../ncm-plugin/main.js");
+/// 插件独立仓库：插件源码与 .plugin 包都不再内嵌在本仓库，安装时从这里的最新 Release 下载
+const PLUGIN_REPO: &str = "YuuLuoLuo/LyricsFloat-ncm-plugin";
+const PLUGIN_RELEASES_URL: &str = "https://github.com/YuuLuoLuo/LyricsFloat-ncm-plugin/releases";
+const PLUGIN_UA: &str = concat!(
+    "LyricsFloat/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/YuuLuoLuo/LyricsFloat)"
+);
 
 /// 当前是否处于接管状态（播放线程每拍更新，媒体控制/歌词信息读它）
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1230,6 +1236,7 @@ fn status_label(g: &Inner, file_exists: bool, active: bool) -> String {
 
 #[tauri::command]
 pub fn ncm_status() -> NcmStatus {
+    let latest = release_cached_info().map(|i| i.version).unwrap_or_default();
     let g = match inner().lock() {
         Ok(g) => g,
         Err(_) => {
@@ -1243,7 +1250,7 @@ pub fn ncm_status() -> NcmStatus {
                 playing: false,
                 plugin_version: String::new(),
                 plugin_installed_version: String::new(),
-                plugin_latest_version: PLUGIN_VERSION.into(),
+                plugin_latest_version: latest,
                 plugin_update_available: false,
                 ncm_version: String::new(),
                 bn_version: String::new(),
@@ -1262,7 +1269,14 @@ pub fn ncm_status() -> NcmStatus {
     let active = active();
     let track = g.track.clone().unwrap_or_default();
     let installed_ver = installed_plugin_version(&g.plugin_path, &g.plugin_dir);
-    let update_available = !installed_ver.is_empty() && version_is_newer(&installed_ver, PLUGIN_VERSION);
+    // 只读内存缓存，不在这里联网（这个命令被前端每秒轮询）
+    let latest_info = release_cached_info();
+    let latest = latest_info.as_ref().map(|i| i.version.clone()).unwrap_or_default();
+    let update_available = !installed_ver.is_empty()
+        && latest_info
+            .as_ref()
+            .map(|i| version_is_newer(&installed_ver, &i.version))
+            .unwrap_or(false);
     NcmStatus {
         installed: g.installed,
         file_exists,
@@ -1273,7 +1287,7 @@ pub fn ncm_status() -> NcmStatus {
         playing: active && plugin_playing(&g),
         plugin_version: if hello.plugin_version.is_empty() {
             if file_exists {
-                PLUGIN_VERSION.into()
+                installed_ver.clone()
             } else {
                 String::new()
             }
@@ -1281,7 +1295,7 @@ pub fn ncm_status() -> NcmStatus {
             hello.plugin_version
         },
         plugin_installed_version: installed_ver,
-        plugin_latest_version: PLUGIN_VERSION.into(),
+        plugin_latest_version: latest,
         plugin_update_available: update_available,
         ncm_version: if hello.ncm_version.is_empty() {
             crate::ncm_enhance::detect_ncm_version()
@@ -1597,6 +1611,8 @@ pub fn ncm_pick_plugin_dir() -> Option<String> {
 #[derive(Clone, Debug, Serialize)]
 pub struct NcmInstallResult {
     pub ok: bool,
+    /// 没找到 BetterNCM 目录、需要前端让用户手动选目录再装一次
+    pub need_dir: bool,
     pub message: String,
     pub plugin_dir: String,
     pub plugin_path: String,
@@ -1617,49 +1633,396 @@ fn normalize_plugins_dir(input: &str) -> PathBuf {
     p
 }
 
-#[tauri::command]
-pub fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
-    let env = env_info_inner();
-    let plugins = match dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(d) => normalize_plugins_dir(d),
-        None => {
-            let (bn_base, auto) = find_betterncm();
-            if bn_base.is_none() && !auto.is_dir() {
-                return NcmInstallResult {
-                    ok: false,
-                    message: "未检测到 BetterNCM（默认在 C:\\betterncm），请手动选择插件目录".into(),
-                    plugin_dir: String::new(),
-                    plugin_path: String::new(),
-                    plugin_version: PLUGIN_VERSION.into(),
-                    ncm_version: env.ncm_version,
-                    bn_version: env.bn_version,
-                };
+/* ------------------------------------------------ 远端 Release（下载式安装） */
+
+#[derive(Clone, Debug, Default)]
+struct ReleaseInfo {
+    version: String,
+    plugin_name: String,
+    plugin_url: String,
+    sha256: String,
+}
+
+struct ReleaseCache {
+    at: Instant,
+    ok: bool,
+    info: Option<ReleaseInfo>,
+}
+
+/// 最新插件版本缓存：每次轮询状态都打 GitHub API 会被限流（匿名 60 次/小时）
+static RELEASE: Mutex<Option<ReleaseCache>> = Mutex::new(None);
+const RELEASE_OK_TTL: Duration = Duration::from_secs(30 * 60);
+const RELEASE_FAIL_TTL: Duration = Duration::from_secs(5 * 60);
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// SHA-256（FIPS 180-4）：校验下载下来的插件包
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn github_get(url: &str, accept: &str, max: usize) -> Result<Vec<u8>, String> {
+    let agent = crate::lyrics::build_agent(Duration::from_secs(8), Duration::from_secs(20));
+    let resp = agent
+        .get(url)
+        .set("User-Agent", PLUGIN_UA)
+        .set("Accept", accept)
+        .call()
+        .map_err(|e| format!("{e}"))?;
+    let code = resp.status();
+    if code != 200 {
+        return Err(format!("HTTP {code}"));
+    }
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take((max + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{e}"))?;
+    if buf.len() > max {
+        return Err("响应过大".into());
+    }
+    Ok(buf)
+}
+
+/// 从 release JSON 解析资产：优先用 API 的 `digest`（`sha256:<hex>`），
+/// 没有时用 Release 附带的 `.sha256` 文件内容。拿不到校验值就拒绝安装。
+fn parse_release(v: &serde_json::Value, sha_file: Option<&str>) -> Result<ReleaseInfo, String> {
+    let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let version = tag.trim_start_matches('v').trim().to_string();
+    if version.is_empty() {
+        return Err("Release 缺少版本号".into());
+    }
+    let want = format!("{PLUGIN_SLUG}-{version}.plugin");
+    let assets = v
+        .get("assets")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut plugin_url = String::new();
+    let mut sha = String::new();
+    for a in &assets {
+        let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if name != want {
+            continue;
+        }
+        plugin_url = a
+            .get("browser_download_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(d) = a.get("digest").and_then(|x| x.as_str()) {
+            if let Some(rest) = d.strip_prefix("sha256:") {
+                sha = rest.trim().to_ascii_lowercase();
             }
-            auto
+        }
+    }
+    if plugin_url.is_empty() {
+        return Err(format!("Release {tag} 里没有 {want} 资产"));
+    }
+    if sha.is_empty() {
+        if let Some(text) = sha_file {
+            sha = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+        }
+    }
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("Release {tag} 没有可用的 SHA-256 校验值"));
+    }
+    Ok(ReleaseInfo {
+        version,
+        plugin_name: want,
+        plugin_url,
+        sha256: sha,
+    })
+}
+
+fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+    let url = format!("https://api.github.com/repos/{PLUGIN_REPO}/releases/latest");
+    let buf = github_get(&url, "application/vnd.github+json", 512 * 1024)?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&buf).map_err(|e| format!("解析 Release 信息失败：{e}"))?;
+    match parse_release(&v, None) {
+        Ok(info) => Ok(info),
+        Err(first) => {
+            // API 没给 digest：下载 Release 里的 .sha256 资产再试一次
+            let sha_url = v
+                .get("assets")
+                .and_then(|x| x.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|a| {
+                            a.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|n| n.ends_with(".sha256"))
+                                .unwrap_or(false)
+                        })
+                        .and_then(|a| a.get("browser_download_url"))
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                });
+            match sha_url {
+                Some(su) => {
+                    let text = github_get(&su, "application/octet-stream", 4096)?;
+                    let text = String::from_utf8_lossy(&text).to_string();
+                    parse_release(&v, Some(&text))
+                }
+                None => Err(first),
+            }
+        }
+    }
+}
+
+fn release_cached_info() -> Option<ReleaseInfo> {
+    RELEASE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|c| c.info.clone()))
+}
+
+/// 取最新插件信息：`force=false` 时走缓存（成功 30 分钟 / 失败 5 分钟）。
+/// 查询失败时保留上一次成功的结果，返回 None 表示从未查到过。
+fn latest_release(force: bool) -> Option<ReleaseInfo> {
+    if !force {
+        if let Ok(g) = RELEASE.lock() {
+            if let Some(c) = g.as_ref() {
+                let ttl = if c.ok { RELEASE_OK_TTL } else { RELEASE_FAIL_TTL };
+                if c.at.elapsed() < ttl {
+                    return c.info.clone();
+                }
+            }
+        }
+    }
+    let res = fetch_latest_release();
+    let (ok, info, err) = match res {
+        Ok(i) => (true, Some(i), None),
+        Err(e) => (false, release_cached_info(), Some(e)),
+    };
+    if let Ok(mut g) = RELEASE.lock() {
+        *g = Some(ReleaseCache {
+            at: Instant::now(),
+            ok,
+            info: info.clone(),
+        });
+    }
+    if let Some(e) = err {
+        log_warn(&format!("获取插件最新版本失败：{e}"));
+    }
+    info
+}
+
+/// 前端进入设置页 / 安装后调用：刷新一次最新插件版本（30 秒内不重复打 GitHub）
+#[tauri::command]
+pub async fn ncm_check_update() -> NcmStatus {
+    let fresh = RELEASE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.at.elapsed() < Duration::from_secs(30)))
+        .unwrap_or(false);
+    if !fresh {
+        let _ = tauri::async_runtime::spawn_blocking(|| latest_release(true)).await;
+    }
+    ncm_status()
+}
+
+fn ncm_install_fail(
+    message: String,
+    env: &NcmEnvInfo,
+    plugins: Option<&Path>,
+    version: &str,
+) -> NcmInstallResult {
+    NcmInstallResult {
+        ok: false,
+        need_dir: false,
+        message,
+        plugin_dir: plugins.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        plugin_path: String::new(),
+        plugin_version: version.to_string(),
+        ncm_version: env.ncm_version.clone(),
+        bn_version: env.bn_version.clone(),
+    }
+}
+
+/// 从 GitHub Release 下载插件包到软件数据目录 → 校验 SHA-256 → 放进 BetterNCM 插件目录 → 删掉下载的临时文件
+fn install_from_release(plugins: &Path, env: &NcmEnvInfo) -> NcmInstallResult {
+    let manual_hint = format!("也可以前往 {PLUGIN_RELEASES_URL} 手动下载安装");
+    let info = match latest_release(true) {
+        Some(i) => i,
+        None => {
+            return ncm_install_fail(
+                format!("获取插件最新版本失败，请检查网络后重试；{manual_hint}"),
+                env,
+                Some(plugins),
+                "",
+            )
         }
     };
-    // BetterNCM 只识别 plugins 目录下的 .plugin 压缩包（启动时解包到 plugins_runtime/<slug>/ 运行），
-    // 裸目录不会被扫描到，所以这里打一个 store 方式的 zip 包写入
-    let pkg_name = format!("{PLUGIN_SLUG}-{PLUGIN_VERSION}.plugin");
-    let target = plugins.join(&pkg_name);
-    let zip = build_plugin_zip(&[
-        ("manifest.json", MANIFEST_JSON.as_bytes()),
-        ("main.js", PLUGIN_JS.as_bytes()),
-    ]);
-    let write_res = std::fs::create_dir_all(&plugins).and_then(|_| std::fs::write(&target, &zip));
-    if let Err(e) = write_res {
-        return NcmInstallResult {
-            ok: false,
-            message: format!("写入插件文件失败：{e}"),
-            plugin_dir: plugins.to_string_lossy().to_string(),
-            plugin_path: target.to_string_lossy().to_string(),
-            plugin_version: PLUGIN_VERSION.into(),
-            ncm_version: env.ncm_version,
-            bn_version: env.bn_version,
-        };
+    let pkg_name = info.plugin_name.clone();
+    let Some(data) = crate::settings_io::data_dir() else {
+        return ncm_install_fail(
+            "找不到软件数据目录，无法下载插件".into(),
+            env,
+            Some(plugins),
+            &info.version,
+        );
+    };
+    let tmp_dir = data.join("ncm-plugin");
+    let tmp = tmp_dir.join(format!("{pkg_name}.part"));
+    let cleanup_tmp = || {
+        let _ = std::fs::remove_file(&tmp);
+        // 目录空了就顺手删掉，不留痕迹
+        let _ = std::fs::remove_dir(&tmp_dir);
+    };
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    // 下载（最大 8MB，防止异常响应把内存吃满）
+    let bytes = match github_get(&info.plugin_url, "application/octet-stream", 8 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            cleanup_tmp();
+            log_warn(&format!("插件下载失败：{e}"));
+            return ncm_install_fail(
+                format!("下载插件失败（{e}）。请检查网络后重试；{manual_hint}"),
+                env,
+                Some(plugins),
+                &info.version,
+            );
+        }
+    };
+    // 先落到数据目录的临时文件，再校验（校验的是即将写进 BetterNCM 的这份字节）
+    if let Err(e) = std::fs::write(&tmp, &bytes) {
+        cleanup_tmp();
+        return ncm_install_fail(
+            format!("保存下载文件失败：{e}；{manual_hint}"),
+            env,
+            Some(plugins),
+            &info.version,
+        );
     }
-    // 清掉同名的旧版本包，避免 BetterNCM 扫到两个同 slug 插件
-    if let Ok(rd) = std::fs::read_dir(&plugins) {
+    let hash = hex_lower(&sha256(&bytes));
+    if hash != info.sha256 {
+        cleanup_tmp();
+        log_warn(&format!(
+            "插件包校验失败：期望 {}，实际 {hash}",
+            info.sha256
+        ));
+        return ncm_install_fail(
+            format!("下载的插件校验失败（SHA-256 不匹配），已取消安装；{manual_hint}"),
+            env,
+            Some(plugins),
+            &info.version,
+        );
+    }
+    if !(bytes.len() > 22 && bytes.starts_with(b"PK\x03\x04")) {
+        cleanup_tmp();
+        return ncm_install_fail(
+            format!("下载的文件不是有效的插件包，已取消安装；{manual_hint}"),
+            env,
+            Some(plugins),
+            &info.version,
+        );
+    }
+    // 写进 BetterNCM 的插件目录：先写同目录临时文件再改名，避免留下半个包
+    let target = plugins.join(&pkg_name);
+    let staging = plugins.join(format!(".{pkg_name}.tmp"));
+    let res = std::fs::create_dir_all(plugins)
+        .and_then(|_| std::fs::write(&staging, &bytes))
+        .and_then(|_| std::fs::rename(&staging, &target));
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&staging);
+        cleanup_tmp();
+        return ncm_install_fail(
+            format!("写入插件目录失败：{e}"),
+            env,
+            Some(plugins),
+            &info.version,
+        );
+    }
+    // 安装完成：数据目录里的下载文件自动删除
+    cleanup_tmp();
+    // 清掉旧版本包，避免 BetterNCM 扫到两个同 slug 插件
+    if let Ok(rd) = std::fs::read_dir(plugins) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
             if name == pkg_name {
@@ -1691,16 +2054,57 @@ pub fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
         g.installed = true;
     }
     write_discovery();
-    log_info(&format!("插件已安装到 {plugin_path_s}"));
+    log_info(&format!(
+        "插件 {} 已下载校验并安装到 {plugin_path_s}",
+        info.version
+    ));
     NcmInstallResult {
         ok: true,
-        message: "已安装，重启网易云音乐后生效".into(),
+        need_dir: false,
+        message: "已下载并安装，重启网易云音乐后生效".into(),
         plugin_dir: plugin_dir_s,
         plugin_path: plugin_path_s,
-        plugin_version: PLUGIN_VERSION.into(),
-        ncm_version: env.ncm_version,
-        bn_version: env.bn_version,
+        plugin_version: info.version,
+        ncm_version: env.ncm_version.clone(),
+        bn_version: env.bn_version.clone(),
     }
+}
+
+#[tauri::command]
+pub async fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
+    let env = env_info_inner();
+    let plugins = match dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => normalize_plugins_dir(d),
+        None => {
+            let (bn_base, auto) = find_betterncm();
+            if bn_base.is_none() && !auto.is_dir() {
+                return NcmInstallResult {
+                    ok: false,
+                    need_dir: true,
+                    message: "未检测到 BetterNCM（默认在 C://betterncm），请手动选择插件目录".into(),
+                    plugin_dir: String::new(),
+                    plugin_path: String::new(),
+                    plugin_version: String::new(),
+                    ncm_version: env.ncm_version,
+                    bn_version: env.bn_version,
+                };
+            }
+            auto
+        }
+    };
+    let env2 = env.clone();
+    tauri::async_runtime::spawn_blocking(move || install_from_release(&plugins, &env2))
+        .await
+        .unwrap_or_else(|e| NcmInstallResult {
+            ok: false,
+            need_dir: false,
+            message: format!("安装线程异常：{e}"),
+            plugin_dir: String::new(),
+            plugin_path: String::new(),
+            plugin_version: String::new(),
+            ncm_version: env.ncm_version,
+            bn_version: env.bn_version,
+        })
 }
 
 /// 版本号比较：a 比 b 旧则 true（按数字段比较，如 1.0.4 < 1.0.5）
@@ -1776,83 +2180,6 @@ fn find_plugin_pkg(plugin_dir: &str) -> Option<PathBuf> {
     None
 }
 
-/// 构建 BetterNCM 的 `.plugin` 包（标准 ZIP，store 不压缩，避免引入额外依赖）
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn build_plugin_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut central: Vec<u8> = Vec::new();
-    // 固定时间戳 1980-01-01 00:00，保证产物可复现
-    let dos_time: u16 = 0;
-    let dos_date: u16 = 0x0021;
-    for (name, data) in entries {
-        let name_b = name.as_bytes();
-        let crc = crc32(data);
-        let size = data.len() as u32;
-        let offset = out.len() as u32;
-        // 本地文件头
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = store
-        out.extend_from_slice(&dos_time.to_le_bytes());
-        out.extend_from_slice(&dos_date.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(name_b);
-        out.extend_from_slice(data);
-        // 中央目录项
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&dos_time.to_le_bytes());
-        central.extend_from_slice(&dos_date.to_le_bytes());
-        central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attr
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name_b);
-    }
-    let cd_offset = out.len() as u32;
-    let cd_size = central.len() as u32;
-    out.extend_from_slice(&central);
-    // 目录结束记录
-    let n = entries.len() as u16;
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&n.to_le_bytes());
-    out.extend_from_slice(&n.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
-}
-
 /// 在资源管理器里定位插件目录（选中该文件夹，不删除任何文件）
 #[tauri::command]
 pub fn ncm_plugin_location(path: String) -> bool {
@@ -1918,18 +2245,53 @@ mod tests {
     }
 
     #[test]
-    fn plugin_zip_is_valid_store_archive() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        let zip = build_plugin_zip(&[
-            ("manifest.json", MANIFEST_JSON.as_bytes()),
-            ("main.js", PLUGIN_JS.as_bytes()),
-        ]);
-        assert_eq!(&zip[0..4], &[0x50, 0x4b, 0x03, 0x04]);
-        let n = zip.len();
-        assert_eq!(&zip[n - 22..n - 18], &[0x50, 0x4b, 0x05, 0x06]);
-        let count = u16::from_le_bytes([zip[n - 12], zip[n - 11]]);
-        assert_eq!(count, 2);
-        assert!(zip.windows(13).any(|w| w == b"manifest.json"));
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            hex_lower(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_lower(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_lower(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn parse_release_prefers_digest_then_sha_file() {
+        let digest = "a".repeat(64);
+        // 有 API digest：不需要 .sha256 文件
+        let v = serde_json::json!({
+            "tag_name": "v1.2.3",
+            "assets": [
+                { "name": "lyricsfloat-enhance-1.2.3.plugin", "browser_download_url": "https://example.com/p.plugin", "digest": format!("sha256:{digest}") },
+                { "name": "lyricsfloat-enhance-1.2.3.plugin.sha256", "browser_download_url": "https://example.com/p.sha256" }
+            ]
+        });
+        let info = parse_release(&v, None).expect("parse");
+        assert_eq!(info.version, "1.2.3");
+        assert_eq!(info.plugin_name, "lyricsfloat-enhance-1.2.3.plugin");
+        assert_eq!(info.plugin_url, "https://example.com/p.plugin");
+        assert_eq!(info.sha256, digest);
+
+        // 没有 digest：用 .sha256 文本（sha256sum 格式带文件名）
+        let sha_b = "b".repeat(64);
+        let v2 = serde_json::json!({
+            "tag_name": "v1.2.3",
+            "assets": [
+                { "name": "lyricsfloat-enhance-1.2.3.plugin", "browser_download_url": "https://example.com/p.plugin" }
+            ]
+        });
+        assert!(parse_release(&v2, None).is_err());
+        let info2 = parse_release(&v2, Some(&format!("{sha_b}  lyricsfloat-enhance-1.2.3.plugin\n"))).expect("parse sha file");
+        assert_eq!(info2.sha256, sha_b);
+
+        // 资产名和版本对不上：报错
+        let v3 = serde_json::json!({ "tag_name": "v2.0.0", "assets": [] });
+        assert!(parse_release(&v3, None).is_err());
     }
 
     #[test]

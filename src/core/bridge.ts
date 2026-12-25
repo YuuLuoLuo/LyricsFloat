@@ -961,6 +961,7 @@ export interface NcmEnvInfo {
 
 export interface NcmInstallResult {
   ok: boolean
+  need_dir: boolean
   message: string
   plugin_dir: string
   plugin_path: string
@@ -1004,6 +1005,12 @@ export async function ncmStatus(): Promise<NcmStatus | null> {
 export async function ncmDetectEnv(): Promise<NcmEnvInfo | null> {
   if (!isTauri) return null
   return call<NcmEnvInfo>('ncm_detect_env')
+}
+
+/** 进入设置页 / 展开网易云增强时刷新最新插件版本（Rust 侧 30 秒节流） */
+export async function ncmCheckUpdate(): Promise<NcmStatus | null> {
+  if (!isTauri) return null
+  return call<NcmStatus>('ncm_check_update')
 }
 
 export async function ncmInstallPlugin(dir?: string): Promise<NcmInstallResult | null> {
