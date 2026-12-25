@@ -165,9 +165,7 @@ Windows 下 cargo 找不到 MSVC 环境时，先执行 `source scripts/msvc-env.
 
 ## 许可协议
 
-LyricsFloat 本体使用 [MIT](LICENSE) 许可。
-
-配合使用的「网易云增强」BetterNCM 插件是独立项目 [LyricsFloat-ncm-plugin](https://github.com/YuuLuoLuo/LyricsFloat-ncm-plugin)，采用 GPL-3.0 许可。
+[MIT](LICENSE)
 
 ## 关于
 
