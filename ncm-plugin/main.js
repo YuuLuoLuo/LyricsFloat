@@ -22,7 +22,7 @@
     else if (typeof window !== 'undefined' && window.plugin) pluginRef = window.plugin
   } catch (e) {}
 
-  var VERSION = '1.0.2'
+  var VERSION = '1.0.5'
   var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
   var DISCOVERY_NAME = 'bridge.json'
 
@@ -47,15 +47,28 @@
   var tickTimer = null
   var lastSentStateAt = 0
   var diagAt = 0
+  var liveNow = null            // 面板显示用：最近一拍读到的曲目/状态
+  var lastLyricStatus = ''      // 面板显示用：最近一次原生歌词状态
+  var panelTimer = null
+  var panelUpdate = null
 
   // 原生播放器事件（audioplayer）：Load / PlayProgress / PlayState
   // state: 1 播放中，2 暂停（与客户端内置桌面歌词一致）
   var audioEv = { known: false, playing: false, posRaw: 0, durRaw: 0, at: 0 }
 
+  var logBuf = []
+
   function log() {
     try {
-      var args = ['[LyricsFloat桥]'].concat([].slice.call(arguments))
-      console.log.apply(console, args)
+      var args = [].slice.call(arguments).map(function (a) {
+        return typeof a === 'string' ? a : (function () { try { return JSON.stringify(a) } catch (e) { return String(a) } })()
+      })
+      var d = new Date()
+      var ts = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2) + ':' + ('0' + d.getSeconds()).slice(-2)
+      logBuf.push(ts + ' ' + args.join(' '))
+      if (logBuf.length > 80) logBuf.shift()
+      var out = ['[LyricsFloat桥]'].concat(args)
+      console.log.apply(console, out)
     } catch (e) {}
   }
 
@@ -260,44 +273,99 @@
   }
 
   /** 2.10.x：客户端是 React + dva，播放状态在根组件的 app._models（namespace 'playing'）里 */
-  function findAppModels() {
+  function fiberKeyOf(el) {
+    if (!el) return ''
     try {
-      var rootEl = document.querySelector('#root > *') || document.querySelector('#root')
-      if (!rootEl) return null
-      var keys = Object.keys(rootEl)
-      var instKey = ''
+      var keys = Object.keys(el)
       for (var i = 0; i < keys.length; i++) {
         if (keys[i].indexOf('__reactInternalInstance$') === 0 || keys[i].indexOf('__reactFiber$') === 0) {
-          instKey = keys[i]
-          break
+          return keys[i]
         }
-      }
-      if (!instKey) return null
-      var top = rootEl[instKey]
-      while (top && top.return) top = top.return
-      var queue = [top]
-      var seen = 0
-      while (queue.length && seen++ < 4000) {
-        var f = queue.shift()
-        if (!f) continue
-        var props = f.memoizedProps || f.pendingProps
-        if (props) {
-          if (props.app && props.app._models) return props.app._models
-          var ch = props.children
-          if (Array.isArray(ch)) {
-            for (var j = 0; j < ch.length; j++) {
-              var pj = ch[j] && ch[j].props
-              if (pj && pj.app && pj.app._models) return pj.app._models
-            }
-          } else if (ch && ch.props && ch.props.app && ch.props.app._models) {
-            return ch.props.app._models
-          }
-        }
-        if (f.child) queue.push(f.child)
-        if (f.sibling) queue.push(f.sibling)
       }
     } catch (e) {}
+    return ''
+  }
+
+  function searchModelsFromFiber(start) {
+    var top = start
+    while (top && top.return) top = top.return
+    var queue = [top]
+    var seen = 0
+    while (queue.length && seen++ < 6000) {
+      var f = queue.shift()
+      if (!f) continue
+      var props = f.memoizedProps || f.pendingProps
+      if (props) {
+        if (props.app && props.app._models) return props.app._models
+        var ch = props.children
+        if (Array.isArray(ch)) {
+          for (var j = 0; j < ch.length; j++) {
+            var pj = ch[j] && ch[j].props
+            if (pj && pj.app && pj.app._models) return pj.app._models
+          }
+        } else if (ch && ch.props && ch.props.app && ch.props.app._models) {
+          return ch.props.app._models
+        }
+      }
+      if (f.child) queue.push(f.child)
+      if (f.sibling) queue.push(f.sibling)
+    }
     return null
+  }
+
+  function findAppModels() {
+    var sels = ['#root > *', '#app > *', '#app', '.m-player', '.m-playbar', '.m-player .prg', 'body > div']
+    for (var i = 0; i < sels.length; i++) {
+      try {
+        var el = document.querySelector(sels[i])
+        if (!el) continue
+        var k = fiberKeyOf(el)
+        if (!k) continue
+        var ms = searchModelsFromFiber(el[k])
+        if (ms) return ms
+      } catch (e) {}
+    }
+    return null
+  }
+
+  /** BetterNCM 提供的当前歌曲（getPlayingSong/getPlaying），最省事的来源 */
+  function readFromBnNcm() {
+    try {
+      if (typeof betterncm === 'undefined' || !betterncm.ncm) return null
+      var ncm = betterncm.ncm
+      var raw = null
+      try { if (typeof ncm.getPlayingSong === 'function') raw = ncm.getPlayingSong() } catch (e) {}
+      if (!raw || typeof raw !== 'object') {
+        try { if (typeof ncm.getPlaying === 'function') raw = ncm.getPlaying() } catch (e2) {}
+      }
+      if (!raw || typeof raw !== 'object') return null
+      var d = raw.data && typeof raw.data === 'object' ? raw.data : (raw.song && typeof raw.song === 'object' ? raw.song : raw)
+      var id = d.id || d.songId || d.trackId || raw.id || ''
+      var title = d.name || d.title || d.songName || raw.name || raw.title || ''
+      if (!title && !id) return null
+      var artist = ''
+      try { artist = artistsOf(d) || artistsOf(raw) } catch (e3) {}
+      if (!artist && Array.isArray(raw.artists)) {
+        artist = raw.artists.map(function (a) { return a && (a.name || a) }).filter(Boolean).join(' / ')
+      }
+      var dur = Number(d.dt || d.duration || d.durationMs || raw.duration || 0)
+      if (dur > 0 && dur < 1000) dur = dur * 1000
+      var album = (d.al && d.al.name) || (d.album && d.album.name) || d.albumName || ''
+      return {
+        songId: String(id || ('title:' + title + '\u0001' + artist)),
+        title: title,
+        artist: artist,
+        album: album,
+        coverUrl: coverOf(d),
+        durationMs: dur,
+        pureMusic: false,
+        playing: false,
+        positionMs: 0,
+        rate: 1,
+      }
+    } catch (e) {
+      return null
+    }
   }
 
   function readFromModels() {
@@ -329,6 +397,60 @@
       playing: typeof st.playing === 'boolean' ? st.playing : false,
       positionMs: Math.max(0, pos),
       rate: 1,
+    }
+  }
+
+  /** DOM 兜底：从播放条元素里抓歌名/歌手/歌曲ID/时长（2.10.x 播放条） */
+  function readFromDom() {
+    try {
+      var bar = document.querySelector('.m-playbar') || document.querySelector('.m-player')
+      if (!bar) return null
+      var nameEl =
+        bar.querySelector('.words .name') ||
+        bar.querySelector('.name') ||
+        bar.querySelector('[class*="song-name"]') ||
+        bar.querySelector('[class*="track-name"]') ||
+        bar.querySelector('[class*="songName"]')
+      var title = ''
+      var id = ''
+      if (nameEl) {
+        title = (nameEl.getAttribute('title') || nameEl.textContent || '').trim()
+        var href = nameEl.getAttribute('href') || ''
+        var m = href.match(/[?&]id=(\d+)/) || href.match(/\/song\/(\d+)/)
+        if (m) id = m[1]
+      }
+      if (!title) {
+        var resEl = bar.querySelector('[data-res-id], [data-song-id], [data-id]')
+        if (resEl) {
+          id = resEl.getAttribute('data-res-id') || resEl.getAttribute('data-song-id') || resEl.getAttribute('data-id') || ''
+        }
+      }
+      if (!title && !id) return null
+      var byEl = bar.querySelector('.words .by') || bar.querySelector('.by')
+      var artist = (byEl && byEl.textContent ? byEl.textContent : '').replace(/^\s*-\s*/, '').trim()
+      var durMs = 0
+      var dsc = bar.querySelector('.time .dsc') || bar.querySelector('.time em') || bar.querySelector('.time')
+      if (dsc) {
+        var mm = String(dsc.textContent || '').match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/)
+        if (mm) durMs = mm[3] ? (Number(mm[1]) * 3600 + Number(mm[2]) * 60 + Number(mm[3])) * 1000 : (Number(mm[1]) * 60 + Number(mm[2])) * 1000
+      }
+      var imgEl = bar.querySelector('.head img') || bar.querySelector('img')
+      var cover = (imgEl && imgEl.getAttribute('src')) || ''
+      if (!id && !title) return null
+      return {
+        songId: id || ('title:' + title + '\u0001' + artist),
+        title: title,
+        artist: artist,
+        album: '',
+        coverUrl: cover,
+        durationMs: durMs,
+        pureMusic: false,
+        playing: false,
+        positionMs: 0,
+        rate: 1,
+      }
+    } catch (e) {
+      return null
     }
   }
 
@@ -537,6 +659,21 @@
   }
 
   async function readPlayer() {
+    // -1) BetterNCM 自带的当前歌曲接口（最可靠）
+    var bp = readFromBnNcm()
+    if (bp && (bp.title || /^\d+$/.test(bp.songId))) {
+      if (!bp.title || !bp.artist || !bp.coverUrl || !bp.durationMs) {
+        var bd = /^\d+$/.test(bp.songId) ? await fetchTrackDetail(bp.songId) : null
+        if (bd) {
+          bp.title = bp.title || bd.title
+          bp.artist = bp.artist || bd.artist
+          bp.album = bp.album || bd.album
+          bp.coverUrl = bp.coverUrl || bd.coverUrl
+          bp.durationMs = bp.durationMs || bd.durationMs
+        }
+      }
+      return bp
+    }
     // 0) 2.10.x React/dva 播放模型
     var mp = readFromModels()
     if (mp && mp.songId) {
@@ -551,6 +688,21 @@
         }
       }
       return mp
+    }
+    // 0.5) DOM 播放条兜底（React 结构拿不到时）
+    var dp = readFromDom()
+    if (dp && dp.songId) {
+      if (!dp.title || !dp.artist || !dp.coverUrl || !dp.durationMs) {
+        var dd = /^\d+$/.test(dp.songId) ? await fetchTrackDetail(dp.songId) : null
+        if (dd) {
+          dp.title = dp.title || dd.title
+          dp.artist = dp.artist || dd.artist
+          dp.album = dp.album || dd.album
+          dp.coverUrl = dp.coverUrl || dd.coverUrl
+          dp.durationMs = dp.durationMs || dd.durationMs
+        }
+      }
+      return dp
     }
     // 1) 3.x / 2.x webpack store
     var st = storeState()
@@ -683,6 +835,14 @@
         fetchLyric(track.songId).then(function (res) {
           if (disposed || lastLyricFor !== res.songId) return
           lyricCache = res
+          lastLyricStatus =
+            res.status === 'ready'
+              ? '原生歌词：已就绪'
+              : res.status === 'pure'
+                ? '纯音乐，无歌词'
+                : res.status === 'fail'
+                  ? '原生歌词获取失败（将回落在线源）'
+                  : res.status
           wsSend({
             type: 'lyric',
             songId: res.songId,
@@ -734,9 +894,19 @@
         diagAt = Date.now()
         log('暂未读到播放信息')
       }
+      writeDiag(false)
       return
     }
+    liveNow = {
+      title: p.title || '',
+      artist: p.artist || '',
+      songId: p.songId || '',
+      playing: !!p.playing,
+      positionMs: p.positionMs || 0,
+      durationMs: p.durationMs || 0,
+    }
     if (p.songId) sendTrackIfChanged(p)
+    writeDiag(false)
     var now = Date.now()
     if (
       now - lastSentStateAt >= 180 ||
@@ -759,7 +929,22 @@
 
   /* ------------------------------------------------------------ 配置页 */
 
+  function fmtTime(ms) {
+    var t = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+    var m = Math.floor(t / 60)
+    var sec = t % 60
+    return m + ':' + ('0' + sec).slice(-2)
+  }
+
+  function bridgeConnected() {
+    return !!(ws && ws.readyState === 1)
+  }
+
   function onConfig() {
+    if (panelTimer) {
+      clearInterval(panelTimer)
+      panelTimer = null
+    }
     var styleId = 'lyricsfloat-bridge-style'
     if (!document.getElementById(styleId)) {
       var st = document.createElement('style')
@@ -774,7 +959,17 @@
         '.lf-switch input:checked+.lf-track{background:rgba(127,212,255,.38);}' +
         '.lf-switch input:checked+.lf-track .lf-knob{transform:translateX(18px);background:#a9d6ff;}' +
         '.lf-switch input:focus-visible+.lf-track{outline:2px solid rgba(127,212,255,.7);outline-offset:2px;}' +
-        '.lf-cfg-desc{margin:10px 0 0;font-size:12px;color:#999;line-height:1.7;max-width:460px;}'
+        '.lf-cfg-desc{margin:10px 0 0;font-size:12px;color:#999;line-height:1.7;max-width:460px;}' +
+        '.lf-panel{margin-top:18px;padding-top:14px;border-top:1px solid rgba(255,255,255,.09);}' +
+        '.lf-panel-title{font-size:13px;font-weight:600;color:rgba(255,255,255,.9);margin:0 0 8px;}' +
+        '.lf-kv{display:flex;gap:10px;font-size:12px;line-height:1.9;color:rgba(255,255,255,.8);}' +
+        '.lf-kv .k{flex:none;width:64px;color:rgba(255,255,255,.42);}' +
+        '.lf-kv .v{min-width:0;word-break:break-all;}' +
+        '.lf-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px;background:#777;}' +
+        '.lf-dot.on{background:#7ee787;}.lf-dot.off{background:#f0883e;}' +
+        '.lf-logs{margin:8px 0 0;padding:8px 10px;max-height:180px;overflow:auto;border-radius:7px;background:rgba(0,0,0,.32);' +
+        'border:1px solid rgba(255,255,255,.07);font:11px/1.65 Consolas,"Cascadia Mono",monospace;color:rgba(255,255,255,.72);white-space:pre-wrap;word-break:break-all;}' +
+        '.lf-logs:empty::before{content:"暂无日志";color:rgba(255,255,255,.35);}'
       document.head.appendChild(st)
     }
     var wrap = document.createElement('div')
@@ -802,6 +997,7 @@
       lastLyricFor = ''
       sendHello()
       log('数据桥', enabled ? '已开启' : '已关闭')
+      if (panelUpdate) panelUpdate()
     }
     label.appendChild(cb)
     label.appendChild(track)
@@ -812,7 +1008,222 @@
     wrap.appendChild(title)
     wrap.appendChild(label)
     wrap.appendChild(desc)
+
+    // 状态与日志面板
+    var panel = document.createElement('div')
+    panel.className = 'lf-panel'
+    var pTitle = document.createElement('div')
+    pTitle.className = 'lf-panel-title'
+    pTitle.textContent = '运行状态与日志'
+    panel.appendChild(pTitle)
+    function kv(k) {
+      var row = document.createElement('div')
+      row.className = 'lf-kv'
+      var kk = document.createElement('span')
+      kk.className = 'k'
+      kk.textContent = k
+      var vv = document.createElement('span')
+      vv.className = 'v'
+      row.appendChild(kk)
+      row.appendChild(vv)
+      panel.appendChild(row)
+      return vv
+    }
+    var connEl = kv('桥连接')
+    var stateEl = kv('播放状态')
+    var trackEl = kv('当前曲目')
+    var lyricEl = kv('歌词来源')
+    var logPre = document.createElement('pre')
+    logPre.className = 'lf-logs'
+    panel.appendChild(logPre)
+    wrap.appendChild(panel)
+
+    panelUpdate = function () {
+      if (connEl) {
+        connEl.innerHTML = ''
+        var dot = document.createElement('span')
+        dot.className = 'lf-dot ' + (bridgeConnected() ? 'on' : 'off')
+        connEl.appendChild(dot)
+        connEl.appendChild(document.createTextNode(bridgeConnected() ? '已连接 LyricsFloat' : '未连接（请打开 LyricsFloat）'))
+      }
+      if (stateEl) {
+        if (!enabled) stateEl.textContent = '数据桥已关闭'
+        else if (liveNow) {
+          stateEl.textContent =
+            (liveNow.playing ? '播放中' : '未播放（暂停）') +
+            (liveNow.durationMs > 0
+              ? ' · ' + fmtTime(liveNow.positionMs) + ' / ' + fmtTime(liveNow.durationMs)
+              : '')
+        } else stateEl.textContent = '暂无数据'
+      }
+      if (trackEl) {
+        trackEl.textContent =
+          liveNow && liveNow.title
+            ? liveNow.title + (liveNow.artist ? ' - ' + liveNow.artist : '') + (liveNow.songId ? '（' + liveNow.songId + '）' : '')
+            : '未读到'
+      }
+      if (lyricEl) {
+        lyricEl.textContent = lastLyricStatus || '—'
+      }
+      if (logPre) {
+        var lines = logBuf.slice(-40)
+        var text = lines.join('\n')
+        if (logPre.textContent !== text) {
+          logPre.textContent = text
+          try { logPre.scrollTop = logPre.scrollHeight } catch (e) {}
+        }
+      }
+    }
+    panelUpdate()
+    var alive = function () { return document.body && document.body.contains(wrap) }
+    panelTimer = setInterval(function () {
+      if (!alive()) {
+        clearInterval(panelTimer)
+        panelTimer = null
+        return
+      }
+      if (panelUpdate) panelUpdate()
+    }, 800)
     return wrap
+  }
+
+  /* ------------------------------------------------------------ 诊断（写本机文件，仅在连接/排查时用） */
+
+  var diagWriteAt = 0
+  var diagWriting = false
+
+  function safeCall(fn) {
+    try { return fn() } catch (e) { return 'ERR:' + ((e && e.message) || e) }
+  }
+
+  function collectDiag() {
+    var out = {
+      v: VERSION,
+      ts: Date.now(),
+      ws: !!(ws && ws.readyState === 1),
+      enabled: enabled,
+      audioEv: safeCall(function () { return Object.assign({}, audioEv) }),
+      legacy: safeCall(function () { return typeof legacyNativeCmder !== 'undefined' && !!legacyNativeCmder }),
+      bn: safeCall(function () { return typeof betterncm !== 'undefined' && !!betterncm }),
+      title: safeCall(function () { return document.title }),
+      root: safeCall(function () {
+        var el = document.querySelector('#root > *')
+        if (!el) return null
+        return Object.keys(el).map(function (k) { return k.slice(0, 34) })
+      }),
+      models: safeCall(function () {
+        var ms = findAppModels()
+        if (!ms) return null
+        return ms.map(function (m) {
+          return {
+            ns: m && m.namespace,
+            stateKeys: m && m.state ? Object.keys(m.state).slice(0, 60) : null,
+          }
+        })
+      }),
+      playingState: safeCall(function () {
+        var ms = findAppModels()
+        if (!ms) return null
+        for (var i = 0; i < ms.length; i++) {
+          var m = ms[i]
+          if (!m || m.namespace !== 'playing' || !m.state) continue
+          var s = m.state
+          var pick = {}
+          var names = ['playing', 'playedTime', 'resourceTrackId', 'resourceName', 'resourceArtist', 'resourceDuration', 'position', 'currentTime', 'playState', 'playingState', 'trackId', 'songId']
+          for (var j = 0; j < names.length; j++) {
+            if (typeof s[names[j]] !== 'undefined') pick[names[j]] = s[names[j]]
+          }
+          return pick
+        }
+        return null
+      }),
+      store: safeCall(function () {
+        var st = storeState()
+        if (!st) return null
+        return Object.keys(st).slice(0, 50)
+      }),
+      audio: safeCall(function () {
+        var a = document.querySelector('audio')
+        if (!a) return null
+        return { paused: a.paused, currentTime: a.currentTime, duration: a.duration, readyState: a.readyState }
+      }),
+      fromModels: safeCall(function () {
+        var r = readFromModels()
+        return r ? { id: r.songId, title: r.title, artist: r.artist, dur: r.durationMs, play: r.playing, pos: r.positionMs } : null
+      }),
+      nativeState: safeCall(function () { return nativeAudioState() }),
+      player: safeCall(function () {
+        var el = document.querySelector('.m-player') || document.querySelector('.m-player-fm')
+        var has = document.querySelector('.prg .has')
+        return { playerEl: !!el, prgHas: has ? has.style.transform || has.style.width || '' : null }
+      }),
+      domProbe: safeCall(function () {
+        var sels = ['#root > *', '#root', '#app > *', '#app', '.m-playbar', '.m-player', '.m-player .prg', 'body > div']
+        var hits = {}
+        for (var i = 0; i < sels.length; i++) {
+          var el = document.querySelector(sels[i])
+          hits[sels[i]] = el ? { cls: String(el.className || '').slice(0, 60), fiber: !!fiberKeyOf(el) } : null
+        }
+        var bar = document.querySelector('.m-playbar') || document.querySelector('.m-player')
+        var txt = ''
+        try { txt = bar ? String(bar.innerText || '').replace(/\s+/g, ' ').slice(0, 200) : '' } catch (e) {}
+        var names = []
+        try {
+          var nodes = document.querySelectorAll('[class*="name"], [class*="song"], [class*="title"], [class*="track"]')
+          for (var j = 0; j < nodes.length && j < 16; j++) {
+            var n = nodes[j]
+            names.push(n.tagName + '.' + String(n.className || '').slice(0, 40) + '|' + String(n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 30))
+          }
+        } catch (e) {}
+        return { hits: hits, barText: txt, nameNodes: names }
+      }),
+      domTrack: safeCall(function () {
+        var r = readFromDom()
+        return r ? { id: r.songId, title: r.title, artist: r.artist, dur: r.durationMs } : null
+      }),
+      bnSong: safeCall(function () {
+        if (typeof betterncm === 'undefined' || !betterncm.ncm) return null
+        var out = {}
+        try { if (typeof betterncm.ncm.getPlayingSong === 'function') out.song = betterncm.ncm.getPlayingSong() } catch (e) { out.songErr = String(e) }
+        try { if (typeof betterncm.ncm.getPlaying === 'function') out.playing = betterncm.ncm.getPlaying() } catch (e2) { out.playingErr = String(e2) }
+        var t = ''
+        try { t = JSON.stringify(out) } catch (e3) { t = String(out) }
+        return t.slice(0, 1800)
+      }),
+      ncmApi: safeCall(function () {
+        return typeof betterncm !== 'undefined' && betterncm.ncm ? Object.keys(betterncm.ncm) : null
+      }),
+      winKeys: safeCall(function () {
+        return Object.keys(window).filter(function (k) {
+          return /webpack|store|play|app|model|redux|dva|react/i.test(k)
+        }).slice(0, 60)
+      }),
+    }
+    return out
+  }
+
+  function writeDiag(force) {
+    if (!force && Date.now() - diagWriteAt < 3000) return
+    if (diagWriting) return
+    diagWriteAt = Date.now()
+    var text = ''
+    try { text = JSON.stringify(collectDiag(), null, 1) } catch (e) { return }
+    var path = 'C:/betterncm/lyricsfloat-diag.json'
+    diagWriting = true
+    try {
+      if (typeof betterncm !== 'undefined' && betterncm.fs && betterncm.fs.writeFile) {
+        Promise.resolve(betterncm.fs.writeFile(path, new Blob([text], { type: 'application/json' })))
+          .catch(function () {})
+          .then(function () { diagWriting = false })
+        return
+      }
+    } catch (e) {}
+    try {
+      if (typeof betterncm_native !== 'undefined' && betterncm_native.fs && betterncm_native.fs.writeFileText) {
+        betterncm_native.fs.writeFileText(path, text)
+      }
+    } catch (e) {}
+    diagWriting = false
   }
 
   /* ------------------------------------------------------------ 生命周期 */
@@ -822,6 +1233,7 @@
   if (pluginRef && typeof pluginRef.onLoad === 'function') {
     pluginRef.onLoad(function () {
       log('loaded v' + VERSION)
+      later(function () { writeDiag(true) }, 1500)
       interval(function () { tick() }, 160)
       pingTimer = interval(function () {
         if (ws && ws.readyState === 1) wsSend({ type: 'ping', t: Date.now() })
@@ -830,6 +1242,7 @@
     })
   } else {
     log('未检测到 plugin 上下文，按开发模式启动 v' + VERSION)
+    later(function () { writeDiag(true) }, 1500)
     // 兜底：直接启动（开发/测试环境）
     interval(function () { tick() }, 160)
     pingTimer = interval(function () {
@@ -843,6 +1256,7 @@
     try {
       pluginRef.onUnload(function () {
         disposed = true
+        if (panelTimer) { clearInterval(panelTimer); panelTimer = null }
         try { if (ws) ws.close() } catch (e) {}
         timers.forEach(function (t) { clearTimeout(t); clearInterval(t) })
         try { delete window.__lyricsfloat_bridge } catch (e) {}

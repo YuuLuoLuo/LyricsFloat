@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::player::NowPlaying;
 
-pub const PLUGIN_VERSION: &str = "1.0.2";
+pub const PLUGIN_VERSION: &str = "1.0.5";
 const PLUGIN_SLUG: &str = "lyricsfloat-enhance";
 const MANIFEST_JSON: &str = include_str!("../../ncm-plugin/manifest.json");
 const PLUGIN_JS: &str = include_str!("../../ncm-plugin/main.js");
@@ -633,6 +633,7 @@ fn handle_message(app: &AppHandle, authed: &mut bool, v: &serde_json::Value) -> 
     match ty {
         "track" => {
             if let Ok(track) = serde_json::from_value::<NcmTrack>(v.clone()) {
+                let mut changed_log = None;
                 if let Ok(mut g) = inner().lock() {
                     g.last_seen = Some(Instant::now());
                     let changed = g
@@ -640,11 +641,20 @@ fn handle_message(app: &AppHandle, authed: &mut bool, v: &serde_json::Value) -> 
                         .as_ref()
                         .map(|t| t.song_id != track.song_id)
                         .unwrap_or(true);
+                    if changed {
+                        changed_log = Some(format!(
+                            "收到曲目：{} - {}（{}，{}ms）",
+                            track.title, track.artist, track.song_id, track.duration_ms
+                        ));
+                    }
                     g.track = Some(track);
                     if changed {
                         g.lyric = None;
                         g.lyric_report = None;
                     }
+                }
+                if let Some(s) = changed_log {
+                    log_info(&s);
                 }
                 return true;
             }
@@ -656,14 +666,25 @@ fn handle_message(app: &AppHandle, authed: &mut bool, v: &serde_json::Value) -> 
                 .and_then(|x| x.as_f64())
                 .unwrap_or(0.0);
             let rate = v.get("rate").and_then(|x| x.as_f64()).unwrap_or(1.0);
+            let mut state_log = None;
             if let Ok(mut g) = inner().lock() {
                 g.last_seen = Some(Instant::now());
+                if state_log_needed(&g, playing) {
+                    state_log = Some(format!(
+                        "收到播放状态：{} pos={:.1}s",
+                        if playing { "播放中" } else { "暂停/未播放" },
+                        pos / 1000.0
+                    ));
+                }
                 g.state = Some(PlayInfo {
                     playing,
                     pos_ms: pos.max(0.0),
                     rate: if rate.is_finite() && rate > 0.0 { rate } else { 1.0 },
                     at: Instant::now(),
                 });
+            }
+            if let Some(s) = state_log {
+                log_info(&s);
             }
         }
         "lyric" => {
@@ -731,6 +752,51 @@ fn plugin_playing(g: &Inner) -> bool {
     g.state.as_ref().map(|s| s.playing).unwrap_or(false)
 }
 
+/// 播放状态日志：首次、状态切换或每 5 秒最多一条
+fn state_log_needed(g: &Inner, playing: bool) -> bool {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if last == 0 {
+        LAST.store((now << 1) | playing as u64, Ordering::Relaxed);
+        return true;
+    }
+    let last_playing = (last & 1) != 0;
+    let last_ms = last >> 1;
+    let _ = g;
+    if last_playing != playing || now.saturating_sub(last_ms) > 5000 {
+        LAST.store((now << 1) | playing as u64, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// 未接管原因日志：原因变化或每 5 秒最多一条
+fn log_takeover_block(reason: &str) {
+    use std::sync::atomic::AtomicU64;
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_REASON: OnceLock<Mutex<String>> = OnceLock::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let cell = LAST_REASON.get_or_init(|| Mutex::new(String::new()));
+    let mut last = match cell.lock() {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    if *last != reason || now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) > 5000 {
+        *last = reason.to_string();
+        LAST_MS.store(now, Ordering::Relaxed);
+        log_info(&format!("未接管：{reason}"));
+    }
+}
+
 fn apply_to_snapshot_inner(np: &mut NowPlaying, g: &mut Inner) -> bool {
     let source_is_ncm = source_is_ncm_app(&np.app);
     if !source_is_ncm {
@@ -747,12 +813,23 @@ fn apply_to_snapshot_inner(np: &mut NowPlaying, g: &mut Inner) -> bool {
         g.track.is_some(),
     );
     if !ok {
+        log_takeover_block(&format!(
+            "enabled={} file={} connected={} plugin_on={} source_ncm={} has_track={} app={}",
+            g.enabled,
+            file_exists,
+            connected_recently(g),
+            plugin_enabled(g),
+            source_is_ncm,
+            g.track.is_some(),
+            np.app
+        ));
         ACTIVE.store(false, Ordering::Relaxed);
         return false;
     }
     let (track, state) = match (g.track.clone(), g.state.as_ref()) {
         (Some(t), Some(s)) => (t, s),
         _ => {
+            log_takeover_block("缺少曲目或播放状态");
             ACTIVE.store(false, Ordering::Relaxed);
             return false;
         }
@@ -1188,12 +1265,20 @@ pub fn ncm_configure(
     plugin_dir: String,
     plugin_path: String,
 ) -> NcmConfigureResult {
-    let file_exists = plugin_exists(&plugin_path);
+    let mut pp = plugin_path.trim().to_string();
+    let mut file_exists = plugin_exists(&pp);
+    // 插件包升级/手动换版本后文件名会变：插件目录里能扫到就自动纠正路径
+    if !file_exists && installed {
+        if let Some(found) = find_plugin_pkg(&plugin_dir) {
+            pp = found.to_string_lossy().to_string();
+            file_exists = true;
+        }
+    }
     if let Ok(mut g) = inner().lock() {
         g.enabled = enabled;
         g.installed = installed;
         g.plugin_dir = plugin_dir.trim().to_string();
-        g.plugin_path = plugin_path.trim().to_string();
+        g.plugin_path = pp;
         if !enabled || !installed {
             ACTIVE.store(false, Ordering::Relaxed);
         }
@@ -1570,6 +1655,25 @@ pub fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
         ncm_version: env.ncm_version,
         bn_version: env.bn_version,
     }
+}
+
+/// 在插件目录里找我们的 .plugin 包（用于路径被改名的兜底）
+fn find_plugin_pkg(plugin_dir: &str) -> Option<PathBuf> {
+    let dir = Path::new(plugin_dir.trim());
+    if plugin_dir.trim().is_empty() || !dir.is_dir() {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with(PLUGIN_SLUG)
+            && name.to_ascii_lowercase().ends_with(".plugin")
+            && ent.path().is_file()
+        {
+            return Some(ent.path());
+        }
+    }
+    None
 }
 
 /// 构建 BetterNCM 的 `.plugin` 包（标准 ZIP，store 不压缩，避免引入额外依赖）
