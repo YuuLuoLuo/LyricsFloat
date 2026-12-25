@@ -799,7 +799,10 @@ pub async fn media_set(playing: bool) -> bool {
         .await
         .unwrap_or(false);
         crate::logbuf::info(&format!("媒体命令 {kind}（网易云增强）返回 {ok}"));
-        return ok;
+        if ok {
+            return true;
+        }
+        crate::logbuf::info("网易云增强控制未成功，回落 SMTC 控制");
     }
     run_ctl(if playing { "play" } else { "pause" }, move || {
         #[cfg(windows)]
@@ -830,7 +833,10 @@ pub async fn media_next() -> bool {
         .await
         .unwrap_or(false);
         crate::logbuf::info(&format!("媒体命令 next（网易云增强）返回 {ok}"));
-        return ok;
+        if ok {
+            return true;
+        }
+        crate::logbuf::info("网易云增强控制未成功，回落 SMTC 控制");
     }
     run_ctl("next", || {
         #[cfg(windows)]
@@ -854,7 +860,10 @@ pub async fn media_prev() -> bool {
         .await
         .unwrap_or(false);
         crate::logbuf::info(&format!("媒体命令 prev（网易云增强）返回 {ok}"));
-        return ok;
+        if ok {
+            return true;
+        }
+        crate::logbuf::info("网易云增强控制未成功，回落 SMTC 控制");
     }
     run_ctl("prev", || {
         #[cfg(windows)]
@@ -880,7 +889,10 @@ pub async fn media_seek(position: f64) -> bool {
         .await
         .unwrap_or(false);
         crate::logbuf::info(&format!("媒体命令 seek（网易云增强）返回 {ok}"));
-        return ok;
+        if ok {
+            return true;
+        }
+        crate::logbuf::info("网易云增强控制未成功，回落 SMTC 控制");
     }
     run_ctl("seek", move || {
         #[cfg(windows)]

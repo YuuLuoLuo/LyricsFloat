@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::player::NowPlaying;
 
-pub const PLUGIN_VERSION: &str = "1.0.8";
+pub const PLUGIN_VERSION: &str = "1.0.9";
 const PLUGIN_SLUG: &str = "lyricsfloat-enhance";
 const MANIFEST_JSON: &str = include_str!("../../ncm-plugin/manifest.json");
 const PLUGIN_JS: &str = include_str!("../../ncm-plugin/main.js");
@@ -484,7 +484,9 @@ pub fn spawn(app: AppHandle) {
 
 fn handle_conn(app: AppHandle, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    // 网易云最小化/被遮挡时渲染进程定时器会被节流，插件 ping 可能很久来一次；
+    // 这里给足空闲时间，不要因为 8 秒没消息就把连接断掉（会反复重连丢曲目/封面）
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
     // 读 HTTP 握手
     let mut req = Vec::new();
     let mut buf = [0u8; 1024];
@@ -566,9 +568,7 @@ fn handle_conn(app: AppHandle, mut stream: TcpStream) {
             g.connected = false;
             g.hello = None;
             g.last_seen = None;
-            g.track = None;
-            g.state = None;
-            g.lyric = None;
+            // 保留 track/state/lyric：连接短暂抖动或网易云后台节流时不要每 8 秒就清一次
             g.pending.clear();
             if was {
                 drop(g);

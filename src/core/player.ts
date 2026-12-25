@@ -233,6 +233,7 @@ async function loadLyric(np: NowPlaying): Promise<void> {
     runtime.coverColor = ''
     runtime.notice = ''
     runtime.loading = true
+    lastCoverTry = performance.now()
     void loadCover(token)
   }
 
@@ -451,7 +452,7 @@ function dominantColor(src: string): Promise<string> {
  * 所以取不到就隔一小会儿重试几次，别一直空着。
  */
 async function loadCover(token: number): Promise<void> {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 10; i++) {
     const url = await getCover()
     if (token !== loadToken) return
     if (url) {
@@ -468,6 +469,7 @@ async function loadCover(token: number): Promise<void> {
 
 let lastRawMs = Number.NaN
 let lastAdvanceAt = 0
+let lastCoverTry = 0
 /**
  * 最近一次真正收到 tick 的时刻（performance.now）。
  *
@@ -673,9 +675,11 @@ function applyTick(np: NowPlaying, newTrack = false): void {
   lastReportedPlaying = np.playing
   let playing = np.playing || misreport
 
-  // 媒体命令刚发成功：先按命令结果走，别干等播放器回报
+  // 媒体命令刚发成功：先按命令结果走，别干等播放器回报。
+  // 网易云增强接管时插件状态约 180ms 就回报，不能再用乐观值盖住真实状态，
+  // 否则在网易云里点暂停后软件还会继续按"播放中"跑几秒
   if (assumed) {
-    if (now >= assumed.until || np.playing === assumed.playing) {
+    if (np.ncm_active || now >= assumed.until || np.playing === assumed.playing) {
       assumed = null
     } else {
       playing = assumed.playing
@@ -739,6 +743,13 @@ function applyTick(np: NowPlaying, newTrack = false): void {
   runtime.rawPosition = rawSec
   runtime.duration = np.duration
   runtime.ncmActive = !!np.ncm_active
+
+  // 封面一直空着（启动时插件还没连上 / SMTC 还没抓到）就每隔一会儿再要一次，
+  // 直到拿到或换歌
+  if (!runtime.trackCover && runtime.trackTitle && performance.now() - lastCoverTry > 2500) {
+    lastCoverTry = performance.now()
+    void loadCover(loadToken)
+  }
 }
 
 /** 演示模式：非 Tauri 环境（浏览器预览 / 调试）下自转 */

@@ -22,7 +22,7 @@
     else if (typeof window !== 'undefined' && window.plugin) pluginRef = window.plugin
   } catch (e) {}
 
-  var VERSION = '1.0.8'
+  var VERSION = '1.0.9'
   var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
   var DISCOVERY_NAME = 'bridge.json'
 
@@ -240,8 +240,9 @@
         if (playId) audioEv.playId = String(playId)
         var p = Number(progress)
         if (!isFinite(p) || p < 0) return
-        // 进度在推进说明正在播放：PlayState 事件漏发时也能判定
-        if (p !== audioEv.posRaw && audioEv.at && Date.now() - audioEv.at < 3000) {
+        // 只有从没收到过 PlayState 时才用"进度在推进"推断播放中；
+        // 一旦收到过 PlayState 就以它为准，避免暂停/拖动时被误判成播放中
+        if (!audioEv.known && p !== audioEv.posRaw && audioEv.at && Date.now() - audioEv.at < 3000) {
           audioEv.known = true
           audioEv.playing = true
         }
@@ -814,37 +815,56 @@
     return false
   }
 
+  function sleep(ms) {
+    return new Promise(function (resolve) {
+      var t = setTimeout(resolve, ms)
+      timers.push(t)
+    })
+  }
+
+  /** 等原生 PlayState 到达目标状态；超时返回 false */
+  async function waitPlaying(want, timeoutMs) {
+    var deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (disposed || !enabled) return false
+      if (audioEv.known && audioEv.playing === want) return true
+      await sleep(45)
+    }
+    return audioEv.known && audioEv.playing === want
+  }
+
   async function doControl(kind, positionMs) {
     var playId = audioEv.playId || ''
     if (kind === 'play' || kind === 'pause' || kind === 'toggle') {
       var want = kind === 'toggle' ? !isPlayingNow() : kind === 'play'
       var rid = 'lf-' + Date.now()
-      // 优先用原生 audioplayer 的显式 play/pause：幂等、不依赖本地缓存的播放状态，
-      // 快速连点也不会出现"以为已经暂停就跳过"或反向切换
+      // 已处于目标状态且状态新鲜：直接回执
+      if (audioEv.known && audioEv.playing === want) {
+        log('控制', kind, '已处于目标状态')
+        return true
+      }
+      // 1) 原生 audioplayer 显式 play/pause（幂等），等 PlayState 确认
       if (playId) {
-        var okNative = want
-          ? nativeCmd('audioplayer.play', [playId, rid]) || nativeCmd('audioplayer.resume', [playId, rid])
-          : nativeCmd('audioplayer.pause', [playId, rid])
-        if (okNative) {
-          log('控制', kind, '→原生 audioplayer.' + (want ? 'play' : 'pause'))
+        nativeCmd(want ? 'audioplayer.play' : 'audioplayer.pause', [playId, rid])
+        if (await waitPlaying(want, 750)) {
+          log('控制', kind, '→原生确认')
+          return true
+        }
+        // 有些时刻原生命令会被吞，再补发一次
+        nativeCmd(want ? 'audioplayer.resume' : 'audioplayer.pause', [playId, rid])
+        if (await waitPlaying(want, 450)) {
+          log('控制', kind, '→原生重试确认')
           return true
         }
       }
-      // 没有 playId 或原生失败时再点播放条按钮（按钮是切换语义，只在状态相反时点）
-      var cur = isPlayingNow()
-      if (cur !== want && clickBar('.btnp')) {
-        log('控制', kind, '→点击播放按钮')
-        return true
+      // 2) 点播放条按钮（切换语义：只在当前状态与目标相反时点）
+      if (isPlayingNow() !== want && clickBar('.btnp')) {
+        if (await waitPlaying(want, 600)) {
+          log('控制', kind, '→点击播放按钮确认')
+          return true
+        }
       }
-      if (clickBar('.btnp')) {
-        // 已知状态与目标一致但原生不可用：再尝试一次原生，避免误切
-        var ok2 = want
-          ? nativeCmd('audioplayer.play', [playId, rid])
-          : nativeCmd('audioplayer.pause', [playId, rid])
-        log('控制', kind, '→按钮状态一致，原生', ok2)
-        return !!ok2
-      }
-      log('控制', kind, '失败：无可用接口')
+      log('控制', kind, '未确认生效（want=' + want + ' now=' + audioEv.playing + '）')
       return false
     }
     if (kind === 'next') {
@@ -1299,7 +1319,7 @@
   }
 
   function writeDiag(force) {
-    if (!force && Date.now() - diagWriteAt < 3000) return
+    if (!force && Date.now() - diagWriteAt < 10000) return
     if (diagWriting) return
     diagWriteAt = Date.now()
     var text = ''
