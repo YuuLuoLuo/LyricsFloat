@@ -246,7 +246,7 @@ async function loadLyric(np: NowPlaying): Promise<void> {
         if (info.status === 'ready' && (info.lrc.trim() || info.yrc.trim())) {
           raw = { lrc: info.lrc, trans: info.trans, yrc: info.yrc }
           runtime.doc = buildDoc()
-          runtime.source = '网易云原生'
+          runtime.source = '网易云增强'
           runtime.sourceId = 'ncm'
           runtime.notice = runtime.doc ? '' : '歌词内容为空'
           failCount = 0
@@ -254,14 +254,14 @@ async function loadLyric(np: NowPlaying): Promise<void> {
           void ncmReportLyric(info.song_id, 'native')
           void logLine(
             'INFO',
-            `歌词已装载：${np.title}（网易云原生，${runtime.doc?.lines.length ?? 0} 行）`,
+            `歌词已装载：${np.title}（网易云增强，${runtime.doc?.lines.length ?? 0} 行）`,
           )
           return
         }
         if (info.status === 'pure' || info.pure_music) {
           raw = null
           runtime.doc = null
-          runtime.source = '网易云原生'
+          runtime.source = '网易云增强'
           runtime.sourceId = 'ncm'
           runtime.notice = '纯音乐，无歌词'
           failCount = 0
