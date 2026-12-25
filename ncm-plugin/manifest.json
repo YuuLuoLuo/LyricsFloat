@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "name": "LyricsFloat 网易云增强",
   "slug": "lyricsfloat-enhance",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "betterncm_version": ">=1.0.0",
   "author": "YuLuo",
   "author_link": "https://github.com/YuuLuoLuo/LyricsFloat",

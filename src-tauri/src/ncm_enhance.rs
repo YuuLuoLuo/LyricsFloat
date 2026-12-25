@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::player::NowPlaying;
 
-pub const PLUGIN_VERSION: &str = "1.0.0";
+pub const PLUGIN_VERSION: &str = "1.0.1";
 const PLUGIN_SLUG: &str = "lyricsfloat-enhance";
 const MANIFEST_JSON: &str = include_str!("../../ncm-plugin/manifest.json");
 const PLUGIN_JS: &str = include_str!("../../ncm-plugin/main.js");
@@ -391,6 +391,28 @@ fn discovery_json() -> String {
     .to_string()
 }
 
+/// 插件是否还在：新版是 plugins 目录下的 `.plugin` 压缩包，
+/// 旧版裸目录（plugins/lyricsfloat-enhance/manifest.json）也认，保证升级不掉状态
+fn plugin_exists(plugin_path: &str) -> bool {
+    let s = plugin_path.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let p = Path::new(s);
+    if p.is_file() {
+        let ok_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with(PLUGIN_SLUG))
+            .unwrap_or(false);
+        let ok_ext = p
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("plugin"))
+            .unwrap_or(false);
+        return ok_name && ok_ext;
+    }
+    p.join("manifest.json").is_file()
+}
+
 fn write_discovery() {
     let text = discovery_json();
     if let Some(p) = discovery_path() {
@@ -400,9 +422,9 @@ fn write_discovery() {
         let _ = std::fs::write(&p, &text);
     }
     // 已安装插件的目录里也放一份：插件用 plugin.pluginPath + '/bridge.json' 读，不依赖 APPDATA 路径
-    let plugin_path = inner()
+    let (plugin_path, plugin_dir) = inner()
         .lock()
-        .map(|g| g.plugin_path.clone())
+        .map(|g| (g.plugin_path.clone(), g.plugin_dir.clone()))
         .unwrap_or_default();
     if !plugin_path.trim().is_empty() {
         let dir = PathBuf::from(plugin_path.trim());
@@ -410,11 +432,25 @@ fn write_discovery() {
             let _ = std::fs::write(dir.join("bridge.json"), &text);
         }
     }
+    // BetterNCM 会把 .plugin 解包到 plugins_runtime/<slug>/ 里运行，
+    // 插件读 plugin.pluginPath/bridge.json 实际指向这里
+    if let Some(rt) = runtime_plugin_dir(&plugin_dir) {
+        if rt.is_dir() {
+            let _ = std::fs::write(rt.join("bridge.json"), &text);
+        }
+    }
     // 插件读不到自身目录时的兜底位置（BetterNCM 默认安装目录）
     let default_bn = PathBuf::from(r"C://betterncm");
     if default_bn.is_dir() {
         let _ = std::fs::write(default_bn.join("ncm-bridge.json"), &text);
     }
+}
+
+/// plugins 目录 → BetterNCM 解包后的插件运行目录（plugins_runtime/<slug>）
+fn runtime_plugin_dir(plugin_dir: &str) -> Option<PathBuf> {
+    let plugins = PathBuf::from(plugin_dir.trim());
+    let base = plugins.parent()?;
+    Some(base.join("plugins_runtime").join(PLUGIN_SLUG))
 }
 
 /* ============================================================ 连接与消息处理 */
@@ -701,7 +737,7 @@ fn apply_to_snapshot_inner(np: &mut NowPlaying, g: &mut Inner) -> bool {
         ACTIVE.store(false, Ordering::Relaxed);
         return false;
     }
-    let file_exists = !g.plugin_path.is_empty() && Path::new(&g.plugin_path).join("manifest.json").is_file();
+    let file_exists = plugin_exists(&g.plugin_path);
     let ok = can_takeover(
         g.enabled,
         file_exists,
@@ -751,7 +787,7 @@ pub fn apply_to_snapshot(np: &mut NowPlaying) -> bool {
 /// 由插件数据单独造一份快照。
 pub fn synth_snapshot(pref_allows_ncm: bool) -> Option<NowPlaying> {
     let mut g = inner().lock().ok()?;
-    let file_exists = !g.plugin_path.is_empty() && Path::new(&g.plugin_path).join("manifest.json").is_file();
+    let file_exists = plugin_exists(&g.plugin_path);
     let ok = can_takeover(
         g.enabled,
         file_exists,
@@ -1102,8 +1138,7 @@ pub fn ncm_status() -> NcmStatus {
             }
         }
     };
-    let file_exists = !g.plugin_path.is_empty()
-        && Path::new(&g.plugin_path).join("manifest.json").is_file();
+    let file_exists = plugin_exists(&g.plugin_path);
     let connected = connected_recently(&g);
     let hello = g.hello.clone().unwrap_or_default();
     let active = active();
@@ -1153,8 +1188,7 @@ pub fn ncm_configure(
     plugin_dir: String,
     plugin_path: String,
 ) -> NcmConfigureResult {
-    let file_exists = !plugin_path.trim().is_empty()
-        && Path::new(plugin_path.trim()).join("manifest.json").is_file();
+    let file_exists = plugin_exists(&plugin_path);
     if let Ok(mut g) = inner().lock() {
         g.enabled = enabled;
         g.installed = installed;
@@ -1473,23 +1507,16 @@ pub fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
             auto
         }
     };
-    let target = plugins.join(PLUGIN_SLUG);
-    if let Err(e) = std::fs::create_dir_all(&target) {
-        return NcmInstallResult {
-            ok: false,
-            message: format!("创建插件目录失败：{e}"),
-            plugin_dir: plugins.to_string_lossy().to_string(),
-            plugin_path: target.to_string_lossy().to_string(),
-            plugin_version: PLUGIN_VERSION.into(),
-            ncm_version: env.ncm_version,
-            bn_version: env.bn_version,
-        };
-    }
-    let write = |name: &str, content: &str| -> std::io::Result<()> {
-        std::fs::write(target.join(name), content)
-    };
-    let res = write("manifest.json", MANIFEST_JSON).and_then(|_| write("main.js", PLUGIN_JS));
-    if let Err(e) = res {
+    // BetterNCM 只识别 plugins 目录下的 .plugin 压缩包（启动时解包到 plugins_runtime/<slug>/ 运行），
+    // 裸目录不会被扫描到，所以这里打一个 store 方式的 zip 包写入
+    let pkg_name = format!("{PLUGIN_SLUG}-{PLUGIN_VERSION}.plugin");
+    let target = plugins.join(&pkg_name);
+    let zip = build_plugin_zip(&[
+        ("manifest.json", MANIFEST_JSON.as_bytes()),
+        ("main.js", PLUGIN_JS.as_bytes()),
+    ]);
+    let write_res = std::fs::create_dir_all(&plugins).and_then(|_| std::fs::write(&target, &zip));
+    if let Err(e) = write_res {
         return NcmInstallResult {
             ok: false,
             message: format!("写入插件文件失败：{e}"),
@@ -1499,6 +1526,31 @@ pub fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
             ncm_version: env.ncm_version,
             bn_version: env.bn_version,
         };
+    }
+    // 清掉同名的旧版本包，避免 BetterNCM 扫到两个同 slug 插件
+    if let Ok(rd) = std::fs::read_dir(&plugins) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name == pkg_name {
+                continue;
+            }
+            let is_old_pkg = name.starts_with(&format!("{PLUGIN_SLUG}-"))
+                && name.to_ascii_lowercase().ends_with(".plugin");
+            if is_old_pkg {
+                let _ = std::fs::remove_file(ent.path());
+            }
+        }
+    }
+    // 清掉早期版本误装的裸目录（只删确认是我们的目录）
+    let legacy = plugins.join(PLUGIN_SLUG);
+    if legacy.is_dir() {
+        let ours = std::fs::read_to_string(legacy.join("manifest.json"))
+            .map(|m| m.contains(PLUGIN_SLUG))
+            .unwrap_or(false)
+            || legacy.join("bridge.json").is_file();
+        if ours {
+            let _ = std::fs::remove_dir_all(&legacy);
+        }
     }
     let plugin_dir_s = plugins.to_string_lossy().to_string();
     let plugin_path_s = target.to_string_lossy().to_string();
@@ -1518,6 +1570,83 @@ pub fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
         ncm_version: env.ncm_version,
         bn_version: env.bn_version,
     }
+}
+
+/// 构建 BetterNCM 的 `.plugin` 包（标准 ZIP，store 不压缩，避免引入额外依赖）
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn build_plugin_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    // 固定时间戳 1980-01-01 00:00，保证产物可复现
+    let dos_time: u16 = 0;
+    let dos_date: u16 = 0x0021;
+    for (name, data) in entries {
+        let name_b = name.as_bytes();
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let offset = out.len() as u32;
+        // 本地文件头
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = store
+        out.extend_from_slice(&dos_time.to_le_bytes());
+        out.extend_from_slice(&dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(data);
+        // 中央目录项
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&dos_time.to_le_bytes());
+        central.extend_from_slice(&dos_date.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attr
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_b);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    // 目录结束记录
+    let n = entries.len() as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 /// 在资源管理器里定位插件目录（选中该文件夹，不删除任何文件）
@@ -1555,6 +1684,13 @@ pub fn shutdown() {
     if !plugin_path.trim().is_empty() {
         let _ = std::fs::remove_file(Path::new(plugin_path.trim()).join("bridge.json"));
     }
+    let plugin_dir = inner()
+        .lock()
+        .map(|g| g.plugin_dir.clone())
+        .unwrap_or_default();
+    if let Some(rt) = runtime_plugin_dir(&plugin_dir) {
+        let _ = std::fs::remove_file(rt.join("bridge.json"));
+    }
 }
 
 /* ============================================================ 测试 */
@@ -1562,6 +1698,39 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_zip_is_valid_store_archive() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let zip = build_plugin_zip(&[
+            ("manifest.json", MANIFEST_JSON.as_bytes()),
+            ("main.js", PLUGIN_JS.as_bytes()),
+        ]);
+        assert_eq!(&zip[0..4], &[0x50, 0x4b, 0x03, 0x04]);
+        let n = zip.len();
+        assert_eq!(&zip[n - 22..n - 18], &[0x50, 0x4b, 0x05, 0x06]);
+        let count = u16::from_le_bytes([zip[n - 12], zip[n - 11]]);
+        assert_eq!(count, 2);
+        assert!(zip.windows(13).any(|w| w == b"manifest.json"));
+    }
+
+    #[test]
+    fn plugin_exists_accepts_pkg_and_legacy_dir() {
+        assert!(!plugin_exists(""));
+        let dir = std::env::temp_dir().join("lf_ncm_test_plugins");
+        let _ = std::fs::create_dir_all(&dir);
+        let pkg = dir.join("lyricsfloat-enhance-1.0.1.plugin");
+        std::fs::write(&pkg, b"PK").unwrap();
+        assert!(plugin_exists(&pkg.to_string_lossy()));
+        let other = dir.join("other-1.0.0.plugin");
+        std::fs::write(&other, b"PK").unwrap();
+        assert!(!plugin_exists(&other.to_string_lossy()));
+        let legacy = dir.join("lyricsfloat-enhance");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("manifest.json"), "{}").unwrap();
+        assert!(plugin_exists(&legacy.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sha1_and_ws_accept_match_rfc() {

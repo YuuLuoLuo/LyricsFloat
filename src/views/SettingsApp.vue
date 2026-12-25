@@ -6670,6 +6670,7 @@ section > h3:first-child {
 }
 
 .ncm-warn {
+  margin: 0 0 14px;
   font-size: 12px;
   line-height: 1.75;
   color: rgba(255, 255, 255, 0.68);
@@ -6677,6 +6678,10 @@ section > h3:first-child {
 
 .ncm-warn p {
   margin: 0 0 6px;
+}
+
+.ncm-warn p:last-child {
+  margin-bottom: 0;
 }
 
 .ncm-takeover-tip {
@@ -6798,6 +6803,41 @@ section > h3:first-child {
 .upmodal-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 弹窗里的按钮统一成与界面一致的圆角按钮（含倒计时禁用的主按钮） */
+.upmodal-actions button {
+  height: 30px;
+  padding: 0 15px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.upmodal-actions button:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.upmodal-actions button.primary {
+  border: 1px solid rgba(127, 212, 255, 0.42);
+  background: rgba(127, 212, 255, 0.16);
+  color: #cfeeff;
+}
+
+.upmodal-actions button.primary:hover:not(:disabled) {
+  background: rgba(127, 212, 255, 0.26);
+  color: #fff;
+}
+
+.upmodal-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .toast {

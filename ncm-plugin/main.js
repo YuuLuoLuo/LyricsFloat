@@ -15,7 +15,14 @@
     try { previous.dispose() } catch (e) {}
   }
 
-  var VERSION = '1.0.0'
+  // BetterNCM 把入口脚本包在带 plugin 参数的作用域里执行，不保证挂在 window 上
+  var pluginRef = null
+  try {
+    if (typeof plugin !== 'undefined' && plugin) pluginRef = plugin
+    else if (typeof window !== 'undefined' && window.plugin) pluginRef = window.plugin
+  } catch (e) {}
+
+  var VERSION = '1.0.1'
   var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
   var DISCOVERY_NAME = 'bridge.json'
 
@@ -67,13 +74,19 @@
 
   async function readText(path) {
     try {
-      if (window.betterncm && betterncm.fs && betterncm.fs.readFile) {
-        var blob = await betterncm.fs.readFile(path)
-        if (blob) return await blob.text()
+      if (typeof betterncm !== 'undefined' && betterncm.fs && betterncm.fs.readFileText) {
+        return await betterncm.fs.readFileText(path)
       }
     } catch (e) {}
     try {
-      if (window.betterncm_native && betterncm_native.fs && betterncm_native.fs.readFileText) {
+      if (typeof betterncm !== 'undefined' && betterncm.fs && betterncm.fs.readFile) {
+        var blob = await betterncm.fs.readFile(path)
+        if (blob && blob.text) return await blob.text()
+        if (typeof blob === 'string') return blob
+      }
+    } catch (e) {}
+    try {
+      if (typeof betterncm_native !== 'undefined' && betterncm_native.fs && betterncm_native.fs.readFileText) {
         return await betterncm_native.fs.readFileText(path)
       }
     } catch (e) {}
@@ -90,7 +103,8 @@
 
   async function loadDiscovery() {
     var dir = ''
-    try { dir = (plugin && plugin.pluginPath) || '' } catch (e) {}
+    try { dir = (pluginRef && (pluginRef.pluginPath || pluginRef.plugin_path)) || '' } catch (e) {}
+    dir = String(dir || '').replace(/[\\/]+$/, '')
     var paths = []
     if (dir) paths.push(dir + '/' + DISCOVERY_NAME)
     paths.push('C:/betterncm/ncm-bridge.json')
@@ -598,8 +612,8 @@
 
   /* ------------------------------------------------------------ 生命周期 */
 
-  if (window.plugin && typeof plugin.onLoad === 'function') {
-    plugin.onLoad(function () {
+  if (pluginRef && typeof pluginRef.onLoad === 'function') {
+    pluginRef.onLoad(function () {
       log('loaded v' + VERSION)
       interval(function () { tick() }, 160)
       pingTimer = interval(function () {
@@ -608,6 +622,7 @@
       connect()
     })
   } else {
+    log('未检测到 plugin 上下文，按开发模式启动 v' + VERSION)
     // 兜底：直接启动（开发/测试环境）
     interval(function () { tick() }, 160)
     pingTimer = interval(function () {
@@ -616,10 +631,10 @@
     connect()
   }
 
-  if (window.plugin) {
-    try { plugin.onConfig(onConfig) } catch (e) {}
+  if (pluginRef) {
+    try { pluginRef.onConfig(onConfig) } catch (e) {}
     try {
-      plugin.onUnload(function () {
+      pluginRef.onUnload(function () {
         disposed = true
         try { if (ws) ws.close() } catch (e) {}
         timers.forEach(function (t) { clearTimeout(t); clearInterval(t) })
