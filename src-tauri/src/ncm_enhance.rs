@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::player::NowPlaying;
 
-pub const PLUGIN_VERSION: &str = "1.0.5";
+pub const PLUGIN_VERSION: &str = "1.0.6";
 const PLUGIN_SLUG: &str = "lyricsfloat-enhance";
 const MANIFEST_JSON: &str = include_str!("../../ncm-plugin/manifest.json");
 const PLUGIN_JS: &str = include_str!("../../ncm-plugin/main.js");
@@ -643,8 +643,16 @@ fn handle_message(app: &AppHandle, authed: &mut bool, v: &serde_json::Value) -> 
                         .unwrap_or(true);
                     if changed {
                         changed_log = Some(format!(
-                            "收到曲目：{} - {}（{}，{}ms）",
-                            track.title, track.artist, track.song_id, track.duration_ms
+                            "收到曲目：{} - {}（{}，{}ms，封面{}）",
+                            track.title,
+                            track.artist,
+                            track.song_id,
+                            track.duration_ms,
+                            if track.cover_url.trim().is_empty() {
+                                "无"
+                            } else {
+                                "有"
+                            }
                         ));
                     }
                     g.track = Some(track);
@@ -919,20 +927,47 @@ pub fn cover_data_url() -> Option<String> {
         }
     }
     let agent = crate::lyrics::build_agent(Duration::from_secs(5), Duration::from_secs(8));
-    let resp = agent
+    let resp = match agent
         .get(&url)
         .set("User-Agent", crate::lyrics::UA)
+        .set("Referer", "https://music.163.com/")
         .call()
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            log_warn(&format!("封面下载失败（{url}）：{e}"));
+            return None;
+        }
+    };
     let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(3 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.is_empty() {
+    if let Err(e) = resp.into_reader().take(3 * 1024 * 1024).read_to_end(&mut bytes) {
+        log_warn(&format!("封面读取失败（{url}）：{e}"));
         return None;
     }
-    let data = format!("data:image/jpeg;base64,{}", b64_encode(&bytes));
+    if bytes.is_empty() {
+        log_warn(&format!("封面为空（{url}）"));
+        return None;
+    }
+    // 网易云 CDN 有时会返回错误页；不是图片就当作失败，交给 SMTC 兜底
+    let is_img = bytes.starts_with(&[0xFF, 0xD8]) || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        || bytes.starts_with(b"GIF8") || bytes.starts_with(b"BM")
+        || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+    if !is_img {
+        log_warn(&format!("封面不是图片（{url}，{} 字节）", bytes.len()));
+        return None;
+    }
+    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    };
+    let data = format!("data:{mime};base64,{}", b64_encode(&bytes));
     if let Ok(mut g) = COVER_CACHE.lock() {
         *g = Some((url, data.clone()));
     }
@@ -1117,6 +1152,9 @@ pub struct NcmStatus {
     pub active: bool,
     pub playing: bool,
     pub plugin_version: String,
+    pub plugin_installed_version: String,
+    pub plugin_latest_version: String,
+    pub plugin_update_available: bool,
     pub ncm_version: String,
     pub bn_version: String,
     pub plugin_dir: String,
@@ -1204,6 +1242,9 @@ pub fn ncm_status() -> NcmStatus {
                 active: false,
                 playing: false,
                 plugin_version: String::new(),
+                plugin_installed_version: String::new(),
+                plugin_latest_version: PLUGIN_VERSION.into(),
+                plugin_update_available: false,
                 ncm_version: String::new(),
                 bn_version: String::new(),
                 plugin_dir: String::new(),
@@ -1220,6 +1261,8 @@ pub fn ncm_status() -> NcmStatus {
     let hello = g.hello.clone().unwrap_or_default();
     let active = active();
     let track = g.track.clone().unwrap_or_default();
+    let installed_ver = installed_plugin_version(&g.plugin_path, &g.plugin_dir);
+    let update_available = !installed_ver.is_empty() && version_is_newer(&installed_ver, PLUGIN_VERSION);
     NcmStatus {
         installed: g.installed,
         file_exists,
@@ -1237,6 +1280,9 @@ pub fn ncm_status() -> NcmStatus {
         } else {
             hello.plugin_version
         },
+        plugin_installed_version: installed_ver,
+        plugin_latest_version: PLUGIN_VERSION.into(),
+        plugin_update_available: update_available,
         ncm_version: if hello.ncm_version.is_empty() {
             crate::ncm_enhance::detect_ncm_version()
         } else {
@@ -1657,6 +1703,60 @@ pub fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
     }
 }
 
+/// 版本号比较：a 比 b 旧则 true（按数字段比较，如 1.0.4 < 1.0.5）
+fn version_is_newer(a: &str, b: &str) -> bool {
+    fn nums(v: &str) -> Vec<u64> {
+        v.trim()
+            .trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect()
+    }
+    let x = nums(a);
+    let y = nums(b);
+    for i in 0..x.len().max(y.len()) {
+        let xi = *x.get(i).unwrap_or(&0);
+        let yi = *y.get(i).unwrap_or(&0);
+        if xi != yi {
+            return xi < yi;
+        }
+    }
+    false
+}
+
+/// 已安装插件的版本号：优先从 `.plugin` 文件名解析，旧目录安装则读 manifest.json
+fn installed_plugin_version(plugin_path: &str, plugin_dir: &str) -> String {
+    let mut p = PathBuf::from(plugin_path.trim());
+    let is_pkg = p.is_file()
+        && p.extension()
+            .map(|e| e.eq_ignore_ascii_case("plugin"))
+            .unwrap_or(false);
+    if !is_pkg {
+        match find_plugin_pkg(plugin_dir) {
+            Some(found) => p = found,
+            None => return String::new(),
+        }
+    }
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if let Some(rest) = stem.strip_prefix(&format!("{PLUGIN_SLUG}-")) {
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(p.join("manifest.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
+                return ver.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 /// 在插件目录里找我们的 .plugin 包（用于路径被改名的兜底）
 fn find_plugin_pkg(plugin_dir: &str) -> Option<PathBuf> {
     let dir = Path::new(plugin_dir.trim());
@@ -1802,6 +1902,20 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_compare_and_installed_version() {
+        assert!(version_is_newer("1.0.4", "1.0.5"));
+        assert!(!version_is_newer("1.0.5", "1.0.5"));
+        assert!(!version_is_newer("1.0.6", "1.0.5"));
+        assert!(version_is_newer("1.0.9", "1.0.10"));
+        let dir = std::env::temp_dir().join("lf_ncm_ver_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let pkg = dir.join("lyricsfloat-enhance-1.0.4.plugin");
+        std::fs::write(&pkg, b"PK").unwrap();
+        assert_eq!(installed_plugin_version(&pkg.to_string_lossy(), ""), "1.0.4");
+        let _ = std::fs::remove_file(&pkg);
+    }
 
     #[test]
     fn plugin_zip_is_valid_store_archive() {

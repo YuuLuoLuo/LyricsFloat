@@ -22,7 +22,7 @@
     else if (typeof window !== 'undefined' && window.plugin) pluginRef = window.plugin
   } catch (e) {}
 
-  var VERSION = '1.0.5'
+  var VERSION = '1.0.6'
   var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
   var DISCOVERY_NAME = 'bridge.json'
 
@@ -224,12 +224,14 @@
     try {
       if (typeof legacyNativeCmder === 'undefined' || !legacyNativeCmder ||
         typeof legacyNativeCmder.appendRegisterCall !== 'function') return
-      legacyNativeCmder.appendRegisterCall('Load', 'audioplayer', function (_, info) {
+      legacyNativeCmder.appendRegisterCall('Load', 'audioplayer', function (playId, info) {
+        if (playId) audioEv.playId = String(playId)
         if (!info) return
         var d = Number(info.duration)
         if (isFinite(d) && d > 0) audioEv.durRaw = d
       })
-      legacyNativeCmder.appendRegisterCall('PlayProgress', 'audioplayer', function (_, progress) {
+      legacyNativeCmder.appendRegisterCall('PlayProgress', 'audioplayer', function (playId, progress) {
+        if (playId) audioEv.playId = String(playId)
         var p = Number(progress)
         if (!isFinite(p) || p < 0) return
         // 进度在推进说明正在播放：PlayState 事件漏发时也能判定
@@ -240,7 +242,8 @@
         audioEv.posRaw = p
         audioEv.at = Date.now()
       })
-      legacyNativeCmder.appendRegisterCall('PlayState', 'audioplayer', function (_, __, state) {
+      legacyNativeCmder.appendRegisterCall('PlayState', 'audioplayer', function (playId, __, state) {
+        if (playId) audioEv.playId = String(playId)
         audioEv.known = true
         audioEv.playing = state === 1
         audioEv.at = Date.now()
@@ -761,51 +764,120 @@
     return undefined
   }
 
-  async function doControl(kind, positionMs) {
-    var audio = document.querySelector('audio')
-    var nativePlayer = null
+  /** 调原生 audioplayer 命令：channel.call(name, cb, args) */
+  function nativeCmd(name, args) {
     try {
-      if (window.legacyNativeCmder) nativePlayer = legacyNativeCmder('player')
-    } catch (e) {}
-
-    if (kind === 'play' || kind === 'pause' || kind === 'toggle') {
-      var want = kind === 'play' ? true : kind === 'pause' ? false : null
-      // webpack 派发
-      if (want === true) dispatch('playing/resume')
-      else if (want === false) dispatch('playing/pause')
-      else dispatch('playing/resume')
-      var r = tryCall(nativePlayer, want === true ? ['play', 'resume'] : want === false ? ['pause'] : ['toggle', 'togglePlay'], [])
-      if (r && typeof r.then === 'function') await r
-      if (audio) {
-        try {
-          if (want === true) await audio.play()
-          else if (want === false) audio.pause()
-          else if (audio.paused) await audio.play(); else audio.pause()
-          return true
-        } catch (e) {}
+      if (typeof channel !== 'undefined' && channel && typeof channel.call === 'function') {
+        channel.call(name, function () {}, args || [])
+        return true
       }
-      return !!r || true
+    } catch (e) {}
+    try {
+      if (typeof legacyNativeCmder !== 'undefined' && legacyNativeCmder && typeof legacyNativeCmder.call === 'function') {
+        legacyNativeCmder.call(name, args || [], function () {})
+        return true
+      }
+    } catch (e2) {}
+    return false
+  }
+
+  /** 2.10.x 主窗口播放条按钮（app.html 模板：.m-player .btnc-prv / .btnp / .btnc-nxt） */
+  function playerBar() {
+    var bars = document.querySelectorAll('.m-player')
+    for (var i = 0; i < bars.length; i++) {
+      if (!/(^|\s)f-dn(\s|$)/.test(bars[i].className || '')) return bars[i]
+    }
+    return bars.length ? bars[0] : null
+  }
+
+  function clickBar(sel) {
+    try {
+      var bar = playerBar()
+      var el = bar && bar.querySelector(sel)
+      if (!el) return false
+      el.click()
+      return true
+    } catch (e) {
+      return false
+    }
+  }
+
+  function isPlayingNow() {
+    if (audioEv.known) return audioEv.playing
+    if (liveNow) return !!liveNow.playing
+    return false
+  }
+
+  async function doControl(kind, positionMs) {
+    var playId = audioEv.playId || ''
+    if (kind === 'play' || kind === 'pause' || kind === 'toggle') {
+      var want = kind === 'toggle' ? !isPlayingNow() : kind === 'play'
+      if (kind !== 'toggle' && isPlayingNow() === want) {
+        log('控制', kind, '已处于目标状态，跳过')
+        return true
+      }
+      // 优先点播放条按钮（当前客户端主路径）
+      if (clickBar('.btnp')) {
+        log('控制', kind, '→点击播放按钮')
+        return true
+      }
+      // 兜底：原生 audioplayer
+      var rid = 'lf-' + Date.now()
+      var okNative = want
+        ? nativeCmd('audioplayer.play', [playId, rid]) || nativeCmd('audioplayer.resume', [playId, rid])
+        : nativeCmd('audioplayer.pause', [playId, rid])
+      log('控制', kind, '→原生', okNative)
+      return !!okNative
     }
     if (kind === 'next') {
-      dispatch('playingList/jump2Track', { flag: 1, type: 'call' })
-      var rn = tryCall(nativePlayer, ['next', 'skipNext', 'playNext'], [])
-      if (rn && typeof rn.then === 'function') await rn
-      return true
+      if (clickBar('.btnc-nxt')) {
+        log('控制 next →点击下一首')
+        return true
+      }
+      log('控制 next 失败：找不到下一首按钮')
+      return false
     }
     if (kind === 'prev') {
-      dispatch('playingList/jump2Track', { flag: -1, type: 'call' })
-      var rp = tryCall(nativePlayer, ['prev', 'previous', 'skipPrev', 'playPrev'], [])
-      if (rp && typeof rp.then === 'function') await rp
-      return true
+      if (clickBar('.btnc-prv')) {
+        log('控制 prev →点击上一首')
+        return true
+      }
+      log('控制 prev 失败：找不到上一首按钮')
+      return false
     }
     if (kind === 'seek') {
       var ms = Math.max(0, Number(positionMs) || 0)
-      var rs = tryCall(nativePlayer, ['seek', 'setPosition'], [ms])
-      if (rs && typeof rs.then === 'function') await rs
-      if (audio) {
-        try { audio.currentTime = ms / 1000; return true } catch (e) {}
+      var sec = ms / 1000
+      var seekId = 'lf-s-' + Date.now()
+      if (nativeCmd('audioplayer.seek', [playId, seekId, sec])) {
+        log('控制 seek →原生', sec.toFixed(1) + 's')
+        return true
       }
-      return false
+      // 兜底：直接点进度条对应位置
+      var prg = (function () {
+        var bar = playerBar()
+        return bar && bar.querySelector('.prg')
+      })()
+      if (!prg) {
+        log('控制 seek 失败：找不到进度条')
+        return false
+      }
+      var dur = (liveNow && liveNow.durationMs) || (nativeAudioState() && nativeAudioState().durationMs) || 0
+      if (!(dur > 0)) {
+        log('控制 seek 失败：未知时长')
+        return false
+      }
+      var rect = prg.getBoundingClientRect()
+      if (!rect.width) return false
+      var x = rect.left + rect.width * Math.min(1, Math.max(0, ms / dur))
+      var y = rect.top + rect.height / 2
+      var opts = { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse' }
+      try { prg.dispatchEvent(new PointerEvent('pointerdown', opts)) } catch (e) {}
+      try { prg.dispatchEvent(new MouseEvent('mousedown', opts)) } catch (e2) {}
+      try { prg.dispatchEvent(new MouseEvent('mouseup', opts)) } catch (e3) {}
+      try { prg.dispatchEvent(new PointerEvent('pointerup', opts)) } catch (e4) {}
+      log('控制 seek →进度条点击', sec.toFixed(1) + 's')
+      return true
     }
     return false
   }

@@ -11,6 +11,8 @@ const props = defineProps<{
   open: boolean
   title: string
   badge?: string
+  /** 标题右侧的额外提示（如「有更新」），用醒目色 */
+  updateBadge?: string
 }>()
 
 const emit = defineEmits<{ (e: 'update:open', v: boolean): void }>()
@@ -28,6 +30,7 @@ const emit = defineEmits<{ (e: 'update:open', v: boolean): void }>()
         <span class="exp-arrow" aria-hidden="true">▸</span>
         <span class="exp-name">{{ props.title }}</span>
         <span v-if="props.badge" class="exp-badge">{{ props.badge }}</span>
+        <span v-if="props.updateBadge" class="exp-badge upd">{{ props.updateBadge }}</span>
       </button>
       <div class="exp-ctl" @click.stop>
         <slot name="ctl" />
@@ -103,6 +106,11 @@ const emit = defineEmits<{ (e: 'update:open', v: boolean): void }>()
   color: rgba(166, 227, 255, 0.88);
   font-size: 10.5px;
   line-height: 1.6;
+}
+
+.exp-badge.upd {
+  background: rgba(255, 176, 80, 0.16);
+  color: #ffc27a;
 }
 
 .exp-ctl {

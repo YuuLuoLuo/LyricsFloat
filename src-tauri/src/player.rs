@@ -623,7 +623,8 @@ pub(crate) fn current_track() -> String {
 /// 当前曲目的封面（data URL）。取不到返回 None。
 #[tauri::command]
 pub fn now_cover() -> Option<String> {
-    if crate::ncm_enhance::active() {
+    let active = crate::ncm_enhance::active();
+    if active {
         if let Some(d) = crate::ncm_enhance::cover_data_url() {
             return Some(d);
         }
@@ -633,6 +634,8 @@ pub fn now_cover() -> Option<String> {
     let g = COVER.lock().ok()?;
     match g.as_ref() {
         Some((k, v)) if *k == key && !v.is_empty() => Some(v.clone()),
+        // 网易云增强接管时插件没给封面（或下载失败）：回落到 SMTC 抓到的封面
+        Some((_, v)) if active && !v.is_empty() => Some(v.clone()),
         _ => None,
     }
 }

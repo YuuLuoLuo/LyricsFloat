@@ -1356,7 +1356,11 @@ function clearNcmCd(): void {
 function openNcmRisk(): void {
   clearNcmCd()
   ncmModal.value = 'risk'
-  // 「我已知晓，继续安装」禁用 8 秒，倒计时结束才可点；「不安装」始终可点
+  // 首次安装需等待 8 秒确认；已安装后的「重新安装」不再等待
+  if (ncmInstalled.value) {
+    ncmCountdown.value = 0
+    return
+  }
   ncmCountdown.value = 8
   ncmCdTimer = setInterval(() => {
     ncmCountdown.value -= 1
@@ -2810,6 +2814,7 @@ onBeforeUnmount(() => {
                       v-model:open="expOpen.ncm"
                       title="网易云增强"
                       :badge="ncmInstalled && settings.lyric.ncmEnhance.enabled ? '已启用' : ''"
+                      :update-badge="ncmStatusVal?.plugin_update_available ? '有更新' : ''"
                     >
                       <template #ctl>
                         <label class="switch exp-switch">
@@ -2869,6 +2874,9 @@ onBeforeUnmount(() => {
                             重新安装
                           </button>
                         </div>
+                        <p v-if="ncmStatusVal?.plugin_update_available" class="hint">
+                          插件有更新：已安装 {{ ncmStatusVal.plugin_installed_version || settings.lyric.ncmEnhance.pluginVersion }}，最新 {{ ncmStatusVal.plugin_latest_version || '—' }}。点「重新安装」即可更新，重启网易云后生效。
+                        </p>
                         <p v-if="settings.lyric.ncmEnhance.enabled && ncmStatusVal && !ncmStatusVal.connected" class="hint">
                           插件装好后需要重启网易云音乐；若已重启仍未连接，请确认 BetterNCM 中该插件已启用、「启用数据桥」已打开。
                         </p>

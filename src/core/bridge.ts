@@ -937,6 +937,9 @@ export interface NcmStatus {
   active: boolean
   playing: boolean
   plugin_version: string
+  plugin_installed_version: string
+  plugin_latest_version: string
+  plugin_update_available: boolean
   ncm_version: string
   bn_version: string
   plugin_dir: string
