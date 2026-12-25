@@ -22,7 +22,7 @@
     else if (typeof window !== 'undefined' && window.plugin) pluginRef = window.plugin
   } catch (e) {}
 
-  var VERSION = '1.0.9'
+  var VERSION = '1.0.10'
   var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
   var DISCOVERY_NAME = 'bridge.json'
 
@@ -809,10 +809,47 @@
     }
   }
 
+  /** 播放条上的播放/暂停按钮 */
+  function playButton() {
+    var bar = playerBar()
+    return bar ? bar.querySelector('.btnp') : null
+  }
+
+  /**
+   * 网易云自己的 UI 状态：按钮上有 btnp-pause 表示正在播放（点击会暂停），
+   * btnp-play 表示已暂停（点击会播放）。客户端内部状态以这个为准，
+   * 原生的 audioplayer 事件只作辅助，不能用它反推客户端 UI 状态。
+   */
+  function uiPlaying() {
+    var b = playButton()
+    if (!b) return null
+    var cls = ' ' + String(b.className || '') + ' '
+    if (cls.indexOf(' btnp-pause ') >= 0) return true
+    if (cls.indexOf(' btnp-play ') >= 0) return false
+    return null
+  }
+
   function isPlayingNow() {
+    var u = uiPlaying()
+    if (u !== null) return u
     if (audioEv.known) return audioEv.playing
     if (liveNow) return !!liveNow.playing
     return false
+  }
+
+  async function waitUiPlaying(want, timeoutMs) {
+    var deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (disposed || !enabled) return false
+      var u = uiPlaying()
+      if (u === want) return true
+      // 按钮没有状态类时（客户端改版）退回原生 PlayState
+      if (u === null && audioEv.known && audioEv.playing === want) return true
+      await sleep(40)
+    }
+    var u2 = uiPlaying()
+    if (u2 !== null) return u2 === want
+    return audioEv.known && audioEv.playing === want
   }
 
   function sleep(ms) {
@@ -837,34 +874,29 @@
     var playId = audioEv.playId || ''
     if (kind === 'play' || kind === 'pause' || kind === 'toggle') {
       var want = kind === 'toggle' ? !isPlayingNow() : kind === 'play'
-      var rid = 'lf-' + Date.now()
-      // 已处于目标状态且状态新鲜：直接回执
-      if (audioEv.known && audioEv.playing === want) {
-        log('控制', kind, '已处于目标状态')
-        return true
+      // 只走网易云自己的播放条按钮：客户端自己切状态、自己同步 UI 与缓冲。
+      // 不用原生 audioplayer.play/pause —— 那会绕过客户端状态机，界面按钮不变、
+      // 切歌后时钟在走却没声音，甚至把客户端的播放控制搞坏（只能重启网易云）。
+      if (!playButton()) {
+        log('控制', kind, '失败：找不到播放条按钮，交回 SMTC')
+        return false
       }
-      // 1) 原生 audioplayer 显式 play/pause（幂等），等 PlayState 确认
-      if (playId) {
-        nativeCmd(want ? 'audioplayer.play' : 'audioplayer.pause', [playId, rid])
-        if (await waitPlaying(want, 750)) {
-          log('控制', kind, '→原生确认')
+      for (var attempt = 0; attempt < 2; attempt++) {
+        var cur = uiPlaying()
+        if (cur === null) cur = audioEv.known ? audioEv.playing : null
+        if (cur === want) {
+          log('控制', kind, attempt === 0 ? '已处于目标状态' : '重试前已到位')
           return true
         }
-        // 有些时刻原生命令会被吞，再补发一次
-        nativeCmd(want ? 'audioplayer.resume' : 'audioplayer.pause', [playId, rid])
-        if (await waitPlaying(want, 450)) {
-          log('控制', kind, '→原生重试确认')
+        if (!clickBar('.btnp')) break
+        if (await waitUiPlaying(want, attempt === 0 ? 900 : 600)) {
+          log('控制', kind, attempt === 0 ? '→按钮确认' : '→按钮重试确认')
           return true
         }
+        // 按钮状态不明且原生也没变化时不要盲点第二次，避免 toggle 反切
+        if (uiPlaying() === null && !audioEv.known) break
       }
-      // 2) 点播放条按钮（切换语义：只在当前状态与目标相反时点）
-      if (isPlayingNow() !== want && clickBar('.btnp')) {
-        if (await waitPlaying(want, 600)) {
-          log('控制', kind, '→点击播放按钮确认')
-          return true
-        }
-      }
-      log('控制', kind, '未确认生效（want=' + want + ' now=' + audioEv.playing + '）')
+      log('控制', kind, '失败：播放按钮未切换（ui=' + uiPlaying() + ' now=' + audioEv.playing + '），交回 SMTC')
       return false
     }
     if (kind === 'next') {
