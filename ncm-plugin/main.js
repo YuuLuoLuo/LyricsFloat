@@ -1,0 +1,638 @@
+/*
+ * LyricsFloat 网易云增强 —— BetterNCM v1 数据桥插件
+ *
+ * 只做两件事：
+ *   1. 读取网易云当前曲目 / 播放状态 / 原生歌词，经本机回环 WebSocket 推给 LyricsFloat；
+ *   2. 接收 LyricsFloat 的播放控制命令（play/pause/toggle/prev/next/seek）并回执。
+ *
+ * 不联网上传任何数据；只连接本机 127.0.0.1 的桥接端口，令牌来自本机发现文件。
+ * 插件设置里只有一个总开关「启用数据桥」，关闭后不推送数据、不执行控制。
+ */
+;(function () {
+  'use strict'
+  var previous = window.__lyricsfloat_bridge
+  if (previous && previous.dispose) {
+    try { previous.dispose() } catch (e) {}
+  }
+
+  var VERSION = '1.0.0'
+  var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
+  var DISCOVERY_NAME = 'bridge.json'
+
+  var disposed = false
+  var ws = null
+  var discovery = null
+  var enabled = true
+  try {
+    var raw = localStorage.getItem(STORAGE_KEY)
+    enabled = raw !== '0' && raw !== 'false'
+  } catch (e) {}
+  var timers = []
+  var lastTrack = null          // { songId, title, artist, album, coverUrl, durationMs, pureMusic }
+  var lastState = null
+  var lastLyricFor = ''
+  var lyricCache = null         // { songId, lrc, tlyric, yrc, romalrc, pureMusic, status }
+  var detailCache = {}          // songId -> { title, artist, album, coverUrl, durationMs }
+  var helper = null
+  var helperTried = false
+  var wsRetry = null
+  var pingTimer = null
+  var tickTimer = null
+  var lastSentStateAt = 0
+
+  function log() {
+    try {
+      var args = ['[LyricsFloat桥]'].concat([].slice.call(arguments))
+      console.log.apply(console, args)
+    } catch (e) {}
+  }
+
+  function later(fn, ms) {
+    var t = setTimeout(function () {
+      if (!disposed) fn()
+    }, ms)
+    timers.push(t)
+    return t
+  }
+
+  function interval(fn, ms) {
+    var t = setInterval(function () {
+      if (!disposed) fn()
+    }, ms)
+    timers.push(t)
+    return t
+  }
+
+  /* ------------------------------------------------------------ 读取本机发现文件 */
+
+  async function readText(path) {
+    try {
+      if (window.betterncm && betterncm.fs && betterncm.fs.readFile) {
+        var blob = await betterncm.fs.readFile(path)
+        if (blob) return await blob.text()
+      }
+    } catch (e) {}
+    try {
+      if (window.betterncm_native && betterncm_native.fs && betterncm_native.fs.readFileText) {
+        return await betterncm_native.fs.readFileText(path)
+      }
+    } catch (e) {}
+    try {
+      if (window.legacyNativeCmder) {
+        var cmder = legacyNativeCmder('fs')
+        if (cmder && typeof cmder.call === 'function') {
+          return await cmder.call('readFileText', path)
+        }
+      }
+    } catch (e) {}
+    return null
+  }
+
+  async function loadDiscovery() {
+    var dir = ''
+    try { dir = (plugin && plugin.pluginPath) || '' } catch (e) {}
+    var paths = []
+    if (dir) paths.push(dir + '/' + DISCOVERY_NAME)
+    paths.push('C:/betterncm/ncm-bridge.json')
+    for (var i = 0; i < paths.length; i++) {
+      var txt = await readText(paths[i])
+      if (!txt) continue
+      try {
+        var info = JSON.parse(String(txt))
+        if (info && info.port && info.token) return info
+      } catch (e) {}
+    }
+    return null
+  }
+
+  /* ------------------------------------------------------------ 连接本机桥 */
+
+  function wsSend(obj) {
+    if (!ws || ws.readyState !== 1) return false
+    try {
+      ws.send(JSON.stringify(obj))
+      return true
+    } catch (e) {
+      return false
+    }
+  }
+
+  function sendHello() {
+    if (!ws || ws.readyState !== 1 || !discovery) return
+    wsSend({
+      type: 'hello',
+      token: discovery.token,
+      pluginVersion: VERSION,
+      ncmVersion: ncmVersion(),
+      enabled: enabled,
+    })
+  }
+
+  function ncmVersion() {
+    try {
+      if (window.betterncm && betterncm.ncm && betterncm.ncm.getNCMVersion) {
+        return String(betterncm.ncm.getNCMVersion())
+      }
+    } catch (e) {}
+    return ''
+  }
+
+  async function connect() {
+    if (disposed) return
+    discovery = await loadDiscovery()
+    if (!discovery) {
+      later(connect, 2000)
+      return
+    }
+    try {
+      ws = new WebSocket('ws://127.0.0.1:' + discovery.port + '/')
+    } catch (e) {
+      later(connect, 2500)
+      return
+    }
+    ws.onopen = function () {
+      log('已连接本机桥', discovery.port)
+      // 重连后把当前曲目/状态/歌词重新推一遍
+      lastTrack = null
+      lastState = null
+      lastLyricFor = ''
+      sendHello()
+    }
+    ws.onmessage = function (ev) {
+      var msg = null
+      try { msg = JSON.parse(ev.data) } catch (e) { return }
+      if (!msg || msg.type !== 'cmd') return
+      handleCommand(msg)
+    }
+    ws.onclose = function () {
+      ws = null
+      if (!disposed) later(connect, 2000)
+    }
+    ws.onerror = function () {
+      try { if (ws) ws.close() } catch (e) {}
+    }
+  }
+
+  async function handleCommand(msg) {
+    if (!enabled) {
+      wsSend({ type: 'ack', id: msg.id, ok: false, error: '插件数据桥开关已关闭' })
+      return
+    }
+    try {
+      var ok = await doControl(msg.kind, msg.positionMs)
+      wsSend({ type: 'ack', id: msg.id, ok: !!ok, error: ok ? '' : '客户端未确认操作' })
+    } catch (e) {
+      wsSend({ type: 'ack', id: msg.id, ok: false, error: String((e && e.message) || e) })
+    }
+  }
+
+  /* ------------------------------------------------------------ 客户端接口适配 */
+
+  function findWebpackHelper() {
+    if (helper) return helper
+    if (helperTried) return null
+    helperTried = true
+    try {
+      var wp = window.webpackJsonp
+      if (!Array.isArray(wp)) return null
+      var key = 'lf_' + Date.now()
+      var req = null
+      // webpackJsonp.push([chunkIds, modules, executeIds])：借注入的模块拿到 require
+      var mods = {}
+      mods[key] = function (m, e, r) { req = r }
+      wp.push([[key], mods, [[key]]])
+      if (!req || !req.m) return null
+      var ids = Object.keys(req.m || {})
+      for (var i = 0; i < ids.length; i++) {
+        var src = ''
+        try { src = String(req.m[ids[i]]) } catch (e) { continue }
+        if (src.indexOf('getStore') < 0 || src.indexOf('getDispatch') < 0) continue
+        var ex = null
+        try { ex = req(ids[i]) } catch (e) { continue }
+        if (!ex || typeof ex !== 'object') continue
+        var vals = Object.keys(ex)
+        for (var j = 0; j < vals.length; j++) {
+          var v = ex[vals[j]]
+          if (v && typeof v.getStore === 'function' && typeof v.getDispatch === 'function') {
+            helper = v
+            return helper
+          }
+        }
+      }
+    } catch (e) {}
+    return null
+  }
+
+  function storeState() {
+    var h = findWebpackHelper()
+    if (!h) return null
+    try { return h.getStore() } catch (e) { return null }
+  }
+
+  function dispatch(type, payload) {
+    var h = findWebpackHelper()
+    if (!h) return false
+    try {
+      h.getDispatch()({ type: type, payload: payload || {} })
+      return true
+    } catch (e) {
+      return false
+    }
+  }
+
+  function artistsOf(x) {
+    if (!x) return ''
+    var list = x.ar || x.artists || x.resourceArtists || x.singer || []
+    if (!Array.isArray(list) || !list.length) return String(x.artist || x.artistName || '')
+    return list.map(function (a) { return a && (a.name || a) }).filter(Boolean).join(' / ')
+  }
+
+  function coverOf(x) {
+    if (!x) return ''
+    var al = x.al || x.album || {}
+    if (al && al.picUrl) return al.picUrl
+    if (x.coverUrl) return x.coverUrl
+    var id = (al && al.pic) || x.pic || x.coverId || ''
+    if (id) return 'https://p1.music.126.net/' + id + '.jpg'
+    return ''
+  }
+
+  /** 从常见状态对象形态里拆出曲目与播放状态 */
+  function readFromStateObject(st) {
+    if (!st || typeof st !== 'object') return null
+    var candidates = []
+    if (st.playing && typeof st.playing === 'object') candidates.push(st.playing)
+    if (st.player && typeof st.player === 'object') candidates.push(st.player)
+    if (st.playState && typeof st.playState === 'object') candidates.push(st.playState)
+    // 3.x 形态：playing.resourceTrackId ...
+    for (var i = 0; i < candidates.length; i++) {
+      var p = candidates[i]
+      var cur = p.curPlaying || p.currentSong || p.playing || p.track || null
+      var res = cur && (cur.track || cur)
+      var id = p.resourceTrackId || p.songId || p.currentSongId || p.trackId ||
+        (res && (res.id || res.songId)) || ''
+      if (!id && !res) continue
+      var playing = false
+      if (typeof p.playing === 'boolean') playing = p.playing
+      else if (typeof p.playingState === 'number') playing = p.playingState === 2
+      else if (typeof p.playState === 'number') playing = p.playState === 2
+      var dur = 0
+      if (res) dur = Number(res.duration || res.dt || 0)
+      if (Number.isFinite(Number(p.resourceDuration))) dur = Number(p.resourceDuration) * 1000
+      if (Number.isFinite(Number(p.currentTime))) dur = dur || Number(p.durationMs || 0)
+      var pos = 0
+      if (Number.isFinite(Number(p.position))) pos = Number(p.position)
+      else if (Number.isFinite(Number(p.currentTime))) pos = Number(p.currentTime)
+      else if (Number.isFinite(Number(p.playedTime))) pos = Number(p.playedTime)
+      else if (Number.isFinite(Number(p.progress))) pos = Number(p.progress)
+      if (pos < 1000 && pos > 0 && dur > 100000) pos = pos * 1000
+      return {
+        songId: String(id || ''),
+        title: (p.resourceName || (res && res.name) || p.name || ''),
+        artist: artistsOf(res) || artistsOf(p),
+        album: ((res && ((res.al && res.al.name) || (res.album && res.album.name) || res.albumName)) ||
+          (p.resourceAlbum && p.resourceAlbum.name) || p.album || ''),
+        coverUrl: coverOf(res) || coverOf(p),
+        durationMs: dur || Number(p.durationMs || 0),
+        pureMusic: false,
+        playing: playing,
+        positionMs: Math.max(0, pos),
+        rate: Number(p.playingSpeed || p.speed || 1) || 1,
+      }
+    }
+    return null
+  }
+
+  function readAudioElement() {
+    try {
+      var a = document.querySelector('audio')
+      if (!a) return null
+      return {
+        playing: !a.paused && !a.ended,
+        positionMs: Math.max(0, Number(a.currentTime || 0) * 1000),
+        durationMs: Number.isFinite(Number(a.duration)) ? Number(a.duration) * 1000 : 0,
+        rate: Number(a.playbackRate || 1) || 1,
+      }
+    } catch (e) {
+      return null
+    }
+  }
+
+  function titleFromDocument() {
+    var t = String(document.title || '').replace(/\s*-\s*网易云音乐\s*$/, '').trim()
+    if (!t || t === '网易云音乐') return { title: '', artist: '' }
+    // 常见格式：歌名 - 歌手
+    var i = t.lastIndexOf(' - ')
+    if (i > 0) return { title: t.slice(0, i).trim(), artist: t.slice(i + 3).trim() }
+    return { title: t, artist: '' }
+  }
+
+  async function fetchJson(url) {
+    try {
+      var r = await fetch(url, { credentials: 'include' })
+      if (!r.ok) return null
+      return await r.json()
+    } catch (e) {
+      return null
+    }
+  }
+
+  async function searchSongId(title, artist) {
+    if (!title) return null
+    var q = encodeURIComponent((title + ' ' + artist).trim())
+    var r = await fetchJson('https://music.163.com/api/cloudsearch/pc?s=' + q + '&type=1&limit=1')
+    var s = r && r.result && r.result.songs && r.result.songs[0]
+    return s ? s : null
+  }
+
+  async function fetchTrackDetail(songId) {
+    if (!songId) return null
+    if (detailCache[songId]) return detailCache[songId]
+    var r = await fetchJson('https://music.163.com/api/v3/song/detail?c=' + encodeURIComponent(JSON.stringify([{ id: songId }])))
+    var s = r && r.songs && r.songs[0]
+    if (!s) {
+      r = await fetchJson('https://music.163.com/api/song/detail?ids=' + encodeURIComponent('[' + songId + ']'))
+      s = r && r.songs && r.songs[0]
+    }
+    if (!s) return null
+    var d = {
+      title: s.name || '',
+      artist: artistsOf(s),
+      album: (s.al && s.al.name) || (s.album && s.album.name) || '',
+      coverUrl: coverOf(s),
+      durationMs: Number(s.dt || s.duration || 0),
+    }
+    detailCache[songId] = d
+    return d
+  }
+
+  async function fetchLyric(songId) {
+    if (!songId) return { songId: '', lrc: '', tlyric: '', yrc: '', romalrc: '', pureMusic: false, status: 'fail' }
+    var r = await fetchJson('https://music.163.com/api/song/lyric/v1?id=' + encodeURIComponent(songId) +
+      '&lv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1&cp=false')
+    if (!r) {
+      r = await fetchJson('https://music.163.com/api/song/lyric?id=' + encodeURIComponent(songId) + '&lv=-1&tv=-1&kv=-1')
+    }
+    if (!r) return { songId: songId, lrc: '', tlyric: '', yrc: '', romalrc: '', pureMusic: false, status: 'fail' }
+    var lrc = (r.lrc && r.lrc.lyric) || ''
+    var tlyric = (r.tlyric && r.tlyric.lyric) || ''
+    var yrc = (r.yrc && r.yrc.lyric) || ''
+    var romalrc = (r.romalrc && r.romalrc.lyric) || ''
+    var pure = !!r.nolyric || !!r.uncollected ||
+      (!lrc.trim() && !yrc.trim()) ||
+      /^(\[00:00\.0+\])?\s*纯音乐[，,。.\s]*(请欣赏)?\s*$/.test(lrc.trim())
+    return {
+      songId: songId,
+      lrc: lrc,
+      tlyric: tlyric,
+      yrc: yrc,
+      romalrc: romalrc,
+      pureMusic: pure,
+      status: pure ? 'pure' : (lrc.trim() || yrc.trim() ? 'ready' : 'fail'),
+    }
+  }
+
+  async function readPlayer() {
+    // 1) 3.x / 2.x webpack store
+    var st = storeState()
+    if (st) {
+      var got = readFromStateObject(st)
+      if (got && got.songId) {
+        if (!got.title) {
+          var d = await fetchTrackDetail(got.songId)
+          if (d) { got.title = d.title; got.artist = got.artist || d.artist; got.album = got.album || d.album; got.coverUrl = got.coverUrl || d.coverUrl; got.durationMs = got.durationMs || d.durationMs }
+        }
+        return got
+      }
+    }
+    // 2) 音频元素 + 页面标题 / 搜索兜底
+    var audio = readAudioElement()
+    if (!audio) return null
+    var meta = titleFromDocument()
+    var songId = ''
+    var detail = null
+    if (meta.title) {
+      var s = await searchSongId(meta.title, meta.artist)
+      if (s) {
+        songId = String(s.id || '')
+        detail = {
+          title: s.name || meta.title,
+          artist: artistsOf(s) || meta.artist,
+          album: (s.al && s.al.name) || '',
+          coverUrl: coverOf(s),
+          durationMs: Number(s.dt || 0) || audio.durationMs,
+        }
+      }
+    }
+    if (!songId && !meta.title) return null
+    return {
+      songId: songId || ('title:' + meta.title + '\u0001' + meta.artist),
+      title: (detail && detail.title) || meta.title,
+      artist: (detail && detail.artist) || meta.artist,
+      album: (detail && detail.album) || '',
+      coverUrl: (detail && detail.coverUrl) || '',
+      durationMs: (detail && detail.durationMs) || audio.durationMs,
+      pureMusic: false,
+      playing: audio.playing,
+      positionMs: audio.positionMs,
+      rate: audio.rate,
+    }
+  }
+
+  function tryCall(obj, names, args) {
+    if (!obj) return undefined
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i]
+      try {
+        if (typeof obj[n] === 'function') return obj[n].apply(obj, args || [])
+      } catch (e) {}
+    }
+    return undefined
+  }
+
+  async function doControl(kind, positionMs) {
+    var audio = document.querySelector('audio')
+    var nativePlayer = null
+    try {
+      if (window.legacyNativeCmder) nativePlayer = legacyNativeCmder('player')
+    } catch (e) {}
+
+    if (kind === 'play' || kind === 'pause' || kind === 'toggle') {
+      var want = kind === 'play' ? true : kind === 'pause' ? false : null
+      // webpack 派发
+      if (want === true) dispatch('playing/resume')
+      else if (want === false) dispatch('playing/pause')
+      else dispatch('playing/resume')
+      var r = tryCall(nativePlayer, want === true ? ['play', 'resume'] : want === false ? ['pause'] : ['toggle', 'togglePlay'], [])
+      if (r && typeof r.then === 'function') await r
+      if (audio) {
+        try {
+          if (want === true) await audio.play()
+          else if (want === false) audio.pause()
+          else if (audio.paused) await audio.play(); else audio.pause()
+          return true
+        } catch (e) {}
+      }
+      return !!r || true
+    }
+    if (kind === 'next') {
+      dispatch('playingList/jump2Track', { flag: 1, type: 'call' })
+      var rn = tryCall(nativePlayer, ['next', 'skipNext', 'playNext'], [])
+      if (rn && typeof rn.then === 'function') await rn
+      return true
+    }
+    if (kind === 'prev') {
+      dispatch('playingList/jump2Track', { flag: -1, type: 'call' })
+      var rp = tryCall(nativePlayer, ['prev', 'previous', 'skipPrev', 'playPrev'], [])
+      if (rp && typeof rp.then === 'function') await rp
+      return true
+    }
+    if (kind === 'seek') {
+      var ms = Math.max(0, Number(positionMs) || 0)
+      var rs = tryCall(nativePlayer, ['seek', 'setPosition'], [ms])
+      if (rs && typeof rs.then === 'function') await rs
+      if (audio) {
+        try { audio.currentTime = ms / 1000; return true } catch (e) {}
+      }
+      return false
+    }
+    return false
+  }
+
+  /* ------------------------------------------------------------ 数据推送循环 */
+
+  function sendTrackIfChanged(track) {
+    var key = track.songId + '\u0001' + track.title + '\u0001' + track.artist + '\u0001' + Math.round(track.durationMs / 1000)
+    if (lastTrack && lastTrack.key === key) return
+    lastTrack = { key: key, songId: track.songId }
+    wsSend({
+      type: 'track',
+      songId: track.songId,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      coverUrl: track.coverUrl,
+      durationMs: track.durationMs,
+      pureMusic: !!track.pureMusic,
+    })
+    if (track.songId && track.songId.indexOf('title:') !== 0) {
+      if (lastLyricFor !== track.songId) {
+        lastLyricFor = track.songId
+        lyricCache = null
+        // 先告诉桥"正在获取"，再异步请求歌词
+        wsSend({ type: 'lyric', songId: track.songId, lrc: '', tlyric: '', yrc: '', romalrc: '', pureMusic: false, status: 'fetching' })
+        fetchLyric(track.songId).then(function (res) {
+          if (disposed || lastLyricFor !== res.songId) return
+          lyricCache = res
+          wsSend({
+            type: 'lyric',
+            songId: res.songId,
+            lrc: res.lrc,
+            tlyric: res.tlyric,
+            yrc: res.yrc,
+            romalrc: res.romalrc,
+            pureMusic: res.pureMusic,
+            status: res.status,
+          })
+        })
+      }
+    }
+  }
+
+  async function tick() {
+    if (!ws || ws.readyState !== 1) return
+    if (!enabled) return
+    var p = null
+    try { p = await readPlayer() } catch (e) { p = null }
+    if (!p || !ws || ws.readyState !== 1 || !enabled) return
+    sendTrackIfChanged(p)
+    var now = Date.now()
+    if (now - lastSentStateAt >= 180 || !lastState || lastState.playing !== p.playing) {
+      lastSentStateAt = now
+      lastState = { playing: p.playing }
+      wsSend({
+        type: 'state',
+        playing: !!p.playing,
+        positionMs: p.positionMs,
+        rate: p.rate || 1,
+        durationMs: p.durationMs || 0,
+        updatedAt: now,
+      })
+    }
+  }
+
+  /* ------------------------------------------------------------ 配置页 */
+
+  function onConfig() {
+    var wrap = document.createElement('div')
+    wrap.style.cssText = 'padding:14px 16px;color:#ddd;font-family:inherit;'
+    var title = document.createElement('div')
+    title.textContent = 'LyricsFloat 网易云增强'
+    title.style.cssText = 'font-size:15px;font-weight:600;margin-bottom:8px;'
+    var label = document.createElement('label')
+    label.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;'
+    var cb = document.createElement('input')
+    cb.type = 'checkbox'
+    cb.checked = enabled
+    cb.onchange = function () {
+      enabled = cb.checked
+      try { localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0') } catch (e) {}
+      lastTrack = null
+      lastState = null
+      lastLyricFor = ''
+      sendHello()
+      log('数据桥', enabled ? '已开启' : '已关闭')
+    }
+    var span = document.createElement('span')
+    span.textContent = '启用数据桥'
+    label.appendChild(cb)
+    label.appendChild(span)
+    var desc = document.createElement('p')
+    desc.style.cssText = 'margin:8px 0 0;font-size:12px;color:#999;line-height:1.6;'
+    desc.textContent = '开启后向本机的 LyricsFloat 提供播放进度、歌曲信息、原生歌词与播放控制；关闭后不推送数据、不执行控制。插件只连接本机回环地址，不会联网上传。'
+    wrap.appendChild(title)
+    wrap.appendChild(label)
+    wrap.appendChild(desc)
+    return wrap
+  }
+
+  /* ------------------------------------------------------------ 生命周期 */
+
+  if (window.plugin && typeof plugin.onLoad === 'function') {
+    plugin.onLoad(function () {
+      log('loaded v' + VERSION)
+      interval(function () { tick() }, 160)
+      pingTimer = interval(function () {
+        if (ws && ws.readyState === 1) wsSend({ type: 'ping', t: Date.now() })
+      }, 1000)
+      connect()
+    })
+  } else {
+    // 兜底：直接启动（开发/测试环境）
+    interval(function () { tick() }, 160)
+    pingTimer = interval(function () {
+      if (ws && ws.readyState === 1) wsSend({ type: 'ping', t: Date.now() })
+    }, 1000)
+    connect()
+  }
+
+  if (window.plugin) {
+    try { plugin.onConfig(onConfig) } catch (e) {}
+    try {
+      plugin.onUnload(function () {
+        disposed = true
+        try { if (ws) ws.close() } catch (e) {}
+        timers.forEach(function (t) { clearTimeout(t); clearInterval(t) })
+        try { delete window.__lyricsfloat_bridge } catch (e) {}
+      })
+    } catch (e) {}
+  }
+
+  window.__lyricsfloat_bridge = {
+    dispose: function () {
+      disposed = true
+      try { if (ws) ws.close() } catch (e) {}
+      timers.forEach(function (t) { clearTimeout(t); clearInterval(t) })
+    },
+  }
+})();

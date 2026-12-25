@@ -158,6 +158,9 @@ pub struct NowPlaying {
     pub kind: String,
     /// 这一拍检测到可信的进度拖动（新鲜 timeline 上的大幅跳变，或暂停中位置变了）
     pub seeked: bool,
+    /// 当前是否由「网易云增强（BetterNCM 数据桥）」接管
+    #[serde(default)]
+    pub ncm_active: bool,
 }
 
 /// 同步状态机。
@@ -523,7 +526,16 @@ pub fn spawn(app: AppHandle) {
         loop {
             // 整拍的耗时：单次采样里任何一个 WinRT 调用卡住都会体现在这里
             let t_tick = std::time::Instant::now();
-            let snap = read_snapshot(&mut pause);
+            let mut snap = read_snapshot(&mut pause);
+            // 网易云增强：满足接管条件时用插件数据覆盖（或单独合成）快照
+            match snap.as_mut() {
+                Some(np) => {
+                    crate::ncm_enhance::apply_to_snapshot(np);
+                }
+                None => {
+                    snap = crate::ncm_enhance::synth_snapshot(pref_allows_ncm());
+                }
+            }
             let tick_ms = t_tick.elapsed().as_millis();
             if tick_ms > 400 {
                 crate::logbuf::info(&format!("采样耗时 {tick_ms}ms（正常 < 20ms）"));
@@ -611,6 +623,11 @@ pub(crate) fn current_track() -> String {
 /// 当前曲目的封面（data URL）。取不到返回 None。
 #[tauri::command]
 pub fn now_cover() -> Option<String> {
+    if crate::ncm_enhance::active() {
+        if let Some(d) = crate::ncm_enhance::cover_data_url() {
+            return Some(d);
+        }
+    }
     let np = LATEST.lock().ok().and_then(|g| g.clone())?;
     let key = cover_key(&np.title, &np.artist);
     let g = COVER.lock().ok()?;
@@ -685,6 +702,30 @@ pub struct PlayerInfo {
     pub playing: bool,
 }
 
+/// 当前播放器显示名（没有在播就是空串）。网易云增强判定"当前播放来源"时用。
+pub(crate) fn current_app() -> String {
+    LATEST
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|np| np.app.clone()))
+        .unwrap_or_default()
+}
+
+/// 播放来源设置是否允许网易云接管：未锁定指定播放器时允许；锁定了则必须锁的是网易云。
+pub(crate) fn pref_allows_ncm() -> bool {
+    if !PIN.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    PREF.lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|p| {
+            let l = p.to_lowercase();
+            l.contains("cloudmusic") || p.contains("网易云")
+        })
+        .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------- 媒体控制
 
 /// 在命令线程上调用 SMTC 前先把 COM 初始化一次。
@@ -747,6 +788,16 @@ where
 /// 不会像 toggle 那样把状态越切越乱。
 #[tauri::command]
 pub async fn media_set(playing: bool) -> bool {
+    if crate::ncm_enhance::active() {
+        let kind = if playing { "play" } else { "pause" };
+        let ok = tauri::async_runtime::spawn_blocking(move || {
+            crate::ncm_enhance::send_command(kind, None)
+        })
+        .await
+        .unwrap_or(false);
+        crate::logbuf::info(&format!("媒体命令 {kind}（网易云增强）返回 {ok}"));
+        return ok;
+    }
     run_ctl(if playing { "play" } else { "pause" }, move || {
         #[cfg(windows)]
         {
@@ -769,6 +820,15 @@ pub async fn media_set(playing: bool) -> bool {
 
 #[tauri::command]
 pub async fn media_next() -> bool {
+    if crate::ncm_enhance::active() {
+        let ok = tauri::async_runtime::spawn_blocking(|| {
+            crate::ncm_enhance::send_command("next", None)
+        })
+        .await
+        .unwrap_or(false);
+        crate::logbuf::info(&format!("媒体命令 next（网易云增强）返回 {ok}"));
+        return ok;
+    }
     run_ctl("next", || {
         #[cfg(windows)]
         {
@@ -784,6 +844,15 @@ pub async fn media_next() -> bool {
 
 #[tauri::command]
 pub async fn media_prev() -> bool {
+    if crate::ncm_enhance::active() {
+        let ok = tauri::async_runtime::spawn_blocking(|| {
+            crate::ncm_enhance::send_command("prev", None)
+        })
+        .await
+        .unwrap_or(false);
+        crate::logbuf::info(&format!("媒体命令 prev（网易云增强）返回 {ok}"));
+        return ok;
+    }
     run_ctl("prev", || {
         #[cfg(windows)]
         {
@@ -800,6 +869,16 @@ pub async fn media_prev() -> bool {
 /// 跳转到指定进度（秒）。SMTC 要的是 100ns 单位的 tick。
 #[tauri::command]
 pub async fn media_seek(position: f64) -> bool {
+    if crate::ncm_enhance::active() {
+        let ms = position.max(0.0) * 1000.0;
+        let ok = tauri::async_runtime::spawn_blocking(move || {
+            crate::ncm_enhance::send_command("seek", Some(ms))
+        })
+        .await
+        .unwrap_or(false);
+        crate::logbuf::info(&format!("媒体命令 seek（网易云增强）返回 {ok}"));
+        return ok;
+    }
     run_ctl("seek", move || {
         #[cfg(windows)]
         {
@@ -1271,6 +1350,7 @@ fn read_snapshot(st: &mut SyncState) -> Option<NowPlaying> {
         estimated: out_est,
         kind: out_kind.as_str().to_string(),
         seeked: out_seeked,
+        ncm_active: false,
     })
 }
 

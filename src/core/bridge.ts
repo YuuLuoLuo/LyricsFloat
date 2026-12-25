@@ -5,7 +5,7 @@
  * 不装 Rust 也能预览观感。Tauri 下磨砂与穿透完全由 Rust 主导。
  */
 
-import type { AppSettings, CustomSourceConfig } from './store'
+import type { AppSettings, CustomSourceConfig, NcmEnhanceSettings } from './store'
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -924,6 +924,108 @@ export async function listenSettingsShown(cb: () => void): Promise<() => void> {
 /** 让右键菜单的「已开/已关」文案跟设置保持一致 */
 export function trayMenuState(boardOn: boolean, trayOn: boolean) {
   return call<void>('tray_menu_state', { boardOn, trayOn })
+}
+
+/* ------------------------------------------------------------ 网易云增强（BetterNCM 数据桥） */
+
+export interface NcmStatus {
+  installed: boolean
+  file_exists: boolean
+  enabled: boolean
+  connected: boolean
+  data_bridge_on: boolean
+  active: boolean
+  playing: boolean
+  plugin_version: string
+  ncm_version: string
+  bn_version: string
+  plugin_dir: string
+  plugin_path: string
+  status: string
+  lyric_status: string
+  track_title: string
+  track_artist: string
+}
+
+export interface NcmEnvInfo {
+  ncm_found: boolean
+  ncm_path: string
+  ncm_version: string
+  bn_found: boolean
+  bn_version: string
+  plugin_dir: string
+}
+
+export interface NcmInstallResult {
+  ok: boolean
+  message: string
+  plugin_dir: string
+  plugin_path: string
+  plugin_version: string
+  ncm_version: string
+  bn_version: string
+}
+
+export interface NcmConfigureResult {
+  file_exists: boolean
+  installed: boolean
+}
+
+export interface NcmLyricInfo {
+  active: boolean
+  song_id: string
+  status: 'inactive' | 'loading' | 'ready' | 'pure' | 'fail' | string
+  lrc: string
+  trans: string
+  yrc: string
+  pure_music: boolean
+  title: string
+  artist: string
+}
+
+export async function ncmConfigure(n: NcmEnhanceSettings): Promise<NcmConfigureResult | null> {
+  if (!isTauri) return null
+  return call<NcmConfigureResult>('ncm_configure', {
+    enabled: n.enabled,
+    installed: n.installed,
+    pluginDir: n.pluginDir,
+    pluginPath: n.pluginPath,
+  })
+}
+
+export async function ncmStatus(): Promise<NcmStatus | null> {
+  if (!isTauri) return null
+  return call<NcmStatus>('ncm_status')
+}
+
+export async function ncmDetectEnv(): Promise<NcmEnvInfo | null> {
+  if (!isTauri) return null
+  return call<NcmEnvInfo>('ncm_detect_env')
+}
+
+export async function ncmInstallPlugin(dir?: string): Promise<NcmInstallResult | null> {
+  if (!isTauri) return null
+  return call<NcmInstallResult>('ncm_install_plugin', { dir: dir ?? null })
+}
+
+export async function ncmPickPluginDir(): Promise<string> {
+  if (!isTauri) return ''
+  return (await call<string>('ncm_pick_plugin_dir')) ?? ''
+}
+
+export async function ncmPluginLocation(path: string): Promise<boolean> {
+  if (!isTauri) return false
+  return (await call<boolean>('ncm_plugin_location', { path })) ?? false
+}
+
+export async function ncmLyricInfo(): Promise<NcmLyricInfo | null> {
+  if (!isTauri) return null
+  return call<NcmLyricInfo>('ncm_lyric_info')
+}
+
+export async function ncmReportLyric(songId: string, status: string): Promise<void> {
+  if (!isTauri) return
+  await call('ncm_report_lyric', { songId, status })
 }
 
 /** 订阅更新下载进度（设置页单独用，不走 listenNative） */
