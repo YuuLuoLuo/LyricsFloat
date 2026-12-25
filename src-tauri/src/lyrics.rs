@@ -2275,7 +2275,8 @@ static DL_SEARCH: Mutex<Option<(String, String, Vec<LyricCandidate>, Vec<Handle>
 pub fn out_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.join("歌词");
-    fs::create_dir_all(&dir).ok()?;
+    // 只给出路径，不在这里建目录：没下载过歌词就不该凭空多出一个「歌词」文件夹。
+    // 真正写文件前（save_lyric_file）才按需创建。
     Some(dir)
 }
 
@@ -2291,6 +2292,10 @@ pub fn open_lyric_out_dir() -> bool {
     let Some(dir) = out_dir() else {
         return false;
     };
+    // 还没下载过歌词、文件夹不存在时不去新建，直接告诉前端打不开
+    if !dir.is_dir() {
+        return false;
+    }
     crate::settings_io::open_in_explorer(&dir)
 }
 
@@ -2446,7 +2451,9 @@ fn save_lyric_file(
     if text.trim().is_empty() {
         return Err("这份歌词没有可用内容".into());
     }
-    let dir = out_dir().ok_or_else(|| "无法创建输出目录".to_string())?;
+    let dir = out_dir().ok_or_else(|| "无法确定歌词文件夹".to_string())?;
+    // 只有真正要下载歌词时才建文件夹
+    fs::create_dir_all(&dir).map_err(|e| format!("创建歌词文件夹失败：{e}"))?;
     let stem = file_stem(name_fmt, &r.matched_title, &r.matched_artist, qtitle, qartist);
     let path = dir.join(format!("{stem}.lrc"));
     fs::write(&path, text).map_err(|e| format!("写入失败：{e}"))?;

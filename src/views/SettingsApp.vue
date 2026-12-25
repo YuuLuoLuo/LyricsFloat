@@ -894,7 +894,7 @@ async function openOutDir(): Promise<void> {
     say('浏览器预览里没有资源管理器')
     return
   }
-  if (!(await openLyricOutDir())) say('打不开输出目录')
+  if (!(await openLyricOutDir())) say('还没有下载过歌词，暂时没有歌词文件夹')
 }
 
 function setNameFmt(v: 'artist-title' | 'title-artist'): void {
