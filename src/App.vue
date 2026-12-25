@@ -16,6 +16,7 @@ import {
   setPlayerPref,
   setAudioProbe,
   setTitleClean,
+  ncmConfigure,
   showSelf,
   applyBoard,
   setLocked,
@@ -260,6 +261,41 @@ function scheduleResize() {
   resizeTimer = setTimeout(() => void applyBoard(settings), 40)
 }
 
+let ncmTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 网易云增强：把安装/启用状态推给 Rust（桥接服务/接管判定用）。
+ *
+ * 启动时还负责「下次启动检查」：设置里记着已安装，但插件文件被用户手动删了，
+ * 就清掉本模块自己的设置并解除接管（运行期间不监听文件变化）。
+ */
+async function pushNcm(): Promise<void> {
+  if (!isTauri) return
+  const n = settings.lyric.ncmEnhance
+  const r = await ncmConfigure(n)
+  if (!r) return
+  if (n.installed && !r.file_exists) {
+    settings.lyric.ncmEnhance = {
+      enabled: false,
+      installed: false,
+      pluginDir: '',
+      pluginPath: '',
+      pluginVersion: '',
+      ncmVersion: '',
+      bnVersion: '',
+    }
+    saveSettings()
+    await ncmConfigure(settings.lyric.ncmEnhance)
+    void logLine('INFO', '网易云增强：插件文件不存在（可能被手动删除），已清理模块设置')
+  }
+}
+
+function scheduleNcm(): void {
+  if (!isTauri) return
+  if (ncmTimer) clearTimeout(ncmTimer)
+  ncmTimer = setTimeout(() => void pushNcm(), 120)
+}
+
 watch(
   () => settings.lyric.offsetMs,
   () => reapplyOffset(),
@@ -371,6 +407,8 @@ onMounted(async () => {
     await setPlayerPin(settings.lyric.pinPlayer)
     await setAudioProbe(settings.lyric.audioProbe)
     await setTitleClean(settings.lyric.titleClean)
+    await pushNcm()
+    watch(() => settings.lyric.ncmEnhance, scheduleNcm, { deep: true })
     await applyBoard(settings)
     await setAlwaysOnTop(settings.behavior.alwaysOnTop)
     // 启动时按设置显式对齐一次（true/false 都要下发）：
@@ -445,6 +483,7 @@ onBeforeUnmount(() => {
   if (vizTimer) clearTimeout(vizTimer)
   if (trayTimer) clearTimeout(trayTimer)
   if (resizeTimer) clearTimeout(resizeTimer)
+  if (ncmTimer) clearTimeout(ncmTimer)
   window.removeEventListener('storage', pullSettings)
   window.removeEventListener('keydown', onKey)
   // 退出时**不要**再 saveSettings()。

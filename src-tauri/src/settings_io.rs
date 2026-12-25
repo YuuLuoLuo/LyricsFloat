@@ -317,7 +317,7 @@ pub(crate) fn pick_save_path(dialog_title: &str, default_name: &str) -> Option<P
 
 /// 选一个文件夹（本地歌词源用）。
 #[cfg(target_os = "windows")]
-fn pick_folder(title: &str) -> Option<String> {
+pub(crate) fn pick_folder(title: &str) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{

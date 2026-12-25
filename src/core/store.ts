@@ -36,6 +36,19 @@ export interface CustomSourceConfig {
   unescape: boolean
 }
 
+/** 网易云增强（BetterNCM 数据桥）的安装与启用状态，跟设置一起导入导出 */
+export interface NcmEnhanceSettings {
+  enabled: boolean
+  installed: boolean
+  /** BetterNCM 的 plugins 目录 */
+  pluginDir: string
+  /** 已安装的插件目录（plugins/lyricsfloat-enhance） */
+  pluginPath: string
+  pluginVersion: string
+  ncmVersion: string
+  bnVersion: string
+}
+
 /** 一个词源。内置三源 + 用户导入的本地文件夹 + 自定义在线源 */
 export interface LyricSource {
   /** 内置源：netease / lrclib / lrccx；本地源：local:<时间戳>；自定义源：custom:<时间戳> */
@@ -395,6 +408,8 @@ export interface AppSettings {
      * 关掉后搜索歌词时原样使用播放器报的歌名/歌手，不再剥站点后缀/书名号/括注/装饰词。
      */
     titleClean: boolean
+    /** 网易云增强（实验性）：BetterNCM 数据桥的安装与启用状态 */
+    ncmEnhance: NcmEnhanceSettings
     /**
      * 词源列表。数组顺序 = 优先级（上面优先），`enabled` 决定这次搜不搜。
      * 启用的源全搜，但**优先级优先**：从上往下第一个能对上这首歌的源说了算，
@@ -613,6 +628,15 @@ export const DEFAULTS: AppSettings = {
     pinPlayer: false,
     audioProbe: false,
     titleClean: true,
+    ncmEnhance: {
+      enabled: false,
+      installed: false,
+      pluginDir: '',
+      pluginPath: '',
+      pluginVersion: '',
+      ncmVersion: '',
+      bnVersion: '',
+    },
     sources: BUILTIN_SOURCES.map((s) => ({ ...s })),
     picks: {},
     matches: {},
@@ -950,6 +974,17 @@ function tame(s: AppSettings): AppSettings {
   s.lyric.cacheLimit = Math.max(0, Math.min(9999, Math.round(Number(s.lyric.cacheLimit) || 0)))
   s.lyric.audioProbe = !!s.lyric.audioProbe
   s.lyric.titleClean = s.lyric.titleClean !== false
+  {
+    const n = s.lyric.ncmEnhance
+    n.enabled = n.enabled === true
+    n.installed = n.installed === true
+    n.pluginDir = typeof n.pluginDir === 'string' ? n.pluginDir.slice(0, 500) : ''
+    n.pluginPath = typeof n.pluginPath === 'string' ? n.pluginPath.slice(0, 500) : ''
+    n.pluginVersion = typeof n.pluginVersion === 'string' ? n.pluginVersion.slice(0, 40) : ''
+    n.ncmVersion = typeof n.ncmVersion === 'string' ? n.ncmVersion.slice(0, 40) : ''
+    n.bnVersion = typeof n.bnVersion === 'string' ? n.bnVersion.slice(0, 40) : ''
+    if (!n.installed) n.enabled = false
+  }
 
   // 任务栏歌词：数值夹紧，枚举不认识就回默认
   const tr = s.tray
@@ -1154,6 +1189,8 @@ export interface Runtime {
   revealed: boolean
   /** 暂停隐藏期间的悬停恢复状态（Rust 悬停轮询按停留时长判定后推送） */
   pauseHover: boolean
+  /** 网易云增强当前是否接管（来自播放 tick 的 ncm_active） */
+  ncmActive: boolean
   preview: boolean
   playing: boolean
   time: number
@@ -1225,6 +1262,7 @@ export const runtime = reactive<Runtime>({
   locked: false,
   revealed: false,
   pauseHover: false,
+  ncmActive: false,
   preview: false,
   playing: false,
   time: 0,

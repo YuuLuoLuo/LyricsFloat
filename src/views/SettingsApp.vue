@@ -35,7 +35,7 @@ import { applyBoardOn, applyTrayOn } from '../core/panelSync'
 import { trayArtist, trayColor, trayText, trayTitle } from '../core/trayLine'
 import type { LyricLine } from '../core/types'
 import type { CustomSourceConfig, GameApp, GameOverrides, LyricSource } from '../core/store'
-import type { PlayerInfo } from '../core/bridge'
+import type { PlayerInfo, NcmStatus } from '../core/bridge'
 import type {
   CacheInfo,
   CandidateBoard,
@@ -97,6 +97,12 @@ import {
   setTitleClean,
   settingsPickImport,
   startDragging,
+  ncmConfigure,
+  ncmStatus,
+  ncmCheckUpdate,
+  ncmInstallPlugin,
+  ncmPickPluginDir,
+  ncmPluginLocation,
 } from '../core/bridge'
 
 /** 常用字体（只显示系统里确实装了的），其余靠搜索 */
@@ -748,8 +754,14 @@ const boardStale = computed(() => {
   return !!b && !sameTrackKey(b.track, `${runtime.trackTitle}\u0001${runtime.trackArtist}`)
 })
 
+/** 当前歌词由网易云增强原生提供：不走在线词源搜索，也不展示旧候选 */
+const ncmNativeLyric = computed(
+  () => runtime.ncmActive && runtime.source === '网易云增强',
+)
+
 /** 只显示当前这首歌的候选：Rust 那边切歌后会整份换掉清单 */
 const candList = computed(() => {
+  if (ncmNativeLyric.value) return []
   const b = board.value
   if (!b) return []
   const isCurrent = b.current
@@ -774,6 +786,7 @@ function commitSources(): void {
 }
 
 function toggleSource(id: string, on: boolean): void {
+  if (runtime.ncmActive) return
   const src = settings.lyric.sources.find((s) => s.id === id)
   if (!src) return
   src.enabled = on
@@ -782,6 +795,7 @@ function toggleSource(id: string, on: boolean): void {
 
 /** 本地词源和自定义词源能删；内置的三个一直留着，只允许停用 */
 function removeSource(id: string): void {
+  if (runtime.ncmActive) return
   const i = settings.lyric.sources.findIndex(
     (s) => s.id === id && (s.kind === 'local' || s.kind === 'custom'),
   )
@@ -793,6 +807,7 @@ function removeSource(id: string): void {
 
 /** 选一个文件夹加进词源。同一个路径不重复加 */
 async function addLocalSource(): Promise<void> {
+  if (runtime.ncmActive) return
   if (!isTauri) {
     say('浏览器预览里没有文件夹选择器')
     return
@@ -977,6 +992,7 @@ async function downloadItem(c: LyricCandidate): Promise<void> {
  * 记住的是"这首歌 + 这一条"，切歌、重启之后照样生效。
  */
 function pickCandidate(c: LyricCandidate): void {
+  if (runtime.ncmActive) return
   if (!runtime.trackTitle) return
   const id = candidateId(c)
   setPick(runtime.trackTitle, runtime.trackArtist, currentPick.value === id ? '' : id)
@@ -1041,6 +1057,7 @@ async function prefillTerms(): Promise<void> {
 
 /** 自动 / 手动：点回自动 = 删掉这首歌的手动记录，回到完全自动 */
 function setMatchMode(m: 'auto' | 'manual'): void {
+  if (runtime.ncmActive) return
   if (m === 'auto') {
     manualUi.value = false
     if (currentMatch.value && runtime.trackTitle) {
@@ -1061,6 +1078,7 @@ function setMatchMode(m: 'auto' | 'manual'): void {
 }
 
 async function searchManual(): Promise<void> {
+  if (runtime.ncmActive) return
   const t = mTitle.value.trim()
   if (!t) {
     say('先填歌名')
@@ -1079,6 +1097,7 @@ async function searchManual(): Promise<void> {
 
 /** 点一条结果：把"这首曲目 = 这组关键词 + 这条候选"钉下来 */
 function applyMatch(c: LyricCandidate): void {
+  if (runtime.ncmActive) return
   if (!runtime.trackTitle) {
     say('当前没有在播放的曲目')
     return
@@ -1248,7 +1267,15 @@ function toggleTitleClean(v: boolean): void {
 /* ------------------------------------------------------------- 实验性设置 */
 
 /** 每行默认收起；展开状态不写入设置文件 */
-const expOpen = reactive({ clean: false, audio: false, custom: false })
+const expOpen = reactive({ clean: false, audio: false, custom: false, ncm: false })
+
+// 展开网易云增强时顺便刷新一次插件最新版本（Rust 侧 30 秒节流）
+watch(
+  () => expOpen.ncm,
+  (v) => {
+    if (v) void checkNcmUpdate()
+  },
+)
 
 const customSources = computed(() => settings.lyric.sources.filter((s) => s.kind === 'custom'))
 const csOpen = ref(false)
@@ -1303,6 +1330,137 @@ function saveCustom(name: string, config: CustomSourceConfig): void {
 function openCustomDoc(): void {
   if (isTauri) void openUrl(CUSTOM_DOC_URL)
   else window.open(CUSTOM_DOC_URL, '_blank')
+}
+
+const BETTERNCM_URL = 'https://github.com/std-microblock/chromatic/tree/v2?tab=readme-ov-file'
+const NCM_PLUGIN_REPO_URL = 'https://github.com/YuuLuoLuo/LyricsFloat-ncm-plugin'
+
+function openBetterNcm(): void {
+  void openLink(BETTERNCM_URL)
+}
+
+function openNcmRepo(): void {
+  void openLink(NCM_PLUGIN_REPO_URL)
+}
+
+/* ---------------------------------------------------- 网易云增强（实验性） */
+
+const ncmStatusVal = ref<NcmStatus | null>(null)
+const ncmBusy = ref(false)
+const ncmModal = ref<'' | 'risk' | 'locate'>('')
+const ncmCountdown = ref(0)
+let ncmCdTimer: ReturnType<typeof setInterval> | null = null
+let ncmPoll: ReturnType<typeof setInterval> | null = null
+
+/** 设置里记为已安装，但插件目录/文件实际不在时视作未安装（可重新安装） */
+const ncmInstalled = computed(
+  () =>
+    settings.lyric.ncmEnhance.installed &&
+    (ncmStatusVal.value ? ncmStatusVal.value.file_exists : true),
+)
+
+async function refreshNcm(): Promise<void> {
+  if (!isTauri) return
+  const s = await ncmStatus()
+  if (s) ncmStatusVal.value = s
+}
+
+/** 联网查一次最新插件版本（Rust 侧 30 秒内不重复请求） */
+async function checkNcmUpdate(): Promise<void> {
+  if (!isTauri) return
+  const s = await ncmCheckUpdate()
+  if (s) ncmStatusVal.value = s
+}
+
+function toggleNcm(v: boolean): void {
+  if (!ncmInstalled.value) return
+  settings.lyric.ncmEnhance.enabled = v
+  saveSettings()
+  if (isTauri) void ncmConfigure(settings.lyric.ncmEnhance)
+}
+
+function clearNcmCd(): void {
+  if (ncmCdTimer) {
+    clearInterval(ncmCdTimer)
+    ncmCdTimer = null
+  }
+}
+
+function openNcmRisk(): void {
+  clearNcmCd()
+  ncmModal.value = 'risk'
+  // 首次安装需等待 8 秒确认；已安装后的「重新安装」不再等待
+  if (ncmInstalled.value) {
+    ncmCountdown.value = 0
+    return
+  }
+  ncmCountdown.value = 8
+  ncmCdTimer = setInterval(() => {
+    ncmCountdown.value -= 1
+    if (ncmCountdown.value <= 0) clearNcmCd()
+  }, 1000)
+}
+
+function openNcmLocate(): void {
+  ncmModal.value = 'locate'
+}
+
+function closeNcmModal(): void {
+  ncmModal.value = ''
+  clearNcmCd()
+}
+
+function applyNcmInstall(r: {
+  plugin_dir: string
+  plugin_path: string
+  plugin_version: string
+  ncm_version: string
+  bn_version: string
+}): void {
+  const n = settings.lyric.ncmEnhance
+  n.installed = true
+  n.pluginDir = r.plugin_dir
+  n.pluginPath = r.plugin_path
+  n.pluginVersion = r.plugin_version
+  n.ncmVersion = r.ncm_version
+  n.bnVersion = r.bn_version
+  saveSettings()
+  if (isTauri) void ncmConfigure(n)
+  void refreshNcm()
+}
+
+async function confirmNcmInstall(): Promise<void> {
+  closeNcmModal()
+  if (ncmBusy.value) return
+  ncmBusy.value = true
+  try {
+    let r = await ncmInstallPlugin()
+    // 只有自动没找到 BetterNCM 目录时才让用户手动选目录再下载一次；
+    // 下载/校验失败不让选目录，直接提示（提示里带插件仓库地址，可手动下载安装）
+    if (r && !r.ok && r.need_dir) {
+      const dir = await ncmPickPluginDir()
+      if (dir) r = await ncmInstallPlugin(dir)
+    }
+    if (r && r.ok) {
+      applyNcmInstall(r)
+      say(r.message || '已安装，重启网易云后生效')
+    } else {
+      say(r?.message || '安装失败')
+    }
+  } finally {
+    ncmBusy.value = false
+  }
+}
+
+async function confirmNcmLocate(): Promise<void> {
+  const p = settings.lyric.ncmEnhance.pluginPath || ncmStatusVal.value?.plugin_path || ''
+  ncmModal.value = ''
+  if (!p) {
+    say('找不到插件位置，请重新安装')
+    return
+  }
+  const ok = await ncmPluginLocation(p)
+  if (!ok) say('打开资源管理器失败')
 }
 
 /** 导出单个自定义词源成一个 json 文件，方便单独分享（导入时仍直接识别） */
@@ -2139,6 +2297,12 @@ onMounted(async () => {
 
   // 设置文件 + 系统字体列表
   await initSettingsFile()
+  if (isTauri) {
+    void ncmConfigure(settings.lyric.ncmEnhance)
+    void refreshNcm()
+    void checkNcmUpdate()
+    ncmPoll = setInterval(() => void refreshNcm(), 1000)
+  }
   // 启动时后台查到的更新在这里取走：没打开设置就一直不提示
   updateNotice.value = await takeUpdateNotice()
   dataPath.value = (await dataDir()) || ''
@@ -2165,6 +2329,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  clearNcmCd()
+  if (ncmPoll) clearInterval(ncmPoll)
   offUpdateProgress?.()
   offUpdateAvailable?.()
   if (procTimer) clearInterval(procTimer)
@@ -2373,6 +2539,9 @@ onBeforeUnmount(() => {
                   </div>
 
                   <template v-if="srcTab === 'play'">
+                  <p v-if="runtime.ncmActive" class="ncm-takeover-tip">
+                    由网易云增强接管：播放进度、歌词与匹配使用网易云原生数据，部分来源/匹配设置暂不可改。
+                  </p>
                   <h3>播放器</h3>
                   <div class="row">
                     <span class="lbl">当前播放器</span>
@@ -2451,8 +2620,8 @@ onBeforeUnmount(() => {
                   <div class="row">
                     <span class="lbl">匹配方式</span>
                     <div class="seg grow">
-                      <button :class="{ on: !manualUi }" @click="setMatchMode('auto')">自动</button>
-                      <button :class="{ on: manualUi }" @click="setMatchMode('manual')">手动</button>
+                      <button :class="{ on: !manualUi }" :disabled="runtime.ncmActive" @click="setMatchMode('auto')">自动</button>
+                      <button :class="{ on: manualUi }" :disabled="runtime.ncmActive" @click="setMatchMode('manual')">手动</button>
                     </div>
                     <span class="val"></span>
                   </div>
@@ -2485,7 +2654,7 @@ onBeforeUnmount(() => {
                       <span class="val"></span>
                     </div>
                     <div class="row srcadd">
-                      <button class="mini" :disabled="mBusy" @click="searchManual">
+                      <button class="mini" :disabled="mBusy || runtime.ncmActive" @click="searchManual">
                         {{ mBusy ? '搜索中…' : '搜索' }}
                       </button>
                       <button v-if="currentMatch" class="mini" @click="clearMatch">清除匹配</button>
@@ -2534,6 +2703,12 @@ onBeforeUnmount(() => {
                       </span>
                     </div>
                   </div>
+                  <p v-else-if="ncmNativeLyric" class="hint">
+                    由网易云增强提供原生歌词，不进行在线词源搜索。
+                  </p>
+                  <p v-else-if="runtime.ncmActive && runtime.notice === '正在获取原生歌词'" class="hint">
+                    正在获取网易云原生歌词…
+                  </p>
                   <p v-else-if="boardStale" class="hint">正在换成这首歌的搜索结果…</p>
                   <p v-else class="hint">还没有搜索结果。</p>
                   </div>
@@ -2550,6 +2725,7 @@ onBeforeUnmount(() => {
                       min="-3000"
                       max="3000"
                       step="50"
+                      :disabled="runtime.ncmActive"
                     />
                     <span class="val">{{ settings.lyric.offsetMs }} ms</span>
                   </div>
@@ -2558,8 +2734,11 @@ onBeforeUnmount(() => {
 
                   <!-- ------- 词源管理：排序 / 启停 / 导入本地 ------- -->
                   <template v-else-if="srcTab === 'sources'">
+                  <p v-if="runtime.ncmActive" class="ncm-takeover-tip">
+                    由网易云增强接管：各词源的启停与排序暂不可改（「网易云增强」本身在实验性设置里操作）。
+                  </p>
                   <h3>词源排序</h3>
-                  <div class="srclist" :class="{ off: runtime.searching }">
+                  <div class="srclist" :class="{ off: runtime.searching, 'ncm-disabled': runtime.ncmActive }">
                     <div
                       v-for="(s, i) in settings.lyric.sources"
                       :key="s.id"
@@ -2670,6 +2849,96 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                       <p v-else class="hint">还没有添加自定义词源。</p>
+                    </ExpRow>
+
+                    <ExpRow
+                      v-model:open="expOpen.ncm"
+                      title="网易云增强"
+                      :badge="ncmInstalled && settings.lyric.ncmEnhance.enabled ? '已启用' : ''"
+                      :update-badge="ncmStatusVal?.plugin_update_available ? '有更新' : ''"
+                    >
+                      <template #ctl>
+                        <label class="switch exp-switch">
+                          <input
+                            type="checkbox"
+                            :checked="settings.lyric.ncmEnhance.enabled"
+                            :disabled="!ncmInstalled || ncmBusy"
+                            @change="toggleNcm(($event.target as HTMLInputElement).checked)"
+                          />
+                          <i></i>
+                        </label>
+                      </template>
+                      <p class="hint">
+                        借助 BetterNCM 插件直接读取网易云客户端的播放进度、歌曲信息与原生歌词，并接管词板和任务栏歌词的播放控制与进度条拖动。需要网易云 2.10.x + BetterNCM 1.x；未连接或当前播放来源不是网易云时自动回退普通模式。
+                      </p>
+                      <p class="hint">
+                        插件为独立开源项目（GPL-3.0），下载安装时会从 GitHub Release 获取最新插件包，校验通过后放入 BetterNCM 插件目录。
+                      </p>
+                      <div class="custom-bar">
+                        <button type="button" class="linkbtn" @click="openNcmRepo">
+                          插件仓库（GitHub）↗
+                        </button>
+                        <button type="button" class="linkbtn" @click="openBetterNcm">
+                          了解 BetterNCM 项目（GitHub）↗
+                        </button>
+                      </div>
+                      <template v-if="!ncmInstalled">
+                        <p class="hint">
+                          尚未安装增强插件。安装会往 BetterNCM 的插件目录写入插件文件，需要重启网易云后生效。
+                        </p>
+                        <div class="custom-bar">
+                          <button type="button" class="mini" :disabled="ncmBusy" @click="openNcmRisk">
+                            {{ ncmBusy ? '下载中…' : '下载安装' }}
+                          </button>
+                        </div>
+                      </template>
+                      <template v-else>
+                        <div class="ncm-lines">
+                          <div class="ncm-line">
+                            <span class="k">状态</span>
+                            <span>{{ ncmStatusVal?.status || (settings.lyric.ncmEnhance.enabled ? '等待连接' : '已禁用') }}</span>
+                          </div>
+                          <div v-if="ncmStatusVal?.lyric_status" class="ncm-line">
+                            <span class="k">歌词</span>
+                            <span>{{ ncmStatusVal.lyric_status }}</span>
+                          </div>
+                          <div class="ncm-line">
+                            <span class="k">插件</span>
+                            <span>
+                              {{ settings.lyric.ncmEnhance.pluginVersion || ncmStatusVal?.plugin_version || '—' }}
+                              <template
+                                v-if="settings.lyric.ncmEnhance.ncmVersion || ncmStatusVal?.ncm_version"
+                              >
+                                · 网易云 {{ settings.lyric.ncmEnhance.ncmVersion || ncmStatusVal?.ncm_version }}
+                              </template>
+                            </span>
+                          </div>
+                          <div class="ncm-line">
+                            <span class="k">位置</span>
+                            <span class="mono ncm-path" :title="settings.lyric.ncmEnhance.pluginPath">
+                              {{ settings.lyric.ncmEnhance.pluginPath || ncmStatusVal?.plugin_path }}
+                            </span>
+                          </div>
+                        </div>
+                        <div class="custom-bar">
+                          <button type="button" class="mini" @click="openNcmLocate">定位到插件位置</button>
+                          <button type="button" class="mini" :disabled="ncmBusy" @click="openNcmRisk">
+                            {{
+                              ncmBusy
+                                ? '下载中…'
+                                : ncmStatusVal?.plugin_update_available
+                                  ? '下载更新'
+                                  : '重新安装'
+                            }}
+                          </button>
+                        </div>
+                        <p v-if="ncmStatusVal?.plugin_update_available" class="hint">
+                          插件有更新：已安装 {{ ncmStatusVal.plugin_installed_version || settings.lyric.ncmEnhance.pluginVersion }}，最新 {{ ncmStatusVal.plugin_latest_version || '—' }}。点「下载更新」即可更新，重启网易云后生效。
+                        </p>
+                        <p v-if="settings.lyric.ncmEnhance.enabled && ncmStatusVal && !ncmStatusVal.connected" class="hint">
+                          插件装好后需要重启网易云音乐；若已重启仍未连接，请确认 BetterNCM 中该插件已启用、「启用数据桥」已打开。
+                        </p>
+                      </template>
                     </ExpRow>
                   </div>
                   </template>
@@ -4683,6 +4952,46 @@ onBeforeUnmount(() => {
       @save="saveCustom"
     />
 
+    <!-- 网易云增强：安装风险确认 -->
+    <div v-if="ncmModal === 'risk'" class="upmodal-mask" @click.self="closeNcmModal">
+      <div class="upmodal ncm-modal">
+        <p class="upmodal-title">下载安装网易云增强插件</p>
+        <div class="ncm-warn">
+          <p>确认后会从 GitHub 下载插件包到本软件数据目录，校验通过后自动放入 BetterNCM 的插件目录（下载的临时文件会随即删除）。</p>
+          <p>本功能依赖第三方插件框架 BetterNCM 向网易云客户端注入脚本，属于非官方修改：</p>
+          <p>· 可能导致网易云客户端崩溃、升级后插件失效，或被安全软件误报；</p>
+          <p>· 不保证账号安全；</p>
+          <p>· 因使用产生的问题请勿向网易云官方反馈；</p>
+          <p>· 插件只在本地与本软件通信，不修改音频与账号数据，也不会联网上传。</p>
+        </div>
+        <div class="upmodal-actions">
+          <button type="button" @click="closeNcmModal">不安装</button>
+          <button
+            type="button"
+            class="primary"
+            :disabled="ncmCountdown > 0"
+            @click="confirmNcmInstall"
+          >
+            {{ ncmCountdown > 0 ? `我已知晓，继续下载（${ncmCountdown}s）` : '我已知晓，继续下载' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 网易云增强：定位插件位置（不自动删除文件） -->
+    <div v-if="ncmModal === 'locate'" class="upmodal-mask" @click.self="closeNcmModal">
+      <div class="upmodal ncm-modal">
+        <p class="upmodal-title">定位到插件位置</p>
+        <p class="upmodal-text">
+          应用不会自动删除插件文件。将打开资源管理器并选中插件目录，由你自行删除；删除后请重启网易云音乐，下次启动 LyricsFloat 时会自动清理增强设置。
+        </p>
+        <div class="upmodal-actions">
+          <button type="button" @click="closeNcmModal">取消</button>
+          <button type="button" class="primary" @click="confirmNcmLocate">打开所在位置</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 启动时查到的更新：只提示，不跳转；点确定关掉 -->
     <div v-if="updateNotice" class="upmodal-mask" @click.self="updateNotice = ''">
       <div class="upmodal">
@@ -6384,6 +6693,81 @@ section > h3:first-child {
   user-select: none;
 }
 
+/* 网易云增强：状态行 / 风险弹窗 / 接管时禁用提示 */
+.ncm-lines {
+  margin: 2px 0 8px;
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 7px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.74);
+}
+
+.ncm-line {
+  display: flex;
+  gap: 10px;
+  line-height: 1.85;
+}
+
+.ncm-line .k {
+  flex: none;
+  width: 36px;
+  color: rgba(255, 255, 255, 0.38);
+}
+
+.ncm-line > span:last-child {
+  min-width: 0;
+  word-break: break-all;
+}
+
+.ncm-path {
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.ncm-modal {
+  width: min(520px, calc(100vw - 48px));
+  max-width: none;
+}
+
+.upmodal-title {
+  margin: 0 0 10px;
+  font-size: 14px;
+  color: #fff;
+}
+
+.ncm-warn {
+  margin: 0 0 14px;
+  font-size: 12px;
+  line-height: 1.75;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.ncm-warn p {
+  margin: 0 0 6px;
+}
+
+.ncm-warn p:last-child {
+  margin-bottom: 0;
+}
+
+.ncm-takeover-tip {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(127, 212, 255, 0.28);
+  background: rgba(127, 212, 255, 0.08);
+  font-size: 12px;
+  line-height: 1.6;
+  color: rgba(166, 227, 255, 0.9);
+}
+
+.ncm-disabled {
+  pointer-events: none;
+  opacity: 0.45;
+}
+
 /* 实验性设置：一行一个功能，点标题展开描述 */
 .exp-tip {
   margin: -4px 0 6px;
@@ -6487,6 +6871,41 @@ section > h3:first-child {
 .upmodal-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 弹窗里的按钮统一成与界面一致的圆角按钮（含倒计时禁用的主按钮） */
+.upmodal-actions button {
+  height: 30px;
+  padding: 0 15px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.upmodal-actions button:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.upmodal-actions button.primary {
+  border: 1px solid rgba(127, 212, 255, 0.42);
+  background: rgba(127, 212, 255, 0.16);
+  color: #cfeeff;
+}
+
+.upmodal-actions button.primary:hover:not(:disabled) {
+  background: rgba(127, 212, 255, 0.26);
+  color: #fff;
+}
+
+.upmodal-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .toast {

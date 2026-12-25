@@ -15,6 +15,7 @@ mod splash {
     pub fn close_now() {}
     pub fn close_soon(_after: std::time::Duration) {}
 }
+mod ncm_enhance;
 mod net;
 mod player;
 mod settings_io;
@@ -121,6 +122,15 @@ pub fn run() {
             window::set_media_clickable,
             window::set_click_delay,
             window::set_pause_hover,
+            ncm_enhance::ncm_configure,
+            ncm_enhance::ncm_status,
+            ncm_enhance::ncm_detect_env,
+            ncm_enhance::ncm_install_plugin,
+            ncm_enhance::ncm_check_update,
+            ncm_enhance::ncm_pick_plugin_dir,
+            ncm_enhance::ncm_plugin_location,
+            ncm_enhance::ncm_lyric_info,
+            ncm_enhance::ncm_report_lyric,
             window::set_media_rects,
             updater::update_discard,
             splash_done,
@@ -218,6 +228,7 @@ pub fn run() {
             }
             tray::setup(app.handle())?;
             player::spawn(app.handle().clone());
+            ncm_enhance::spawn(app.handle().clone());
             // 上次更新留下的备份/半截文件，启动时清掉
             updater::cleanup();
             // 盯前台窗口，命中用户标记的程序就通知两个窗口
@@ -245,6 +256,7 @@ pub fn run() {
         .run(|_app, event| {
             // 正常退出：删运行标记，下次启动才不会误判成崩溃
             if let tauri::RunEvent::Exit = event {
+                ncm_enhance::shutdown();
                 logbuf::info("正常退出");
                 logbuf::end_session();
             }

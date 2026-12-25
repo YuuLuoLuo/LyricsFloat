@@ -10,7 +10,16 @@
 
 import { clock } from './clock'
 import { runtime, settings, isTauriEnv, pickOf, matchOf, trackKey, vizData } from './store'
-import { fetchLyric, getNowPlaying, listenNative, getCover, logLine, currentLabel } from './bridge'
+import {
+  fetchLyric,
+  getNowPlaying,
+  listenNative,
+  getCover,
+  logLine,
+  currentLabel,
+  ncmLyricInfo,
+  ncmReportLyric,
+} from './bridge'
 import type { LyricSourceSpec, Query } from './bridge'
 import { parseLyric, mergeTranslation, synthesizeWords } from './parser'
 import { buildDemoLyric, DEMO_TRACK } from './demo'
@@ -39,6 +48,8 @@ interface NowPlaying {
   estimated?: boolean
   /** reported | extrapolated | coasting | frozen */
   kind?: string
+  /** 网易云增强是否接管了这一拍 */
+  ncm_active?: boolean
 }
 
 let raw: { lrc: string; trans: string; yrc: string } | null = null
@@ -129,7 +140,8 @@ function buildDoc(): LyricDoc | null {
   // 没有官方逐字时间轴的行，用行时长均分兜底（外观页的逐字开关自己决定要不要用）
   doc = synthesizeWords(doc)
 
-  const off = settings.lyric.offsetMs
+  // 网易云增强接管期间禁用时间偏移（进度完全用插件上报）
+  const off = runtime.ncmActive ? 0 : settings.lyric.offsetMs
   if (off) {
     doc = {
       ...doc,
@@ -174,7 +186,7 @@ async function loadLyric(np: NowPlaying): Promise<void> {
   const sameTrack = key === currentKey
   // 手选/手动匹配都是"按曲目记"的：换歌不用清，这首歌自己的记录会跟着回来
   // 标题清洗开关也参与"同一请求"判定：切换后同一首歌要重搜一次
-  const prefer = `${sourceSig()}|clean=${settings.lyric.titleClean ? 1 : 0}`
+  const prefer = `${sourceSig()}|clean=${settings.lyric.titleClean ? 1 : 0}|ncm=${runtime.ncmActive ? 1 : 0}`
   const { pick, query, qsig } = activeChoice(np)
   // 词源顺序/启停变了、改了候选、或换了匹配关键词，同一首歌也要重新取一次
   const sameReq = sameTrack && prefer === loadedPrefer && pick === loadedPick && qsig === loadedQuery
@@ -221,11 +233,85 @@ async function loadLyric(np: NowPlaying): Promise<void> {
     runtime.coverColor = ''
     runtime.notice = ''
     runtime.loading = true
+    lastCoverTry = performance.now()
     void loadCover(token)
   }
 
   try {
     beginSearch()
+    // 网易云增强接管：优先用插件给的网易云原生歌词；纯音乐不回落，原生失败只回落网易云在线源
+    if (runtime.ncmActive) {
+      const info = await ncmLyricInfo()
+      if (token !== loadToken) return
+      if (info && info.active) {
+        if (info.status === 'ready' && (info.lrc.trim() || info.yrc.trim())) {
+          raw = { lrc: info.lrc, trans: info.trans, yrc: info.yrc }
+          runtime.doc = buildDoc()
+          runtime.source = '网易云增强'
+          runtime.sourceId = 'ncm'
+          runtime.notice = runtime.doc ? '' : '歌词内容为空'
+          failCount = 0
+          retryAt = 0
+          void ncmReportLyric(info.song_id, 'native')
+          void logLine(
+            'INFO',
+            `歌词已装载：${np.title}（网易云增强，${runtime.doc?.lines.length ?? 0} 行）`,
+          )
+          return
+        }
+        if (info.status === 'pure' || info.pure_music) {
+          raw = null
+          runtime.doc = null
+          runtime.source = '网易云增强'
+          runtime.sourceId = 'ncm'
+          runtime.notice = '纯音乐，无歌词'
+          failCount = 0
+          retryAt = 0
+          void ncmReportLyric(info.song_id, 'pure')
+          return
+        }
+        if (info.status === 'loading') {
+          runtime.notice = '正在获取原生歌词'
+          void ncmReportLyric(info.song_id, 'fetching')
+          failCount = 0
+          retryAt = Date.now() + 700
+          return
+        }
+        if (info.status === 'fail') {
+          // 只回落现有「网易云」在线词源，其它词源接管期间不参与
+          const only: LyricSourceSpec[] = [
+            { id: 'netease', kind: 'builtin', path: '', name: '网易云' },
+          ]
+          const fb = await fetchLyric(np.title, np.artist, np.duration, only, '', null)
+          if (token !== loadToken) return
+          if (fb) {
+            raw = { lrc: fb.lrc, trans: fb.trans, yrc: fb.yrc }
+            runtime.doc = buildDoc()
+            runtime.source = '网易云在线源（回落）'
+            runtime.sourceId = fb.source_id || 'netease'
+            runtime.notice = runtime.doc ? '' : '歌词内容为空'
+            failCount = 0
+            retryAt = 0
+            void ncmReportLyric(info.song_id, 'fallback_ok')
+            void logLine(
+              'INFO',
+              `歌词已装载：${np.title}（原生失败，已回落网易云在线源，${runtime.doc?.lines.length ?? 0} 行）`,
+            )
+            return
+          }
+          raw = null
+          runtime.doc = null
+          runtime.source = ''
+          runtime.sourceId = ''
+          runtime.notice = `没有找到《${np.title}》的歌词`
+          failCount++
+          const delay = nextRetryDelay()
+          retryAt = Date.now() + delay
+          void ncmReportLyric(info.song_id, 'fallback_fail')
+          return
+        }
+      }
+    }
     const payload = await fetchLyric(
       np.title,
       np.artist,
@@ -366,7 +452,7 @@ function dominantColor(src: string): Promise<string> {
  * 所以取不到就隔一小会儿重试几次，别一直空着。
  */
 async function loadCover(token: number): Promise<void> {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 10; i++) {
     const url = await getCover()
     if (token !== loadToken) return
     if (url) {
@@ -383,6 +469,7 @@ async function loadCover(token: number): Promise<void> {
 
 let lastRawMs = Number.NaN
 let lastAdvanceAt = 0
+let lastCoverTry = 0
 /**
  * 最近一次真正收到 tick 的时刻（performance.now）。
  *
@@ -588,9 +675,11 @@ function applyTick(np: NowPlaying, newTrack = false): void {
   lastReportedPlaying = np.playing
   let playing = np.playing || misreport
 
-  // 媒体命令刚发成功：先按命令结果走，别干等播放器回报
+  // 媒体命令刚发成功：先按命令结果走，别干等播放器回报。
+  // 网易云增强接管时插件状态约 180ms 就回报，不能再用乐观值盖住真实状态，
+  // 否则在网易云里点暂停后软件还会继续按"播放中"跑几秒
   if (assumed) {
-    if (now >= assumed.until || np.playing === assumed.playing) {
+    if (np.ncm_active || now >= assumed.until || np.playing === assumed.playing) {
       assumed = null
     } else {
       playing = assumed.playing
@@ -653,6 +742,14 @@ function applyTick(np: NowPlaying, newTrack = false): void {
   runtime.position = np.position
   runtime.rawPosition = rawSec
   runtime.duration = np.duration
+  runtime.ncmActive = !!np.ncm_active
+
+  // 封面一直空着（启动时插件还没连上 / SMTC 还没抓到）就每隔一会儿再要一次，
+  // 直到拿到或换歌
+  if (!runtime.trackCover && runtime.trackTitle && performance.now() - lastCoverTry > 2500) {
+    lastCoverTry = performance.now()
+    void loadCover(loadToken)
+  }
 }
 
 /** 演示模式：非 Tauri 环境（浏览器预览 / 调试）下自转 */
@@ -733,6 +830,7 @@ export async function initPlayer(): Promise<() => void> {
       runtime.coverColor = ''
       runtime.source = ''
       runtime.sourceId = ''
+      runtime.ncmActive = false
       runtime.notice = '暂无播放中的媒体'
     },
   })
