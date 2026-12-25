@@ -922,19 +922,26 @@ pub fn active() -> bool {
 
 static COVER_CACHE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-/// 下载插件给的封面地址并转成 data URL（接管时给 `now_cover` 用）
-pub fn cover_data_url() -> Option<String> {
-    let url = current_cover_url()?;
-    if let Ok(g) = COVER_CACHE.lock() {
-        if let Some((u, data)) = g.as_ref() {
-            if *u == url {
-                return Some(data.clone());
-            }
-        }
+/// 封面最大字节数：网易云原图可能有好几 MB（2400×2400 的 PNG 能到 5MB+），
+/// 超过这个大小一律当作失败（回落 SMTC），绝不截断——截断的 JPEG 浏览器还能解码出上半张，
+/// 显示出来就是"封面只有一半"。
+const COVER_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// 网易云 CDN 支持 `?param=320y320` 返回缩略图。原图太大时直接下会被限速/截断，
+/// 缩略图只要几十到一百多 KB，歌词软件用的最大也就几十像素，足够清晰。
+fn cover_thumb_url(url: &str) -> String {
+    if url.contains("param=") {
+        return url.to_string();
     }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}param=320y320")
+}
+
+/// 下载封面并转成 data URL；失败返回 None（交给 SMTC 封面兜底）
+fn download_cover_data(url: &str) -> Option<String> {
     let agent = crate::lyrics::build_agent(Duration::from_secs(5), Duration::from_secs(8));
     let resp = match agent
-        .get(&url)
+        .get(url)
         .set("User-Agent", crate::lyrics::UA)
         .set("Referer", "https://music.163.com/")
         .call()
@@ -946,7 +953,11 @@ pub fn cover_data_url() -> Option<String> {
         }
     };
     let mut bytes = Vec::new();
-    if let Err(e) = resp.into_reader().take(3 * 1024 * 1024).read_to_end(&mut bytes) {
+    if let Err(e) = resp
+        .into_reader()
+        .take((COVER_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
         log_warn(&format!("封面读取失败（{url}）：{e}"));
         return None;
     }
@@ -954,26 +965,62 @@ pub fn cover_data_url() -> Option<String> {
         log_warn(&format!("封面为空（{url}）"));
         return None;
     }
-    // 网易云 CDN 有时会返回错误页；不是图片就当作失败，交给 SMTC 兜底
-    let is_img = bytes.starts_with(&[0xFF, 0xD8]) || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
-        || bytes.starts_with(b"GIF8") || bytes.starts_with(b"BM")
-        || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
-    if !is_img {
+    if bytes.len() > COVER_MAX_BYTES {
+        log_warn(&format!(
+            "封面过大（{url}，超过 {} MB），放弃使用",
+            COVER_MAX_BYTES / 1048576
+        ));
+        return None;
+    }
+    // 网易云 CDN 有时会返回错误页/半截图；不是图片或不完整就当作失败，交给 SMTC 兜底
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
+    let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
+    let is_gif = bytes.starts_with(b"GIF8");
+    let is_bmp = bytes.starts_with(b"BM");
+    let is_webp = bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    if !(is_jpeg || is_png || is_gif || is_bmp || is_webp) {
         log_warn(&format!("封面不是图片（{url}，{} 字节）", bytes.len()));
         return None;
     }
-    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+    // JPEG 必须有结束标记 FFD9：没有说明数据被截断了（只下了半张图）
+    if is_jpeg && !bytes.ends_with(&[0xFF, 0xD9]) {
+        log_warn(&format!(
+            "封面数据不完整（{url}，{} 字节，缺少 JPEG 结束标记）",
+            bytes.len()
+        ));
+        return None;
+    }
+    let mime = if is_png {
         "image/png"
-    } else if bytes.starts_with(b"GIF8") {
+    } else if is_gif {
         "image/gif"
-    } else if bytes.starts_with(b"BM") {
+    } else if is_bmp {
         "image/bmp"
-    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    } else if is_webp {
         "image/webp"
     } else {
         "image/jpeg"
     };
-    let data = format!("data:{mime};base64,{}", b64_encode(&bytes));
+    Some(format!("data:{mime};base64,{}", b64_encode(&bytes)))
+}
+
+/// 下载插件给的封面地址并转成 data URL（接管时给 `now_cover` 用）。
+/// 优先请求 CDN 缩略图（`?param=320y320`），失败再退回原图地址。
+pub fn cover_data_url() -> Option<String> {
+    let url = current_cover_url()?;
+    if let Ok(g) = COVER_CACHE.lock() {
+        if let Some((u, data)) = g.as_ref() {
+            if *u == url {
+                return Some(data.clone());
+            }
+        }
+    }
+    let thumb = cover_thumb_url(&url);
+    let data = match download_cover_data(&thumb) {
+        Some(d) => Some(d),
+        None if thumb != url => download_cover_data(&url),
+        None => None,
+    }?;
     if let Ok(mut g) = COVER_CACHE.lock() {
         *g = Some((url, data.clone()));
     }
@@ -2258,6 +2305,21 @@ mod tests {
             hex_lower(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn cover_thumb_url_appends_param_once() {
+        assert_eq!(
+            cover_thumb_url("https://p4.music.126.net/a==/1.jpg"),
+            "https://p4.music.126.net/a==/1.jpg?param=320y320"
+        );
+        assert_eq!(
+            cover_thumb_url("https://p4.music.126.net/a==/1.jpg?x=1"),
+            "https://p4.music.126.net/a==/1.jpg?x=1&param=320y320"
+        );
+        // 地址里已经带 param 的不重复加
+        let u = "https://p4.music.126.net/a==/1.jpg?param=200y200";
+        assert_eq!(cover_thumb_url(u), u);
     }
 
     #[test]
