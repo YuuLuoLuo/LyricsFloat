@@ -753,8 +753,14 @@ const boardStale = computed(() => {
   return !!b && !sameTrackKey(b.track, `${runtime.trackTitle}\u0001${runtime.trackArtist}`)
 })
 
+/** 当前歌词由网易云增强原生提供：不走在线词源搜索，也不展示旧候选 */
+const ncmNativeLyric = computed(
+  () => runtime.ncmActive && runtime.source === '网易云增强',
+)
+
 /** 只显示当前这首歌的候选：Rust 那边切歌后会整份换掉清单 */
 const candList = computed(() => {
+  if (ncmNativeLyric.value) return []
   const b = board.value
   if (!b) return []
   const isCurrent = b.current
@@ -1315,6 +1321,12 @@ function saveCustom(name: string, config: CustomSourceConfig): void {
 function openCustomDoc(): void {
   if (isTauri) void openUrl(CUSTOM_DOC_URL)
   else window.open(CUSTOM_DOC_URL, '_blank')
+}
+
+const BETTERNCM_URL = 'https://github.com/std-microblock/chromatic/tree/v2?tab=readme-ov-file'
+
+function openBetterNcm(): void {
+  void openLink(BETTERNCM_URL)
 }
 
 /* ---------------------------------------------------- 网易云增强（实验性） */
@@ -2668,6 +2680,12 @@ onBeforeUnmount(() => {
                       </span>
                     </div>
                   </div>
+                  <p v-else-if="ncmNativeLyric" class="hint">
+                    由网易云增强提供原生歌词，不进行在线词源搜索。
+                  </p>
+                  <p v-else-if="runtime.ncmActive && runtime.notice === '正在获取原生歌词'" class="hint">
+                    正在获取网易云原生歌词…
+                  </p>
                   <p v-else-if="boardStale" class="hint">正在换成这首歌的搜索结果…</p>
                   <p v-else class="hint">还没有搜索结果。</p>
                   </div>
@@ -2830,6 +2848,11 @@ onBeforeUnmount(() => {
                       <p class="hint">
                         借助 BetterNCM 插件直接读取网易云客户端的播放进度、歌曲信息与原生歌词，并接管词板和任务栏歌词的播放控制与进度条拖动。需要网易云 2.10.x + BetterNCM 1.x；未连接或当前播放来源不是网易云时自动回退普通模式。
                       </p>
+                      <div class="custom-bar">
+                        <button type="button" class="linkbtn" @click="openBetterNcm">
+                          了解 BetterNCM 项目（GitHub）↗
+                        </button>
+                      </div>
                       <template v-if="!ncmInstalled">
                         <p class="hint">
                           尚未安装增强插件。安装会往 BetterNCM 的插件目录写入插件文件，需要重启网易云后生效。
