@@ -45,6 +45,15 @@ use serde::{Deserialize, Serialize};
 pub(crate) const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
+/// LRCLIB 的 API 条款要求客户端在 User-Agent 里表明身份（名字/版本/项目地址），
+/// 否则会被当成未标识客户端按较低的限速档处理。只用于内置 LRCLIB 的请求，
+/// 其余源与自定义源仍用浏览器 UA（部分站点会拒绝非浏览器 UA）。
+pub(crate) const UA_LRCLIB: &str = concat!(
+    "LyricsFloat/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/YuuLuoLuo/LyricsFloat)"
+);
+
 /// 匹配算法版本，参与缓存 key 的哈希。
 /// 改了打分规则就 +1：用户不用手动清缓存，旧结果自动作废。
 const MATCH_VERSION: u32 = 6;
@@ -1284,7 +1293,7 @@ fn lrclib_candidates(
 }
 
 fn lrclib_fetch(url: &str) -> Vec<LrItem> {
-    let Some(body) = http_get(url, None) else {
+    let Some(body) = http_get_with_ua(url, None, UA_LRCLIB) else {
         return Vec::new();
     };
     serde_json::from_str::<Vec<LrItem>>(&body).unwrap_or_default()
@@ -1880,6 +1889,10 @@ pub(crate) fn build_agent(connect: Duration, total: Duration) -> ureq::Agent {
 }
 
 fn http_get(url: &str, referer: Option<&str>) -> Option<String> {
+    http_get_with_ua(url, referer, UA)
+}
+
+fn http_get_with_ua(url: &str, referer: Option<&str>, ua: &str) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(9))
@@ -1888,7 +1901,7 @@ fn http_get(url: &str, referer: Option<&str>) -> Option<String> {
 
     let mut req = agent
         .get(url)
-        .set("User-Agent", UA)
+        .set("User-Agent", ua)
         .set("Accept", "application/json, text/plain, */*")
         .set("Accept-Language", "zh-CN,zh;q=0.9");
     if let Some(r) = referer {
