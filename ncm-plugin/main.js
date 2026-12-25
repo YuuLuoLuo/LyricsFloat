@@ -22,7 +22,7 @@
     else if (typeof window !== 'undefined' && window.plugin) pluginRef = window.plugin
   } catch (e) {}
 
-  var VERSION = '1.0.1'
+  var VERSION = '1.0.2'
   var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
   var DISCOVERY_NAME = 'bridge.json'
 
@@ -46,6 +46,11 @@
   var pingTimer = null
   var tickTimer = null
   var lastSentStateAt = 0
+  var diagAt = 0
+
+  // 原生播放器事件（audioplayer）：Load / PlayProgress / PlayState
+  // state: 1 播放中，2 暂停（与客户端内置桌面歌词一致）
+  var audioEv = { known: false, playing: false, posRaw: 0, durRaw: 0, at: 0 }
 
   function log() {
     try {
@@ -201,6 +206,131 @@
   }
 
   /* ------------------------------------------------------------ 客户端接口适配 */
+
+  function setupNativeAudio() {
+    try {
+      if (typeof legacyNativeCmder === 'undefined' || !legacyNativeCmder ||
+        typeof legacyNativeCmder.appendRegisterCall !== 'function') return
+      legacyNativeCmder.appendRegisterCall('Load', 'audioplayer', function (_, info) {
+        if (!info) return
+        var d = Number(info.duration)
+        if (isFinite(d) && d > 0) audioEv.durRaw = d
+      })
+      legacyNativeCmder.appendRegisterCall('PlayProgress', 'audioplayer', function (_, progress) {
+        var p = Number(progress)
+        if (!isFinite(p) || p < 0) return
+        // 进度在推进说明正在播放：PlayState 事件漏发时也能判定
+        if (p !== audioEv.posRaw && audioEv.at && Date.now() - audioEv.at < 3000) {
+          audioEv.known = true
+          audioEv.playing = true
+        }
+        audioEv.posRaw = p
+        audioEv.at = Date.now()
+      })
+      legacyNativeCmder.appendRegisterCall('PlayState', 'audioplayer', function (_, __, state) {
+        audioEv.known = true
+        audioEv.playing = state === 1
+        audioEv.at = Date.now()
+      })
+    } catch (e) {}
+  }
+
+  /** 原生事件里的进度/时长单位可能是秒，也可能是毫秒，按数量级归一成毫秒 */
+  function audioRawToMs(v, refDur) {
+    if (!isFinite(v) || v < 0) return 0
+    if (refDur > 10000) return v
+    if (refDur > 0 && v > refDur * 1.5) return v
+    return v * 1000
+  }
+
+  function nativeAudioState() {
+    if (!audioEv.known && !audioEv.at) return null
+    var durMs = audioRawToMs(audioEv.durRaw, audioEv.durRaw)
+    var posMs = audioRawToMs(audioEv.posRaw, audioEv.durRaw)
+    if (audioEv.playing && audioEv.at) {
+      posMs += Date.now() - audioEv.at
+    }
+    if (durMs > 0 && posMs > durMs) posMs = durMs
+    return {
+      known: audioEv.known,
+      playing: !!audioEv.playing,
+      positionMs: Math.max(0, posMs),
+      durationMs: durMs,
+    }
+  }
+
+  /** 2.10.x：客户端是 React + dva，播放状态在根组件的 app._models（namespace 'playing'）里 */
+  function findAppModels() {
+    try {
+      var rootEl = document.querySelector('#root > *') || document.querySelector('#root')
+      if (!rootEl) return null
+      var keys = Object.keys(rootEl)
+      var instKey = ''
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i].indexOf('__reactInternalInstance$') === 0 || keys[i].indexOf('__reactFiber$') === 0) {
+          instKey = keys[i]
+          break
+        }
+      }
+      if (!instKey) return null
+      var top = rootEl[instKey]
+      while (top && top.return) top = top.return
+      var queue = [top]
+      var seen = 0
+      while (queue.length && seen++ < 4000) {
+        var f = queue.shift()
+        if (!f) continue
+        var props = f.memoizedProps || f.pendingProps
+        if (props) {
+          if (props.app && props.app._models) return props.app._models
+          var ch = props.children
+          if (Array.isArray(ch)) {
+            for (var j = 0; j < ch.length; j++) {
+              var pj = ch[j] && ch[j].props
+              if (pj && pj.app && pj.app._models) return pj.app._models
+            }
+          } else if (ch && ch.props && ch.props.app && ch.props.app._models) {
+            return ch.props.app._models
+          }
+        }
+        if (f.child) queue.push(f.child)
+        if (f.sibling) queue.push(f.sibling)
+      }
+    } catch (e) {}
+    return null
+  }
+
+  function readFromModels() {
+    var models = findAppModels()
+    if (!models || !models.length) return null
+    var st = null
+    for (var i = 0; i < models.length; i++) {
+      var m = models[i]
+      if (!m || m.namespace !== 'playing' || !m.state) continue
+      st = m.state
+      break
+    }
+    if (!st) return null
+    var res = st.currentSong || st.song || st.resource || st.playing || null
+    var id = st.resourceTrackId || st.trackId || st.songId || st.currentSongId ||
+      (res && (res.id || res.songId)) || ''
+    if (!id) return null
+    var dur = Number(st.resourceDuration || st.duration || st.durationMs || (res && (res.duration || res.dt)) || 0)
+    var pos = Number(st.playedTime || st.position || st.currentTime || 0)
+    if (pos > 0 && dur > 0 && pos < dur / 50) pos = pos * 1000
+    return {
+      songId: String(id),
+      title: (st.resourceName || st.name || (res && res.name) || ''),
+      artist: (st.resourceArtist || st.artist || artistsOf(res) || ''),
+      album: (st.resourceAlbum || st.album || (res && ((res.al && res.al.name) || (res.album && res.album.name))) || ''),
+      coverUrl: (st.resourceCoverUrl || st.coverUrl || (res && coverOf(res)) || ''),
+      durationMs: dur,
+      pureMusic: false,
+      playing: typeof st.playing === 'boolean' ? st.playing : false,
+      positionMs: Math.max(0, pos),
+      rate: 1,
+    }
+  }
 
   function findWebpackHelper() {
     if (helper) return helper
@@ -407,6 +537,21 @@
   }
 
   async function readPlayer() {
+    // 0) 2.10.x React/dva 播放模型
+    var mp = readFromModels()
+    if (mp && mp.songId) {
+      if (!mp.title || !mp.artist || !mp.coverUrl || !mp.durationMs) {
+        var dm = await fetchTrackDetail(mp.songId)
+        if (dm) {
+          mp.title = mp.title || dm.title
+          mp.artist = mp.artist || dm.artist
+          mp.album = mp.album || dm.album
+          mp.coverUrl = mp.coverUrl || dm.coverUrl
+          mp.durationMs = mp.durationMs || dm.durationMs
+        }
+      }
+      return mp
+    }
     // 1) 3.x / 2.x webpack store
     var st = storeState()
     if (st) {
@@ -558,12 +703,49 @@
     if (!enabled) return
     var p = null
     try { p = await readPlayer() } catch (e) { p = null }
-    if (!p || !ws || ws.readyState !== 1 || !enabled) return
-    sendTrackIfChanged(p)
+    if (!ws || ws.readyState !== 1 || !enabled) return
+    var na = nativeAudioState()
+    if (na) {
+      if (p) {
+        if (na.known) p.playing = na.playing
+        if (na.positionMs > 0 || na.known) p.positionMs = na.positionMs
+        if (na.durationMs > 0 && !p.durationMs) p.durationMs = na.durationMs
+        // 靠近结尾的进度更可信：原生事件相比模型/元素更准
+        if (na.durationMs > 0 && p.durationMs > 0 && Math.abs(na.durationMs - p.durationMs) > 3000 && na.positionMs > 0) {
+          p.durationMs = na.durationMs
+        }
+      } else if (na.known) {
+        p = {
+          songId: '',
+          title: '',
+          artist: '',
+          album: '',
+          coverUrl: '',
+          durationMs: na.durationMs,
+          pureMusic: false,
+          playing: na.playing,
+          positionMs: na.positionMs,
+          rate: 1,
+        }
+      }
+    }
+    if (!p) {
+      if (Date.now() - diagAt > 15000) {
+        diagAt = Date.now()
+        log('暂未读到播放信息')
+      }
+      return
+    }
+    if (p.songId) sendTrackIfChanged(p)
     var now = Date.now()
-    if (now - lastSentStateAt >= 180 || !lastState || lastState.playing !== p.playing) {
+    if (
+      now - lastSentStateAt >= 180 ||
+      !lastState ||
+      lastState.playing !== p.playing ||
+      !lastState.sent
+    ) {
       lastSentStateAt = now
-      lastState = { playing: p.playing }
+      lastState = { playing: p.playing, sent: true }
       wsSend({
         type: 'state',
         playing: !!p.playing,
@@ -578,16 +760,40 @@
   /* ------------------------------------------------------------ 配置页 */
 
   function onConfig() {
+    var styleId = 'lyricsfloat-bridge-style'
+    if (!document.getElementById(styleId)) {
+      var st = document.createElement('style')
+      st.id = styleId
+      st.textContent =
+        '.lf-cfg{padding:16px 18px;color:#ddd;font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;}' +
+        '.lf-cfg-title{font-size:15px;font-weight:600;margin:0 0 12px;color:#fff;}' +
+        '.lf-switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none;font-size:14px;color:rgba(255,255,255,.86);}' +
+        '.lf-switch input{position:absolute;opacity:0;width:0;height:0;pointer-events:none;}' +
+        '.lf-switch .lf-track{position:relative;flex:none;width:40px;height:22px;border-radius:11px;background:#4d5c74;transition:background .18s ease;}' +
+        '.lf-switch .lf-knob{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#f4f6fb;box-shadow:0 1px 3px rgba(0,0,0,.35);transition:transform .18s ease,background .18s ease;}' +
+        '.lf-switch input:checked+.lf-track{background:rgba(127,212,255,.38);}' +
+        '.lf-switch input:checked+.lf-track .lf-knob{transform:translateX(18px);background:#a9d6ff;}' +
+        '.lf-switch input:focus-visible+.lf-track{outline:2px solid rgba(127,212,255,.7);outline-offset:2px;}' +
+        '.lf-cfg-desc{margin:10px 0 0;font-size:12px;color:#999;line-height:1.7;max-width:460px;}'
+      document.head.appendChild(st)
+    }
     var wrap = document.createElement('div')
-    wrap.style.cssText = 'padding:14px 16px;color:#ddd;font-family:inherit;'
+    wrap.className = 'lf-cfg'
     var title = document.createElement('div')
+    title.className = 'lf-cfg-title'
     title.textContent = 'LyricsFloat 网易云增强'
-    title.style.cssText = 'font-size:15px;font-weight:600;margin-bottom:8px;'
     var label = document.createElement('label')
-    label.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;'
+    label.className = 'lf-switch'
     var cb = document.createElement('input')
     cb.type = 'checkbox'
     cb.checked = enabled
+    var track = document.createElement('span')
+    track.className = 'lf-track'
+    var knob = document.createElement('span')
+    knob.className = 'lf-knob'
+    track.appendChild(knob)
+    var span = document.createElement('span')
+    span.textContent = '启用数据桥'
     cb.onchange = function () {
       enabled = cb.checked
       try { localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0') } catch (e) {}
@@ -597,12 +803,11 @@
       sendHello()
       log('数据桥', enabled ? '已开启' : '已关闭')
     }
-    var span = document.createElement('span')
-    span.textContent = '启用数据桥'
     label.appendChild(cb)
+    label.appendChild(track)
     label.appendChild(span)
     var desc = document.createElement('p')
-    desc.style.cssText = 'margin:8px 0 0;font-size:12px;color:#999;line-height:1.6;'
+    desc.className = 'lf-cfg-desc'
     desc.textContent = '开启后向本机的 LyricsFloat 提供播放进度、歌曲信息、原生歌词与播放控制；关闭后不推送数据、不执行控制。插件只连接本机回环地址，不会联网上传。'
     wrap.appendChild(title)
     wrap.appendChild(label)
@@ -611,6 +816,8 @@
   }
 
   /* ------------------------------------------------------------ 生命周期 */
+
+  setupNativeAudio()
 
   if (pluginRef && typeof pluginRef.onLoad === 'function') {
     pluginRef.onLoad(function () {

@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::player::NowPlaying;
 
-pub const PLUGIN_VERSION: &str = "1.0.1";
+pub const PLUGIN_VERSION: &str = "1.0.2";
 const PLUGIN_SLUG: &str = "lyricsfloat-enhance";
 const MANIFEST_JSON: &str = include_str!("../../ncm-plugin/manifest.json");
 const PLUGIN_JS: &str = include_str!("../../ncm-plugin/main.js");
