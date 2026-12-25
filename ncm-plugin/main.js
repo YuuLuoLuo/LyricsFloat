@@ -22,7 +22,7 @@
     else if (typeof window !== 'undefined' && window.plugin) pluginRef = window.plugin
   } catch (e) {}
 
-  var VERSION = '1.0.6'
+  var VERSION = '1.0.8'
   var STORAGE_KEY = 'lyricsfloat_bridge_enabled'
   var DISCOVERY_NAME = 'bridge.json'
 
@@ -69,6 +69,9 @@
       if (logBuf.length > 80) logBuf.shift()
       var out = ['[LyricsFloat桥]'].concat(args)
       console.log.apply(console, out)
+      if (panelUpdate) {
+        try { panelUpdate() } catch (e2) {}
+      }
     } catch (e) {}
   }
 
@@ -194,7 +197,8 @@
       var msg = null
       try { msg = JSON.parse(ev.data) } catch (e) { return }
       if (!msg || msg.type !== 'cmd') return
-      handleCommand(msg)
+      // 串行执行命令，保证快速连点时按顺序处理
+      cmdChain = cmdChain.then(function () { return handleCommand(msg) }).catch(function () {})
     }
     ws.onclose = function () {
       ws = null
@@ -204,6 +208,8 @@
       try { if (ws) ws.close() } catch (e) {}
     }
   }
+
+  var cmdChain = Promise.resolve()
 
   async function handleCommand(msg) {
     if (!enabled) {
@@ -812,22 +818,34 @@
     var playId = audioEv.playId || ''
     if (kind === 'play' || kind === 'pause' || kind === 'toggle') {
       var want = kind === 'toggle' ? !isPlayingNow() : kind === 'play'
-      if (kind !== 'toggle' && isPlayingNow() === want) {
-        log('控制', kind, '已处于目标状态，跳过')
-        return true
+      var rid = 'lf-' + Date.now()
+      // 优先用原生 audioplayer 的显式 play/pause：幂等、不依赖本地缓存的播放状态，
+      // 快速连点也不会出现"以为已经暂停就跳过"或反向切换
+      if (playId) {
+        var okNative = want
+          ? nativeCmd('audioplayer.play', [playId, rid]) || nativeCmd('audioplayer.resume', [playId, rid])
+          : nativeCmd('audioplayer.pause', [playId, rid])
+        if (okNative) {
+          log('控制', kind, '→原生 audioplayer.' + (want ? 'play' : 'pause'))
+          return true
+        }
       }
-      // 优先点播放条按钮（当前客户端主路径）
-      if (clickBar('.btnp')) {
+      // 没有 playId 或原生失败时再点播放条按钮（按钮是切换语义，只在状态相反时点）
+      var cur = isPlayingNow()
+      if (cur !== want && clickBar('.btnp')) {
         log('控制', kind, '→点击播放按钮')
         return true
       }
-      // 兜底：原生 audioplayer
-      var rid = 'lf-' + Date.now()
-      var okNative = want
-        ? nativeCmd('audioplayer.play', [playId, rid]) || nativeCmd('audioplayer.resume', [playId, rid])
-        : nativeCmd('audioplayer.pause', [playId, rid])
-      log('控制', kind, '→原生', okNative)
-      return !!okNative
+      if (clickBar('.btnp')) {
+        // 已知状态与目标一致但原生不可用：再尝试一次原生，避免误切
+        var ok2 = want
+          ? nativeCmd('audioplayer.play', [playId, rid])
+          : nativeCmd('audioplayer.pause', [playId, rid])
+        log('控制', kind, '→按钮状态一致，原生', ok2)
+        return !!ok2
+      }
+      log('控制', kind, '失败：无可用接口')
+      return false
     }
     if (kind === 'next') {
       if (clickBar('.btnc-nxt')) {
@@ -977,6 +995,9 @@
       positionMs: p.positionMs || 0,
       durationMs: p.durationMs || 0,
     }
+    if (panelUpdate) {
+      try { panelUpdate() } catch (e) {}
+    }
     if (p.songId) sendTrackIfChanged(p)
     writeDiag(false)
     var now = Date.now()
@@ -1088,7 +1109,7 @@
     pTitle.className = 'lf-panel-title'
     pTitle.textContent = '运行状态与日志'
     panel.appendChild(pTitle)
-    function kv(k) {
+    function kv(k, key) {
       var row = document.createElement('div')
       row.className = 'lf-kv'
       var kk = document.createElement('span')
@@ -1096,66 +1117,69 @@
       kk.textContent = k
       var vv = document.createElement('span')
       vv.className = 'v'
+      vv.setAttribute('data-lf-kv', key)
       row.appendChild(kk)
       row.appendChild(vv)
       panel.appendChild(row)
       return vv
     }
-    var connEl = kv('桥连接')
-    var stateEl = kv('播放状态')
-    var trackEl = kv('当前曲目')
-    var lyricEl = kv('歌词来源')
+    kv('桥连接', 'conn')
+    kv('播放状态', 'state')
+    kv('当前曲目', 'track')
+    kv('歌词来源', 'lyric')
     var logPre = document.createElement('pre')
     logPre.className = 'lf-logs'
+    logPre.setAttribute('data-lf-logs', '1')
     panel.appendChild(logPre)
     wrap.appendChild(panel)
 
+    // BetterNCM 的配置页可能把返回的 DOM 重新挂到它自己的容器（甚至复制一份），
+    // 所以每拍都按 data 属性在文档里现找节点，不依赖创建时的引用
     panelUpdate = function () {
-      if (connEl) {
-        connEl.innerHTML = ''
-        var dot = document.createElement('span')
-        dot.className = 'lf-dot ' + (bridgeConnected() ? 'on' : 'off')
-        connEl.appendChild(dot)
-        connEl.appendChild(document.createTextNode(bridgeConnected() ? '已连接 LyricsFloat' : '未连接（请打开 LyricsFloat）'))
+      var nodes = document.querySelectorAll('[data-lf-kv]')
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i]
+        var key = el.getAttribute('data-lf-kv')
+        if (key === 'conn') {
+          var on = bridgeConnected()
+          el.innerHTML = ''
+          var dot = document.createElement('span')
+          dot.className = 'lf-dot ' + (on ? 'on' : 'off')
+          el.appendChild(dot)
+          el.appendChild(document.createTextNode(on ? '已连接 LyricsFloat' : '未连接（请打开 LyricsFloat）'))
+        } else if (key === 'state') {
+          if (!enabled) el.textContent = '数据桥已关闭'
+          else if (liveNow) {
+            el.textContent =
+              (liveNow.playing ? '播放中' : '未播放（暂停）') +
+              (liveNow.durationMs > 0
+                ? ' · ' + fmtTime(liveNow.positionMs) + ' / ' + fmtTime(liveNow.durationMs)
+                : '')
+          } else el.textContent = '暂无数据'
+        } else if (key === 'track') {
+          el.textContent =
+            liveNow && liveNow.title
+              ? liveNow.title + (liveNow.artist ? ' - ' + liveNow.artist : '') + (liveNow.songId ? '（' + liveNow.songId + '）' : '')
+              : '未读到'
+        } else if (key === 'lyric') {
+          el.textContent = lastLyricStatus || '—'
+        }
       }
-      if (stateEl) {
-        if (!enabled) stateEl.textContent = '数据桥已关闭'
-        else if (liveNow) {
-          stateEl.textContent =
-            (liveNow.playing ? '播放中' : '未播放（暂停）') +
-            (liveNow.durationMs > 0
-              ? ' · ' + fmtTime(liveNow.positionMs) + ' / ' + fmtTime(liveNow.durationMs)
-              : '')
-        } else stateEl.textContent = '暂无数据'
-      }
-      if (trackEl) {
-        trackEl.textContent =
-          liveNow && liveNow.title
-            ? liveNow.title + (liveNow.artist ? ' - ' + liveNow.artist : '') + (liveNow.songId ? '（' + liveNow.songId + '）' : '')
-            : '未读到'
-      }
-      if (lyricEl) {
-        lyricEl.textContent = lastLyricStatus || '—'
-      }
-      if (logPre) {
-        var lines = logBuf.slice(-40)
-        var text = lines.join('\n')
-        if (logPre.textContent !== text) {
-          logPre.textContent = text
-          try { logPre.scrollTop = logPre.scrollHeight } catch (e) {}
+      var logs = document.querySelectorAll('[data-lf-logs]')
+      var text = logBuf.slice(-40).join('\n')
+      for (var j = 0; j < logs.length; j++) {
+        var pre = logs[j]
+        if (pre.textContent !== text) {
+          pre.textContent = text
+          try { pre.scrollTop = pre.scrollHeight } catch (e) {}
         }
       }
     }
     panelUpdate()
-    var alive = function () { return document.body && document.body.contains(wrap) }
+    // 不因为节点不在文档里就停掉：BetterNCM 可能换了容器/复制了节点，现找即可
     panelTimer = setInterval(function () {
-      if (!alive()) {
-        clearInterval(panelTimer)
-        panelTimer = null
-        return
-      }
       if (panelUpdate) panelUpdate()
-    }, 800)
+    }, 600)
     return wrap
   }
 
