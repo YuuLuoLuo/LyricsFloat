@@ -1015,10 +1015,21 @@ export async function ncmDetectEnv(): Promise<NcmEnvInfo | null> {
   return call<NcmEnvInfo>('ncm_detect_env')
 }
 
-/** 进入设置页 / 展开网易云增强时刷新最新插件版本（Rust 侧 30 秒节流） */
-export async function ncmCheckUpdate(): Promise<NcmStatus | null> {
+/** 打开设置时刷新最新插件版本（Rust 侧 30 秒节流）；force=true 时强制联网（手动检查更新） */
+export async function ncmCheckUpdate(force = false): Promise<NcmStatus | null> {
   if (!isTauri) return null
-  return call<NcmStatus>('ncm_check_update')
+  return call<NcmStatus>('ncm_check_update', { force })
+}
+
+/** 设置窗口当前是否可见（隐藏启动时避免做无谓的联网检查） */
+export async function settingsWindowVisible(): Promise<boolean> {
+  if (!isTauri) return true
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window')
+    return await getCurrentWindow().isVisible()
+  } catch {
+    return false
+  }
 }
 
 export async function ncmInstallPlugin(dir?: string): Promise<NcmInstallResult | null> {

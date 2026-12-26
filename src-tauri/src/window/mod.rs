@@ -378,6 +378,8 @@ pub fn open_settings(app: AppHandle) {
     // （保留最小化位，否则任务栏点一下没反应）
     effects::strip_caption(&win, true);
     let _ = win.set_focus();
+    // 通知设置页：用户把设置打开了（前端据此检查一次本体与插件更新）
+    let _ = win.emit("settings-shown", ());
 }
 
 /// 最小化到任务栏（前端那个「最小化」按钮走这里，不要用 JS 的 minimize）

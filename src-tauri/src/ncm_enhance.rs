@@ -1978,15 +1978,17 @@ fn latest_release(force: bool) -> Option<ReleaseInfo> {
     info
 }
 
-/// 前端进入设置页 / 安装后调用：刷新一次最新插件版本（30 秒内不重复打 GitHub）
+/// 打开设置 / 手动点「检查更新」时调用：刷新一次最新插件版本。
+/// 默认 30 秒内不重复打 GitHub；`force=true`（手动检查）时忽略节流强制联网。
 #[tauri::command]
-pub async fn ncm_check_update() -> NcmStatus {
+pub async fn ncm_check_update(force: Option<bool>) -> NcmStatus {
+    let force = force.unwrap_or(false);
     let fresh = RELEASE
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|c| c.at.elapsed() < Duration::from_secs(30)))
         .unwrap_or(false);
-    if !fresh {
+    if force || !fresh {
         let _ = tauri::async_runtime::spawn_blocking(|| latest_release(true)).await;
     }
     ncm_status()

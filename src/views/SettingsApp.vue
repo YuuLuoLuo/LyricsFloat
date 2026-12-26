@@ -100,6 +100,8 @@ import {
   ncmConfigure,
   ncmStatus,
   ncmCheckUpdate,
+  listenSettingsShown,
+  settingsWindowVisible,
   ncmInstallPlugin,
   ncmPickPluginDir,
   ncmPluginLocation,
@@ -1269,14 +1271,6 @@ function toggleTitleClean(v: boolean): void {
 /** 每行默认收起；展开状态不写入设置文件 */
 const expOpen = reactive({ clean: false, audio: false, custom: false, ncm: false })
 
-// 展开网易云增强时顺便刷新一次插件最新版本（Rust 侧 30 秒节流）
-watch(
-  () => expOpen.ncm,
-  (v) => {
-    if (v) void checkNcmUpdate()
-  },
-)
-
 const customSources = computed(() => settings.lyric.sources.filter((s) => s.kind === 'custom'))
 const csOpen = ref(false)
 const csEditingId = ref('')
@@ -1374,9 +1368,28 @@ async function refreshNcm(): Promise<void> {
   if (s) ncmStatusVal.value = s
 }
 
-/** 联网查一次最新插件版本（Rust 侧 30 秒内不重复请求） */
-async function checkNcmUpdate(): Promise<void> {
+/** 联网查一次最新插件版本（Rust 侧 30 秒内不重复请求）；manual=true 为手动点检查更新，强制联网并提示结果 */
+const ncmChecking = ref(false)
+async function checkNcmUpdate(manual = false): Promise<void> {
   if (!isTauri) return
+  if (manual) {
+    if (ncmChecking.value) return
+    ncmChecking.value = true
+    try {
+      const s = await ncmCheckUpdate(true)
+      if (s) ncmStatusVal.value = s
+      if (s?.plugin_update_available) {
+        say(`发现插件新版本 ${s.plugin_latest_version || ''}`)
+      } else if (s?.plugin_latest_version) {
+        say(`插件已是最新版本（${s.plugin_latest_version}）`)
+      } else {
+        say('检查插件更新失败，请稍后重试')
+      }
+    } finally {
+      ncmChecking.value = false
+    }
+    return
+  }
   const s = await ncmCheckUpdate()
   if (s) ncmStatusVal.value = s
 }
@@ -1846,6 +1859,7 @@ async function doImport(file: string): Promise<void> {
 let offDrop: (() => void) | null = null
 let offUpdateProgress: (() => void) | null = null
 let offUpdateAvailable: (() => void) | null = null
+let offSettingsShown: (() => void) | null = null
 
 /* --------------------------------------------------------------- 关于 */
 
@@ -1990,16 +2004,15 @@ const genAppNewer = computed(() => updateState.value.kind === 'new')
 const genPluginNewer = computed(() => !!ncmStatusVal.value?.plugin_update_available)
 let genCheckedAt = 0
 
+/** 打开设置时检查一次：本体 + 插件 */
 async function checkGenUpdates(): Promise<void> {
   if (!isTauri) return
-  // 10 秒内不重复联网查（Rust 侧 ncm_check_update 也有 30 秒节流）
+  // 10 秒内不重复联网查（设置刚打开时挂载与 settings-shown 可能挨着触发）
   if (Date.now() - genCheckedAt < 10_000) return
   genCheckedAt = Date.now()
   const p1 = (async () => {
     if (!ABOUT.repo) return
-    if (updateState.value.kind === 'idle' || updateState.value.kind === 'error') {
-      await doCheckUpdate()
-    }
+    await doCheckUpdate()
   })()
   const p2 = ncmCheckUpdate().then((s) => {
     if (s) ncmStatusVal.value = s
@@ -2023,10 +2036,6 @@ function gotoUpdate(which: 'app' | 'plugin'): void {
       ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }, 200)
 }
-
-watch(tab, (t) => {
-  if (t === 'general') void checkGenUpdates()
-})
 
 /* --------------------------------------------------------------- 下载更新 */
 
@@ -2328,6 +2337,10 @@ onMounted(async () => {
   offUpdateProgress = await listenUpdateProgress((p) => {
     dlProgress.value = p
   })
+  // 每次从托盘/词板打开设置，检查一次本体与插件更新
+  offSettingsShown = await listenSettingsShown(() => {
+    void checkGenUpdates()
+  })
   // 上次已经下好、但没重启：恢复成"立即重启"（Rust 侧也会把版本号一起给回来）
   const ready = isTauri ? await updateReady() : null
   if (ready) {
@@ -2358,9 +2371,9 @@ onMounted(async () => {
   if (isTauri) {
     void ncmConfigure(settings.lyric.ncmEnhance)
     void refreshNcm()
-    void checkNcmUpdate()
     ncmPoll = setInterval(() => void refreshNcm(), 1000)
-    void checkGenUpdates()
+    // 挂载时设置窗已经可见（例如刚更新完自动打开）：也检查一次；隐藏启动则等打开时的事件
+    if (await settingsWindowVisible()) void checkGenUpdates()
   }
   // 启动时后台查到的更新在这里取走：没打开设置就一直不提示
   updateNotice.value = await takeUpdateNotice()
@@ -2392,6 +2405,7 @@ onBeforeUnmount(() => {
   if (ncmPoll) clearInterval(ncmPoll)
   offUpdateProgress?.()
   offUpdateAvailable?.()
+  offSettingsShown?.()
   if (procTimer) clearInterval(procTimer)
   cancelAnimationFrame(raf)
   if (saveTimer) clearTimeout(saveTimer)
@@ -2996,6 +3010,14 @@ onBeforeUnmount(() => {
                         </div>
                         <div class="custom-bar">
                           <button type="button" class="mini" @click="openNcmLocate">定位到插件位置</button>
+                          <button
+                            type="button"
+                            class="mini"
+                            :disabled="ncmChecking || ncmBusy"
+                            @click="checkNcmUpdate(true)"
+                          >
+                            {{ ncmChecking ? '检查中…' : '检查更新' }}
+                          </button>
                           <button type="button" class="mini" :disabled="ncmBusy" @click="openNcmRisk">
                             {{
                               ncmBusy
