@@ -360,6 +360,10 @@ pub fn open_settings(app: AppHandle) {
     let Some(win) = app.get_webview_window("settings") else {
         return;
     };
+    // 关闭设置时 WebView 被挂起了：先恢复，否则页面不刷新
+    if !effects::is_foreground(&win) {
+        set_webview_suspended(&win, false);
+    }
     // 刻意不动词板的显形状态：设置页开着不等于词板在悬停
     // 已经在最前（用户就在设置页里）时什么都不用做：再抬一次会把刚拖走的
     // 焦点抢回来，重播入场动画还会让人以为窗口闪了一下。
@@ -398,6 +402,10 @@ pub fn close_settings(app: AppHandle) {
         effects::force_hide(&win);
     } else {
         crate::logbuf::info(&format!("关闭设置（原来可见={was}）"));
+    }
+    // 设置窗口藏起来后挂起 WebView：页面停止跑定时器，内存释放一截
+    if was {
+        set_webview_suspended(&win, true);
     }
 }
 
@@ -456,6 +464,52 @@ pub fn peek_board(app: AppHandle, ms: u64) {
     }
 }
 
+/// 把 WebView2 挂起 / 恢复。
+///
+/// 只是 hide() 窗口时 WebView2 进程依然常驻（整组 200MB+ 不降），所以窗口不可见时
+/// 顺手把 WebView 设为不可见并 TrySuspend：页面停止渲染与定时器、内存降到低档；
+/// 重新显示前必须 Resume + 设回可见，否则页面不刷新。
+#[cfg(windows)]
+fn set_webview_suspended(win: &WebviewWindow, suspend: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2_19, ICoreWebView2_3,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+    let r = win.with_webview(move |wv| {
+        let controller = wv.controller();
+        unsafe {
+            let _ = controller.SetIsVisible(!suspend);
+            let core: ICoreWebView2 = match controller.CoreWebView2() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            if let Ok(c3) = core.cast::<ICoreWebView2_3>() {
+                if suspend {
+                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = c3.TrySuspend(&handler);
+                } else {
+                    let _ = c3.Resume();
+                }
+            }
+            if let Ok(c19) = core.cast::<ICoreWebView2_19>() {
+                let _ = c19.SetMemoryUsageTargetLevel(if suspend {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                });
+            }
+        }
+    });
+    if let Err(e) = r {
+        crate::logbuf::warn(&format!("WebView 挂起/恢复调用失败：{e}"));
+    }
+}
+
+#[cfg(not(windows))]
+fn set_webview_suspended(_win: &WebviewWindow, _suspend: bool) {}
+
 /// 「无播放时关闭词板」的落地：true = 整个窗口藏起来（连隐形层都不占）。
 /// 锁定时窗口本来就不可见，这里只是把 show/hide 对上去。
 #[tauri::command]
@@ -474,6 +528,7 @@ pub fn set_board_parked(app: AppHandle, parked: bool) {
         let _ = win.hide();
         crate::logbuf::info("词板已隐藏（无播放/无歌词）");
     } else {
+        set_webview_suspended(&win, false);
         let _ = win.show();
         // show() 会让 tao 整份重写 GWL_STYLE / GWL_EXSTYLE，
         // WS_EX_LAYERED | WS_EX_TRANSPARENT 会被抹掉 —— 这里立刻补回来，
@@ -486,6 +541,23 @@ pub fn set_board_parked(app: AppHandle, parked: bool) {
         apply_window_icon(&app, &win);
         crate::logbuf::info("词板恢复显示");
     }
+}
+
+/// 面板与任务栏都关掉时由设置页 / 启动流程调用：挂起词板的 WebView 以释放内存。
+///
+/// 只在「歌词面板和任务栏歌词都关着」时挂起：任务栏歌词的行、封面取色都是由词板页面
+/// 计算并推给原生窗口的，只要任务栏开着，词板页面的 JS 就必须活着。
+/// 恢复走托盘菜单 / 设置页开关（都会先调 `resume_board_webview` 或 `set_board_parked(false)`）。
+#[tauri::command]
+pub fn board_set_suspend(app: AppHandle, suspend: bool) {
+    let Some(win) = board(&app) else { return };
+    set_webview_suspended(&win, suspend);
+}
+
+/// 让词板 WebView 恢复运行（托盘菜单要给它发事件前、任务栏歌词开启时都要先调一下）
+pub(crate) fn resume_board_webview(app: &AppHandle) {
+    let Some(win) = board(app) else { return };
+    set_webview_suspended(&win, false);
 }
 
 /// 把词板挪回主屏顶部居中 —— 拖到屏幕外面之后唯一的找回手段。

@@ -1787,14 +1787,16 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lyricsfloat"
-version = "26.12.50"
+version = "26.12.51"
 dependencies = [
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "ureq",
+ "webview2-com",
  "windows 0.58.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

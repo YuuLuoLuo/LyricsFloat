@@ -27,6 +27,9 @@ fn tray_icon() -> Image<'static> {
 /// 设置只有一个真源（前端 store），这里只把点击转成一次 intent 送过去，
 /// 由词板窗口按当前设置取反、落盘、再调后端应用。
 fn emit_toggle(app: &AppHandle, what: &str) {
+    // 面板和任务栏都关着时词板 WebView 被挂起释放内存了：先恢复再发事件，
+    // 否则它收不到托盘菜单的切换
+    window::resume_board_webview(app);
     // 只发给词板窗口：它是设置的那一份真源，落盘和应用都在那边做。
     // 两个窗口都发就会各自取反、各自落盘，来回打架。
     let _ = app.emit_to("board", "tray-toggle", what.to_string());

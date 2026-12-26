@@ -78,7 +78,9 @@ struct PlayInfo {
 impl PlayInfo {
     fn pos_now(&self) -> f64 {
         if self.playing {
-            let dt = self.at.elapsed().as_secs_f64().min(5.0);
+            // 网易云窗口在后台时插件会被 Chromium 节流，状态可能几十秒才来一次；
+            // 播放中就一直外推（封顶 5 分钟），有新消息会立刻校正，暂停时以插件状态为准。
+            let dt = self.at.elapsed().as_secs_f64().min(300.0);
             self.pos_ms + dt * 1000.0 * self.rate.clamp(0.1, 4.0)
         } else {
             self.pos_ms
@@ -738,11 +740,13 @@ fn source_is_ncm_app(app: &str) -> bool {
     l.contains("cloudmusic") || app.contains("网易云")
 }
 
+/// 是否已连接：以 WebSocket 连接本身为准（读线程退出时才把 connected 置 false）。
+///
+/// 以前按「6 秒内收到过消息」判断，但网易云窗口在后台/最小化时 Chromium 会把页面
+/// 定时器节流（最长约 1 分钟一次），插件没法按时发 ping/state，于是被误判成未连接：
+/// 状态显示未连接、接管失效，还会回落到在线词源搜索。真正断线时连接线程会退出并清掉状态。
 fn connected_recently(g: &Inner) -> bool {
     g.connected
-        && g.last_seen
-            .map(|t| t.elapsed() < Duration::from_secs(6))
-            .unwrap_or(false)
 }
 
 fn plugin_enabled(g: &Inner) -> bool {
@@ -921,6 +925,36 @@ pub fn active() -> bool {
 }
 
 static COVER_CACHE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// 插件安装当前阶段（空 / downloading / verifying / installing），设置页轮询显示实时状态
+static INSTALL_STAGE: Mutex<String> = Mutex::new(String::new());
+
+fn set_install_stage(stage: &str) {
+    if let Ok(mut g) = INSTALL_STAGE.lock() {
+        if g.as_str() != stage {
+            *g = stage.to_string();
+        }
+    }
+    if !stage.is_empty() {
+        log_info(&format!("插件安装阶段：{}", install_stage_label(stage)));
+    }
+}
+
+fn install_stage_label(stage: &str) -> &'static str {
+    match stage {
+        "downloading" => "下载中",
+        "verifying" => "校验中",
+        "installing" => "安装中",
+        _ => "",
+    }
+}
+
+fn install_stage_now() -> String {
+    INSTALL_STAGE
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 /// 封面最大字节数：网易云原图可能有好几 MB（2400×2400 的 PNG 能到 5MB+），
 /// 超过这个大小一律当作失败（回落 SMTC），绝不截断——截断的 JPEG 浏览器还能解码出上半张，
@@ -1216,6 +1250,8 @@ pub struct NcmStatus {
     pub lyric_status: String,
     pub track_title: String,
     pub track_artist: String,
+    /// 插件安装/更新当前阶段："" / downloading / verifying / installing
+    pub install_stage: String,
 }
 
 fn lyric_status_label(g: &Inner, active: bool) -> String {
@@ -1307,6 +1343,7 @@ pub fn ncm_status() -> NcmStatus {
                 lyric_status: String::new(),
                 track_title: String::new(),
                 track_artist: String::new(),
+                install_stage: install_stage_now(),
             }
         }
     };
@@ -1356,6 +1393,7 @@ pub fn ncm_status() -> NcmStatus {
         lyric_status: lyric_status_label(&g, active),
         track_title: track.title,
         track_artist: track.artist,
+        install_stage: install_stage_now(),
     }
 }
 
@@ -1975,6 +2013,7 @@ fn ncm_install_fail(
 /// 从 GitHub Release 下载插件包到软件数据目录 → 校验 SHA-256 → 放进 BetterNCM 插件目录 → 删掉下载的临时文件
 fn install_from_release(plugins: &Path, env: &NcmEnvInfo) -> NcmInstallResult {
     let manual_hint = format!("也可以前往 {PLUGIN_RELEASES_URL} 手动下载安装");
+    set_install_stage("downloading");
     let info = match latest_release(true) {
         Some(i) => i,
         None => {
@@ -2027,6 +2066,7 @@ fn install_from_release(plugins: &Path, env: &NcmEnvInfo) -> NcmInstallResult {
             &info.version,
         );
     }
+    set_install_stage("verifying");
     let hash = hex_lower(&sha256(&bytes));
     if hash != info.sha256 {
         cleanup_tmp();
@@ -2051,6 +2091,7 @@ fn install_from_release(plugins: &Path, env: &NcmEnvInfo) -> NcmInstallResult {
         );
     }
     // 写进 BetterNCM 的插件目录：先写同目录临时文件再改名，避免留下半个包
+    set_install_stage("installing");
     let target = plugins.join(&pkg_name);
     let staging = plugins.join(format!(".{pkg_name}.tmp"));
     let res = std::fs::create_dir_all(plugins)
@@ -2140,7 +2181,7 @@ pub async fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
         }
     };
     let env2 = env.clone();
-    tauri::async_runtime::spawn_blocking(move || install_from_release(&plugins, &env2))
+    let res = tauri::async_runtime::spawn_blocking(move || install_from_release(&plugins, &env2))
         .await
         .unwrap_or_else(|e| NcmInstallResult {
             ok: false,
@@ -2151,7 +2192,9 @@ pub async fn ncm_install_plugin(dir: Option<String>) -> NcmInstallResult {
             plugin_version: String::new(),
             ncm_version: env.ncm_version,
             bn_version: env.bn_version,
-        })
+        });
+    set_install_stage("");
+    res
 }
 
 /// 版本号比较：a 比 b 旧则 true（按数字段比较，如 1.0.4 < 1.0.5）

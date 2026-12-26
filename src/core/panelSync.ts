@@ -10,7 +10,7 @@
  * 词板窗口那边的 watcher 保留，两边都调也不会打架（设置是幂等的）。
  */
 import { settings, gameOpt, runtime } from './store'
-import { isTauri, setBoardParked, traySetEnabled, vizConfigure } from './bridge'
+import { isTauri, boardSetSuspend, setBoardParked, traySetEnabled, vizConfigure } from './bridge'
 
 /** 可视化配置。词板窗口和设置页共用这一份，别再各拼一遍 */
 export function vizCfg(forceOff = false) {
@@ -31,10 +31,14 @@ export async function applyBoardOn(on: boolean): Promise<void> {
   if (!isTauri) return
   await vizConfigure(vizCfg(!on))
   await setBoardParked(!on)
+  // 面板和任务栏都关着 → 挂起词板 WebView 释放内存；否则（任务栏还要词板页面算歌词）保持运行
+  await boardSetSuspend(!on && !settings.tray.on)
 }
 
 /** 任务栏歌词总开关：关掉＝拆掉原生窗口释放内存，开＝重建并摆回去 */
 export async function applyTrayOn(on: boolean): Promise<void> {
   if (!isTauri) return
   await traySetEnabled(on)
+  // 任务栏歌词的行由词板页面推送：开着任务栏时词板 WebView 必须活着；都关了才挂起
+  await boardSetSuspend(!on && !settings.board.on)
 }

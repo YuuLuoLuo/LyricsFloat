@@ -337,14 +337,22 @@ function lineStyle(index: number) {
   if (stageHeight.value >= h && (top < -0.5 || top + h > stageHeight.value + 0.5)) {
     look.visible = false
   }
+  // 上下句朝当前句方向轻轻收一点（只动 transform，不增加任何布局/滤镜开销）：
+  // 换句时与轨道平移叠加，行是先"靠拢"再放大/缩小，过渡更连贯
+  const d = index - cur.value
+  const dy =
+    d === 0 || !Number.isFinite(d)
+      ? 0
+      : Math.max(-5, Math.min(5, -Math.sign(d) * Math.min(Math.abs(d), 2) * 2.5))
+  const tr = `translate3d(0, ${dy.toFixed(1)}px, 0)`
   return {
     top: `${relTop}px`,
     height: `${h}px`,
     transformOrigin: scaleOrigin(),
     transform:
       look.rotate !== 0
-        ? `rotate(${look.rotate.toFixed(2)}deg) scale(${look.scale.toFixed(3)})`
-        : `scale(${look.scale.toFixed(3)})`,
+        ? `${tr} rotate(${look.rotate.toFixed(2)}deg) scale(${look.scale.toFixed(3)})`
+        : `${tr} scale(${look.scale.toFixed(3)})`,
     zIndex: look.z || undefined,
     filter: look.blur > 0 ? `blur(${look.blur.toFixed(2)}px)` : 'none',
     opacity: look.visible ? look.opacity : 0,
@@ -627,7 +635,8 @@ function displayText(line: LyricLine): string {
   top: 0;
   left: 0;
   right: 0;
-  transition: transform 480ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  /* 换句位移：柔和起步、收尾更长一点，与行内过渡同一条曲线避免各走各的 */
+  transition: transform 460ms cubic-bezier(0.2, 0.7, 0.25, 1);
   will-change: transform;
 }
 
@@ -639,11 +648,12 @@ function displayText(line: LyricLine): string {
   align-items: center;
   justify-content: center;
   transform-origin: center center;
+  /* transform/opacity 走合成层；filter（模糊）只给短过渡，减少逐帧模糊插值的开销 */
   transition:
-    transform 320ms cubic-bezier(0.22, 0.61, 0.36, 1),
-    opacity 320ms ease,
-    filter 320ms ease;
-  will-change: transform, opacity, filter;
+    transform 360ms cubic-bezier(0.2, 0.7, 0.25, 1),
+    opacity 300ms ease-out,
+    filter 220ms ease-out;
+  will-change: transform, opacity;
 }
 
 .line-inner {

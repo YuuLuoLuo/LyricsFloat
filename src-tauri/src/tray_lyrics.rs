@@ -362,6 +362,8 @@ pub async fn tray_set_enabled(app: tauri::AppHandle, on: bool) -> Result<Option<
         tray_native::shutdown();
         return Ok(None);
     }
+    // 任务栏歌词的行是词板页面算好推过来的：开启前先把挂起的词板 WebView 唤醒
+    crate::window::resume_board_webview(&app);
     ensure_window(&app)?;
     tray_native::set_style(style_of(&c, 1.0));
     place(&app).await

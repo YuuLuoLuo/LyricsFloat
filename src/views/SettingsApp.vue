@@ -1359,6 +1359,15 @@ const ncmInstalled = computed(
     (ncmStatusVal.value ? ncmStatusVal.value.file_exists : true),
 )
 
+/** 下载安装进行中的实时阶段（Rust 的 install_stage：下载中 / 校验中 / 安装中） */
+const ncmStageText = computed(() => {
+  const st = ncmStatusVal.value?.install_stage || ''
+  if (st === 'downloading') return '下载中…'
+  if (st === 'verifying') return '校验中…'
+  if (st === 'installing') return '安装中…'
+  return ncmBusy.value ? '准备中…' : ''
+})
+
 async function refreshNcm(): Promise<void> {
   if (!isTauri) return
   const s = await ncmStatus()
@@ -1433,6 +1442,8 @@ async function confirmNcmInstall(): Promise<void> {
   closeNcmModal()
   if (ncmBusy.value) return
   ncmBusy.value = true
+  // 安装期间加快轮询，让按钮上能及时显示 下载中 → 校验中 → 安装中
+  const fast = window.setInterval(() => void refreshNcm(), 120)
   try {
     let r = await ncmInstallPlugin()
     // 只有自动没找到 BetterNCM 目录时才让用户手动选目录再下载一次；
@@ -1448,7 +1459,9 @@ async function confirmNcmInstall(): Promise<void> {
       say(r?.message || '安装失败')
     }
   } finally {
+    window.clearInterval(fast)
     ncmBusy.value = false
+    void refreshNcm()
   }
 }
 
@@ -1970,6 +1983,51 @@ async function openLink(url: string): Promise<void> {
   else window.open(url, '_blank')
 }
 
+/* ------------------------------------------- 通用页：更新通知（本体 + 插件） */
+
+/** 通用页顶部置顶通知：本体有更新 / 网易云增强插件有更新；点「前往」跳对应页面 */
+const genAppNewer = computed(() => updateState.value.kind === 'new')
+const genPluginNewer = computed(() => !!ncmStatusVal.value?.plugin_update_available)
+let genCheckedAt = 0
+
+async function checkGenUpdates(): Promise<void> {
+  if (!isTauri) return
+  // 10 秒内不重复联网查（Rust 侧 ncm_check_update 也有 30 秒节流）
+  if (Date.now() - genCheckedAt < 10_000) return
+  genCheckedAt = Date.now()
+  const p1 = (async () => {
+    if (!ABOUT.repo) return
+    if (updateState.value.kind === 'idle' || updateState.value.kind === 'error') {
+      await doCheckUpdate()
+    }
+  })()
+  const p2 = ncmCheckUpdate().then((s) => {
+    if (s) ncmStatusVal.value = s
+  })
+  await Promise.all([p1, p2])
+}
+
+function gotoUpdate(which: 'app' | 'plugin'): void {
+  if (which === 'app') {
+    tab.value = 'about'
+    return
+  }
+  tab.value = 'lyrics'
+  lyricTab.value = 'source'
+  srcTab.value = 'exp'
+  expOpen.ncm = true
+  // 等换页与展开动画开始后，把网易云增强这一行滚到视野中间
+  window.setTimeout(() => {
+    document
+      .getElementById('exp-ncm')
+      ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, 200)
+}
+
+watch(tab, (t) => {
+  if (t === 'general') void checkGenUpdates()
+})
+
 /* --------------------------------------------------------------- 下载更新 */
 
 /**
@@ -2302,6 +2360,7 @@ onMounted(async () => {
     void refreshNcm()
     void checkNcmUpdate()
     ncmPoll = setInterval(() => void refreshNcm(), 1000)
+    void checkGenUpdates()
   }
   // 启动时后台查到的更新在这里取走：没打开设置就一直不提示
   updateNotice.value = await takeUpdateNotice()
@@ -2440,6 +2499,19 @@ onBeforeUnmount(() => {
             <div :key="tab" class="pgpane" :class="{ 'pg-ready': pgReady }">
             <!-- ---------------------------------------------------- 常规 -->
             <section v-show="tab === 'general'">
+              <!-- 置顶更新通知：本体 / 插件有更新时出现，点「前往」跳到对应页面 -->
+              <div v-if="genAppNewer || genPluginNewer" class="upd-sticky">
+                <div v-if="genAppNewer" class="ncm-takeover-tip upd-banner">
+                  <span>LyricsFloat 有新版本 {{ updateState.version || '' }} 可用</span>
+                  <button type="button" class="linkbtn" @click="gotoUpdate('app')">前往</button>
+                </div>
+                <div v-if="genPluginNewer" class="ncm-takeover-tip upd-banner">
+                  <span>
+                    网易云增强插件有新版本 {{ ncmStatusVal?.plugin_latest_version || '' }} 可用
+                  </span>
+                  <button type="button" class="linkbtn" @click="gotoUpdate('plugin')">前往</button>
+                </div>
+              </div>
               <h3>启动</h3>
               <div class="row">
                 <span class="lbl">开机自动启动</span>
@@ -2852,6 +2924,7 @@ onBeforeUnmount(() => {
                     </ExpRow>
 
                     <ExpRow
+                      id="exp-ncm"
                       v-model:open="expOpen.ncm"
                       title="网易云增强"
                       :badge="ncmInstalled && settings.lyric.ncmEnhance.enabled ? '已启用' : ''"
@@ -2888,9 +2961,10 @@ onBeforeUnmount(() => {
                         </p>
                         <div class="custom-bar">
                           <button type="button" class="mini" :disabled="ncmBusy" @click="openNcmRisk">
-                            {{ ncmBusy ? '下载中…' : '下载安装' }}
+                            {{ ncmBusy ? ncmStageText : '下载安装' }}
                           </button>
                         </div>
+                        <p v-if="ncmBusy" class="hint">正在{{ ncmStageText.replace('…', '') }}，请稍候…</p>
                       </template>
                       <template v-else>
                         <div class="ncm-lines">
@@ -2925,13 +2999,14 @@ onBeforeUnmount(() => {
                           <button type="button" class="mini" :disabled="ncmBusy" @click="openNcmRisk">
                             {{
                               ncmBusy
-                                ? '下载中…'
+                                ? ncmStageText
                                 : ncmStatusVal?.plugin_update_available
                                   ? '下载更新'
                                   : '重新安装'
                             }}
                           </button>
                         </div>
+                        <p v-if="ncmBusy" class="hint">正在{{ ncmStageText.replace('…', '') }}，请稍候…</p>
                         <p v-if="ncmStatusVal?.plugin_update_available" class="hint">
                           插件有更新：已安装 {{ ncmStatusVal.plugin_installed_version || settings.lyric.ncmEnhance.pluginVersion }}，最新 {{ ncmStatusVal.plugin_latest_version || '—' }}。点「下载更新」即可更新，重启网易云后生效。
                         </p>
@@ -6766,6 +6841,31 @@ section > h3:first-child {
 .ncm-disabled {
   pointer-events: none;
   opacity: 0.45;
+}
+
+/* 通用页顶部置顶的更新通知（本体 / 插件），沿用接管提示的蓝色样式 */
+.upd-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: -2px 0 10px;
+  padding: 6px 0 4px;
+  background: linear-gradient(rgba(22, 24, 30, 0.96), rgba(22, 24, 30, 0.9) 80%, rgba(22, 24, 30, 0));
+}
+
+.upd-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+}
+
+.upd-banner .linkbtn {
+  flex: none;
 }
 
 /* 实验性设置：一行一个功能，点标题展开描述 */

@@ -600,6 +600,12 @@ export async function setBoardParked(parked: boolean): Promise<void> {
   await call('set_board_parked', { parked })
 }
 
+/** 面板与任务栏都关掉时挂起词板 WebView（释放内存）；重新显示前会由恢复命令唤醒 */
+export async function boardSetSuspend(suspend: boolean): Promise<void> {
+  if (!isTauri) return
+  await call('board_set_suspend', { suspend })
+}
+
 /** 背景常显：锁定或鼠标离开时也保留玻璃背景（不可交互） */
 export async function setGlassAlways(on: boolean): Promise<void> {
   await call('set_glass_always', { on })
@@ -948,6 +954,8 @@ export interface NcmStatus {
   lyric_status: string
   track_title: string
   track_artist: string
+  /** 插件安装/更新当前阶段：'' / downloading / verifying / installing */
+  install_stage: string
 }
 
 export interface NcmEnvInfo {

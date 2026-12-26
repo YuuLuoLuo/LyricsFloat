@@ -115,6 +115,7 @@ pub fn run() {
             window::move_window_logical,
             window::peek_board,
             window::reset_board_position,
+            window::board_set_suspend,
             window::set_board_parked,
             window::set_glass_always,
             window::set_glass_color,

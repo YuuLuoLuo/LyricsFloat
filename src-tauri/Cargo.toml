@@ -1,6 +1,6 @@
 [package]
 name = "lyricsfloat"
-version = "26.12.50"
+version = "26.12.51"
 description = "LyricsFloat — 桌面悬浮歌词：全透明、鼠标穿透、悬停显形"
 license = "MIT"
 authors = ["羽洛洛 (YuLuo)"]
@@ -21,6 +21,11 @@ serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 
 [target.'cfg(windows)'.dependencies]
+# WebView2 挂起/恢复（窗口隐藏时释放内存）用的 COM 接口；
+# 版本与 tauri 2.12 / wry 0.57 内部依赖保持一致，避免类型不兼容
+webview2-com = "0.39"
+windows-core = "0.62"
+
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",

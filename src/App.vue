@@ -12,6 +12,7 @@ import {
   logLine,
   restorePosition,
   setBoardParked,
+  boardSetSuspend,
   setPlayerPin,
   setPlayerPref,
   setAudioProbe,
@@ -182,13 +183,21 @@ let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let parkTimer: ReturnType<typeof setTimeout> | null = null
 let parked = false
 let lastFrame = 0
+let lastTimePush = 0
 
 function loop(now: number) {
   const dt = lastFrame ? Math.min(64, now - lastFrame) : 16
   lastFrame = now
   // 偏差衰减必须每帧推进，否则真实进度永远追不上外推
   clock.tick(dt)
-  runtime.time = clock.read()
+  // 歌词/进度只需要 60Hz 的视觉刷新：高刷屏（120/240Hz）上每帧都写 runtime.time
+  // 会让歌词组件跟着每帧重渲染，白占 CPU 还挤占过渡动画；词板隐藏（parked）时
+  // 连这都不用，降到 10Hz 够任务栏歌词换句。
+  const step = parked ? 100 : 16
+  if (now - lastTimePush >= step) {
+    lastTimePush = now
+    runtime.time = clock.read()
+  }
   raf = requestAnimationFrame(loop)
 }
 
@@ -423,6 +432,10 @@ onMounted(async () => {
       if (isTauri) await setBoardParked(true)
     } else {
       await showSelf()
+    }
+    // 面板与任务栏都关着：词板页面不需要跑，挂起 WebView 释放内存（之后由托盘/设置唤醒）
+    if (isTauri && !settings.board.on && !settings.tray.on) {
+      void boardSetSuspend(true)
     }
     syncPark()
 
