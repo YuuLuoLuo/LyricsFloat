@@ -48,7 +48,6 @@ import {
   logBuild,
   checkUpdate,
   clearLyricCache,
-  takeUpdateNotice,
   closeSettingsWindow,
   applyUpdate,
   cancelUpdate,
@@ -60,7 +59,6 @@ import {
   gameSetMarked,
   pickExePath,
   listenUpdateProgress,
-  listenUpdateAvailable,
   updateReady,
   discardUpdate,
   splashDone,
@@ -1812,8 +1810,6 @@ async function onTitleDown(e: PointerEvent) {
 
 /* --------------------------------------------------------- 配置导入导出 */
 
-/** 启动时查到的新版本号。空串 = 不提示 */
-const updateNotice = ref('')
 const dataPath = ref('')
 const toast = ref('')
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -1858,7 +1854,6 @@ async function doImport(file: string): Promise<void> {
 
 let offDrop: (() => void) | null = null
 let offUpdateProgress: (() => void) | null = null
-let offUpdateAvailable: (() => void) | null = null
 let offSettingsShown: (() => void) | null = null
 
 /* --------------------------------------------------------------- 关于 */
@@ -2329,11 +2324,6 @@ onMounted(async () => {
   void refreshCacheInfo()
 
   // 上次已经下好更新、但没重启就关了设置：恢复成"立即重启"
-  // 启动时的检查在设置窗口挂载之后才出结果，所以除了挂载时 take 一次，
-  // 还要订阅 Rust 推过来的事件，否则永远弹不出来
-  offUpdateAvailable = await listenUpdateAvailable((ver) => {
-    if (ver) updateNotice.value = ver
-  })
   offUpdateProgress = await listenUpdateProgress((p) => {
     dlProgress.value = p
   })
@@ -2375,8 +2365,6 @@ onMounted(async () => {
     // 挂载时设置窗已经可见（例如刚更新完自动打开）：也检查一次；隐藏启动则等打开时的事件
     if (await settingsWindowVisible()) void checkGenUpdates()
   }
-  // 启动时后台查到的更新在这里取走：没打开设置就一直不提示
-  updateNotice.value = await takeUpdateNotice()
   dataPath.value = (await dataDir()) || ''
   const list = await listFonts()
   if (list && list.length) {
@@ -2404,7 +2392,6 @@ onBeforeUnmount(() => {
   clearNcmCd()
   if (ncmPoll) clearInterval(ncmPoll)
   offUpdateProgress?.()
-  offUpdateAvailable?.()
   offSettingsShown?.()
   if (procTimer) clearInterval(procTimer)
   cancelAnimationFrame(raf)
@@ -5089,15 +5076,6 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 启动时查到的更新：只提示，不跳转；点确定关掉 -->
-    <div v-if="updateNotice" class="upmodal-mask" @click.self="updateNotice = ''">
-      <div class="upmodal">
-        <p class="upmodal-text">检测到新版本发布：{{ updateNotice }}，请及时更新。</p>
-        <div class="upmodal-actions">
-          <button class="primary" @click="updateNotice = ''">确定</button>
-        </div>
-      </div>
-    </div>
   </div>
 </template>
 

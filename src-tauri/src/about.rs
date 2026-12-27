@@ -4,18 +4,14 @@
 //! 的 tag"和"交给系统默认浏览器打开一个 https 链接"，两个都是系统调用级别的活，
 //! 没必要为此多背两个插件和它们的权限声明。
 
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 const UA: &str = "lyricsfloat-update-check";
 
-/// 更新检查的仓库。启动时后台查一次，设置页打开时再取出提示。
+/// 更新检查的仓库（软件自身）。
 pub(crate) const REPO: &str = "YuuLuoLuo/LyricsFloat";
-
-/// 启动时查到的新版本号，等用户打开设置页再提示；`take_update_notice` 取走即清空。
-static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 
 /// 版本号：年份后两位.月份_当月第几次编译（例如 `26.11_3`）。
 /// 发 GitHub Release 时 tag 用同一个字符串（带不带 v 前缀都认）。
@@ -23,7 +19,7 @@ static PENDING_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.12_52";
+pub const APP_VERSION: &str = "26.12_53";
 
 /// 详细日志：把每一拍的时间线细节写进 session.log（见 player.rs 的 `diag_sync`
 /// 与前端 player.ts 的 `diagSync`），用来查"歌词时快时慢"这类只有数字能讲清的问题。
@@ -41,37 +37,6 @@ pub struct UpdateInfo {
     pub notes: String,
     pub published: String,
     pub newer: bool,
-}
-
-/// 启动时后台查一次更新。
-///
-/// 只记下来、不弹系统窗：用户没打开设置窗口之前不该被打断（尤其他在玩游戏）。
-/// 查到之后两件事：
-/// 1. 存进 `PENDING_UPDATE`，设置页后开时用 `take_update_notice` 取走；
-/// 2. 直接发 `update-available` 事件 —— 设置窗口在启动时就已创建并挂载，
-///    它挂载时那次 `take` 早于本线程出结果，只靠 `take` 永远拿不到。
-pub fn check_update_on_startup(app: tauri::AppHandle) {
-    std::thread::spawn(move || match fetch_latest(REPO) {
-        Ok(info) if info.newer => {
-            crate::logbuf::info(&format!(
-                "发现新版本：{}（当前 {}）",
-                info.latest, info.current
-            ));
-            if let Ok(mut g) = PENDING_UPDATE.lock() {
-                *g = Some(info.latest.clone());
-            }
-            use tauri::Emitter;
-            let _ = app.emit("update-available", info.latest);
-        }
-        Ok(_) => crate::logbuf::info("更新检查：已是最新版本"),
-        Err(e) => crate::logbuf::info(&format!("更新检查失败：{e}")),
-    });
-}
-
-/// 设置页打开时取一次待提示的新版本号。取走就清空，只提示一次。
-#[tauri::command]
-pub fn take_update_notice() -> Option<String> {
-    PENDING_UPDATE.lock().ok().and_then(|mut g| g.take())
 }
 
 #[tauri::command]
