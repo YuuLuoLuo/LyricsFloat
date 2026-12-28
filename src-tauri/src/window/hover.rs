@@ -95,7 +95,9 @@ pub fn spawn(app: AppHandle, win: WebviewWindow) {
                     ALWAYS_TOP.load(Ordering::Relaxed) && !(settings_in_front(&app) && !interactive);
                 if want_top != board_topmost {
                     board_topmost = want_top;
-                    effects::set_topmost(&win, want_top);
+                    // 降下来时插到设置窗后面：只 HWND_NOTOPMOST 会排到同级最前，反而压住设置
+                    let below = app.get_webview_window("settings");
+                    effects::set_topmost(&win, want_top, if want_top { None } else { below.as_ref() });
                 }
             }
 

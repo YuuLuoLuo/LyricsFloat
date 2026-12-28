@@ -122,6 +122,23 @@ pub fn strip_window_border(win: &WebviewWindow) {
     }
 }
 
+/// 设置窗：确保它从启动起就有标准任务栏窗口需要的样式位
+/// （`WS_EX_APPWINDOW`、`WS_MINIMIZEBOX`，去掉 `WS_EX_TOOLWINDOW`）。
+/// tao 在 show / 改样式时会整份重写，所以切开/关闭后都要补一遍。
+pub fn ensure_settings_style(win: &WebviewWindow) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return hwnd_of(win)
+            .map(imp::ensure_app_window)
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        false
+    }
+}
+
 /// 把 `WS_CAPTION` 一族从窗口样式里彻底摘掉，返回是否真的动过样式。
 ///
 /// tao 造无边框窗口时，只把 `WS_CAPTION` 从 `AdjustWindowRectEx` 用的那份样式里
@@ -201,16 +218,20 @@ pub fn place_topmost(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
 
 /// 置顶位的开关。设置窗在前台时要把词板降下来，
 /// 否则词板画在设置上面、点击却落到设置里（命中顺序和看到的顺序不一致）。
-pub fn set_topmost(win: &WebviewWindow, on: bool) {
+///
+/// `below`：降下来时要排在哪个窗口**后面**。`SetWindowPos(HWND_NOTOPMOST)`
+/// 会把窗口放到所有非置顶窗口的最前面 —— 正好又压到设置窗上，所以取消置顶后
+/// 还要显式插到设置窗下面。
+pub fn set_topmost(win: &WebviewWindow, on: bool, below: Option<&WebviewWindow>) {
     #[cfg(target_os = "windows")]
     {
         if let Some(hwnd) = hwnd_of(win) {
-            imp::set_topmost(hwnd, on);
+            imp::set_topmost(hwnd, on, below.and_then(hwnd_of));
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (win, on);
+        let _ = (win, on, below);
     }
 }
 
@@ -405,25 +426,58 @@ pub fn place_topmost(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     /// `SetForegroundWindow` 在后台进程上调会被系统拦（只闪任务栏），
     /// 但从托盘点击进来的这一下算用户输入，允许通过；再配一次
     /// `BringWindowToTop` 兜住"窗口在前台但被同类窗口压住"的情况。
+    ///
+    /// 另加两处兜底：
+    /// - 先 `HWND_TOPMOST` 再立刻 `HWND_NOTOPMOST`：即使设置窗已经被别的
+    ///   普通/置顶窗口压在后面，也能重新排到非置顶窗口最前，且最终不置顶；
+    /// - 前台锁定时 `AttachThreadInput` 到当前前台线程再 `SetForegroundWindow`，
+    ///   避免后台进程调用只闪任务栏、窗口留在后面。
     pub fn bring_to_front(hwnd: HWND) {
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible, SetForegroundWindow, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
+            SW_RESTORE, SW_SHOW,
         };
         unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOP,
+                HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let cur = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let attached =
+                fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur, fg_tid, false);
+            }
         }
     }
 
@@ -468,17 +522,87 @@ pub fn place_topmost(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     }
 
     /// 置顶位开关（不进 TOPMOST 带，但排到同级最前）
-    pub fn set_topmost(hwnd: HWND, on: bool) {        use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE};
+    pub fn set_topmost(hwnd: HWND, on: bool, below: Option<HWND>) {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE};
+        unsafe {
+            if on {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if let Some(b) = below {
+                    // 插到 b 后面：b 在 z-order 中先于 hwnd，即 hwnd 压在 b 下
+                    let _ = SetWindowPos(
+                        hwnd,
+                        b,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 激活/还原设置窗时把它抬到非置顶窗口最前（不改焦点、不改置顶状态）。
+    pub fn raise_top(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
-                if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                HWND_TOP,
                 0,
                 0,
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+        }
+    }
+
+    /// 设置窗从启动起就按标准任务栏窗口处理：始终带 APPWINDOW、MINIMIZEBOX。
+    /// 以前这两项只在点最小化时才补，正常显示/任务栏切换时窗口缺少标准样式位。
+    pub fn ensure_app_window(hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        };
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let next_style = style | WS_MINIMIZEBOX.0;
+            let next_ex = (ex & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0;
+            if next_style == style && next_ex == ex {
+                return false;
+            }
+            SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            true
         }
     }
 
@@ -749,13 +873,29 @@ pub fn topmost_only(hwnd: HWND) {
         use windows::Win32::Foundation::LRESULT;
         use windows::Win32::UI::Shell::DefSubclassProc;
         use windows::Win32::UI::WindowsAndMessaging::{
-            WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_SYSCOMMAND,
+            SetForegroundWindow, WM_ACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+            WM_NCPAINT, WM_SYSCOMMAND,
         };
 
         match msg {
             // 常驻窗口（词板）：Alt+F4 / 系统菜单的「关闭」是 WM_SYSCOMMAND + SC_CLOSE，
             // 直接吞掉，不交给 tao，更不会走到 DestroyWindow。
             WM_SYSCOMMAND if uid != 0 && (wparam.0 & 0xFFF0) == 0xF060 => return LRESULT(0),
+            // 设置窗从任务栏还原（SC_RESTORE）：默认处理完成后显式抬到同级最前，
+            // 避免还原后仍被其他窗口压住。
+            WM_SYSCOMMAND if uid == 0 && (wparam.0 & 0xFFF0) == 0xF120 => {
+                let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+                raise_top(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                return r;
+            }
+            // 设置窗被激活（点击窗口 / 任务栏切换）：确保排到非置顶窗口最前。
+            // 词板（uid != 0）不做这个，它的层级由悬停线程专门管理。
+            WM_ACTIVATE if uid == 0 => {
+                if (wparam.0 & 0xFFFF) != 0 {
+                    raise_top(hwnd);
+                }
+            }
             // 整窗都是客户区：没有非客户区，DWM 无处画标题栏/边框
             WM_NCCALCSIZE => return LRESULT(0),
             // 窗口激活/失活时，DefWindowProc 会重画标题栏（激活色/失活色）。

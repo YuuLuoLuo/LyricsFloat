@@ -131,6 +131,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         effects::strip_window_border(&settings_win);
         // 设置窗的标题栏是自绘的，同样不需要系统那份
         effects::strip_caption(&settings_win, true);
+        effects::ensure_settings_style(&settings_win);
         effects::subclass_frameless(&settings_win, false);
     }
 
@@ -360,26 +361,29 @@ pub fn open_settings(app: AppHandle) {
     let Some(win) = app.get_webview_window("settings") else {
         return;
     };
+    let was_fg = effects::is_foreground(&win);
     // 关闭设置时 WebView 被挂起了：先恢复，否则页面不刷新
-    if !effects::is_foreground(&win) {
+    if !was_fg {
         set_webview_suspended(&win, false);
     }
-    // 刻意不动词板的显形状态：设置页开着不等于词板在悬停
-    // 已经在最前（用户就在设置页里）时什么都不用做：再抬一次会把刚拖走的
-    // 焦点抢回来，重播入场动画还会让人以为窗口闪了一下。
-    if effects::is_foreground(&win) {
-        return;
-    }
-    crate::logbuf::info("打开设置");
-    // 最小化 / 被别的窗口压住时也要真的冒出来：show 对"已经可见但不在前台"
-    // 的窗口基本只是刷一下任务栏按钮
+    crate::logbuf::info(if was_fg {
+        "打开设置（已在前台，重新抬到最前）"
+    } else {
+        "打开设置"
+    });
+    // 不再因为 is_foreground 提前 return：这个判断只说明系统认为它是前台，
+    // 窗口仍可能被别的窗口压在后面（此时点击任务栏/窗口也不会把它抬起来）。
+    // 每次都走一遍 bring_to_front，把它排到非置顶窗口最前。
     effects::bring_to_front(&win);
-    // show 会让 tao 重写一次窗口样式，标题栏样式要再摘一次
+    // show 会让 tao 重写一次窗口样式，标题栏与任务栏样式位要再补一次
     // （保留最小化位，否则任务栏点一下没反应）
     effects::strip_caption(&win, true);
+    effects::ensure_settings_style(&win);
     let _ = win.set_focus();
     // 通知设置页：用户把设置打开了（前端据此检查一次本体与插件更新）
-    let _ = win.emit("settings-shown", ());
+    if !was_fg {
+        let _ = win.emit("settings-shown", ());
+    }
 }
 
 /// 最小化到任务栏（前端那个「最小化」按钮走这里，不要用 JS 的 minimize）
