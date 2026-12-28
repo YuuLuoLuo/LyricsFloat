@@ -10,7 +10,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -280,7 +280,7 @@ fn purge_partials(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with(&format!("{PART}.")) {
+            if name.starts_with(&format!("{PART}.")) || name.starts_with("curl_meta_") {
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -319,18 +319,8 @@ struct RemoteMeta {
     ranges: bool,
 }
 
-/// 查 GitHub API 里该 Release 的资产摘要（sha256）与版本号；失败返回 None。
-fn fetch_release_asset(proxy: Option<&str>) -> Option<(String, String)> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let agent = crate::net::agent(Duration::from_secs(6), Duration::from_secs(10), proxy);
-    let resp = agent
-        .get(&url)
-        .set("User-Agent", "lyricsfloat-updater")
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .ok()?;
-    let text = resp.into_string().ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+fn parse_release_asset_json(text: &str) -> Option<(String, String)> {
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
     let tag = normalize_ver(json.get("tag_name").and_then(|v| v.as_str()).unwrap_or(""));
     let assets = json.get("assets").and_then(|v| v.as_array())?;
     for a in assets {
@@ -348,16 +338,21 @@ fn fetch_release_asset(proxy: Option<&str>) -> Option<(String, String)> {
     None
 }
 
-/// API 没给 digest 时，读 Release 附带的 `.sha256` 小文件。
-fn fetch_sha_file(proxy: Option<&str>) -> Option<String> {
-    let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}.sha256");
+/// 查 GitHub API 里该 Release 的资产摘要（sha256）与版本号；失败返回 None。
+fn fetch_release_asset(proxy: Option<&str>) -> Option<(String, String)> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let agent = crate::net::agent(Duration::from_secs(6), Duration::from_secs(10), proxy);
     let resp = agent
         .get(&url)
         .set("User-Agent", "lyricsfloat-updater")
+        .set("Accept", "application/vnd.github+json")
         .call()
         .ok()?;
     let text = resp.into_string().ok()?;
+    parse_release_asset_json(&text)
+}
+
+fn parse_sha_text(text: &str) -> Option<String> {
     let hash: String = text
         .split_whitespace()
         .next()
@@ -369,85 +364,343 @@ fn fetch_sha_file(proxy: Option<&str>) -> Option<String> {
     (hash.len() == 64).then_some(hash)
 }
 
+/// API 没给 digest 时，读 Release 附带的 `.sha256` 小文件。
+fn fetch_sha_file(proxy: Option<&str>) -> Option<String> {
+    let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}.sha256");
+    let agent = crate::net::agent(Duration::from_secs(6), Duration::from_secs(10), proxy);
+    let resp = agent
+        .get(&url)
+        .set("User-Agent", "lyricsfloat-updater")
+        .call()
+        .ok()?;
+    let text = resp.into_string().ok()?;
+    parse_sha_text(&text)
+}
+
+/// 官方下载地址 + 备用镜像（直连 GitHub 不通时走镜像）。
+/// 下载内容仍用 GitHub API 提供的 SHA-256 校验，镜像无法替换成别的文件。
+fn fixed_download_urls() -> Vec<String> {
+    let official = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
+    let mut out = vec![official.clone()];
+    for prefix in ["https://ghproxy.net/"] {
+        out.push(format!("{prefix}{official}"));
+    }
+    out
+}
+
 /// 解析真实下载地址与文件校验信息。按代理候选顺序试，成功即停。
 fn resolve_meta(
     routes: &[Option<String>],
     expected: Option<&str>,
 ) -> Result<(RemoteMeta, Option<String>), String> {
-    let fixed = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
+    let urls = fixed_download_urls();
     let mut last = String::from("连不上 GitHub");
     for proxy in routes {
         if CANCEL.load(Ordering::SeqCst) {
             return Err("已取消".into());
         }
-        let agent = crate::net::agent(Duration::from_secs(8), Duration::from_secs(15), proxy.as_deref());
-        let resp = match agent
-            .get(&fixed)
-            .set("User-Agent", "lyricsfloat-updater")
-            .set("Range", "bytes=0-0")
-            .call()
-        {
-            Ok(r) => r,
-            Err(ureq::Error::Status(404, _)) => return Err("Release 里没有找到 LyricsFloat.exe".into()),
-            Err(ureq::Error::Status(code, _)) => {
-                last = format!("GitHub 返回 {code}");
+        for source in &urls {
+            if CANCEL.load(Ordering::SeqCst) {
+                return Err("已取消".into());
+            }
+            let agent =
+                crate::net::agent(Duration::from_secs(6), Duration::from_secs(8), proxy.as_deref());
+            let resp = match agent
+                .get(source)
+                .set("User-Agent", "lyricsfloat-updater")
+                .set("Range", "bytes=0-0")
+                .call()
+            {
+                Ok(r) => r,
+                Err(ureq::Error::Status(404, _)) => {
+                    last = "Release 里没有找到 LyricsFloat.exe".into();
+                    continue;
+                }
+                Err(ureq::Error::Status(code, _)) => {
+                    last = format!("GitHub 返回 {code}");
+                    continue;
+                }
+                Err(e) => {
+                    last = format!("连不上 GitHub：{e}");
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let ranges = status == 206;
+            let size = if ranges {
+                resp.header("Content-Range")
+                    .and_then(content_range_total)
+                    .or_else(|| resp.header("Content-Length").and_then(|s| s.parse().ok()))
+                    .unwrap_or(0)
+            } else {
+                resp.header("Content-Length")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0)
+            };
+            let etag = resp.header("ETag").unwrap_or("").trim().to_string();
+            let last_modified = resp.header("Last-Modified").unwrap_or("").trim().to_string();
+            let url = resp.get_url().to_string();
+            drop(resp);
+            if size == 0 {
+                last = "没有拿到文件大小".into();
                 continue;
             }
-            Err(e) => {
-                last = format!("连不上 GitHub：{e}");
-                continue;
+            if size > MAX_BYTES {
+                return Err("文件比预期大得多，已放弃下载".into());
             }
-        };
-        let status = resp.status();
-        let ranges = status == 206;
-        let size = if ranges {
-            resp.header("Content-Range")
-                .and_then(content_range_total)
-                .or_else(|| resp.header("Content-Length").and_then(|s| s.parse().ok()))
-                .unwrap_or(0)
+            let mut sha256 = String::new();
+            let mut api_ver = String::new();
+            if ranges {
+                if let Some((v, d)) = fetch_release_asset(proxy.as_deref()) {
+                    api_ver = v;
+                    sha256 = d;
+                }
+                if sha256.is_empty() {
+                    if let Some(d) = fetch_sha_file(proxy.as_deref()) {
+                        sha256 = d;
+                    }
+                }
+            }
+            let version = expected
+                .map(normalize_ver)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(api_ver);
+            if !source.starts_with("https://github.com/") {
+                crate::logbuf::info(&format!(
+                    "更新下载：官方线路不通，改用镜像 {}",
+                    source.split('/').nth(2).unwrap_or("")
+                ));
+            }
+            return Ok((
+                RemoteMeta {
+                    url,
+                    size,
+                    etag,
+                    last_modified,
+                    sha256,
+                    version,
+                    ranges,
+                },
+                proxy.clone(),
+            ));
+        }
+    }
+    Err(last)
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// 系统自带 curl.exe（Windows 10 1803+ / 11）：ureq 的 rustls 在部分网络下直连
+/// GitHub 会卡在 TLS 握手/等待响应，而系统 curl 走 Schannel 往往正常，作为备用下载通道。
+fn curl_exe() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:/Windows"));
+    let p = root.join("System32").join("curl.exe");
+    p.is_file().then_some(p)
+}
+
+fn apply_curl_proxy(cmd: &mut Command, proxy: Option<&str>) {
+    if let Some(p) = proxy {
+        cmd.arg("--proxy").arg(p);
+    } else {
+        cmd.arg("--noproxy").arg("*");
+    }
+}
+
+fn curl_get_text(exe: &Path, url: &str, proxy: Option<&str>, timeout_s: u32) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["-sS", "-L", "--connect-timeout", "6", "--max-time"])
+        .arg(timeout_s.to_string())
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_curl_proxy(&mut cmd, proxy);
+    no_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn curl_fetch_meta_once(
+    exe: &Path,
+    dir: &Path,
+    source: &str,
+    proxy: Option<&str>,
+) -> Result<RemoteMeta, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = format!(
+        "{}_{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let hdr = dir.join(format!("curl_meta_{stamp}.hdr"));
+    let body = dir.join(format!("curl_meta_{stamp}.bin"));
+    let _ = fs::remove_file(&hdr);
+    let _ = fs::remove_file(&body);
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "-sS",
+        "-L",
+        "--connect-timeout",
+        "6",
+        "--max-time",
+        "12",
+        "-r",
+        "0-0",
+        "-D",
+    ])
+    .arg(&hdr)
+    .arg("-o")
+    .arg(&body)
+    .args(["-w", "%{http_code}\n%{url_effective}"])
+    .arg(source)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    apply_curl_proxy(&mut cmd, proxy);
+    no_window(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法启动系统下载通道：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let headers_text = fs::read_to_string(&hdr).unwrap_or_default();
+    let _ = fs::remove_file(&hdr);
+    let _ = fs::remove_file(&body);
+    if !out.status.success() {
+        return Err(if stderr.is_empty() {
+            format!("系统下载通道退出码 {:?}", out.status.code())
         } else {
-            resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0)
-        };
-        let etag = resp.header("ETag").unwrap_or("").trim().to_string();
-        let last_modified = resp.header("Last-Modified").unwrap_or("").trim().to_string();
-        let url = resp.get_url().to_string();
-        drop(resp);
-        if size == 0 {
-            last = "没有拿到文件大小".into();
+            stderr
+        });
+    }
+    let mut lines = stdout.lines();
+    let status: u16 = lines.next().unwrap_or("").trim().parse().unwrap_or(0);
+    let final_url = lines.next().unwrap_or("").trim().to_string();
+    if status == 404 {
+        return Err("Release 里没有找到 LyricsFloat.exe".into());
+    }
+    if status != 200 && status != 206 {
+        return Err(format!("GitHub 返回 {status}"));
+    }
+    let mut etag = String::new();
+    let mut last_modified = String::new();
+    let mut range_total: Option<u64> = None;
+    let mut content_len: Option<u64> = None;
+    for line in headers_text.lines() {
+        if line.starts_with("HTTP/") {
+            etag.clear();
+            last_modified.clear();
+            range_total = None;
+            content_len = None;
             continue;
         }
-        if size > MAX_BYTES {
-            return Err("文件比预期大得多，已放弃下载".into());
-        }
-        let mut sha256 = String::new();
-        let mut api_ver = String::new();
-        if ranges {
-            if let Some((v, d)) = fetch_release_asset(proxy.as_deref()) {
-                api_ver = v;
-                sha256 = d;
+        if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "content-range" => range_total = content_range_total(val),
+                "content-length" => content_len = val.parse::<u64>().ok(),
+                "etag" => etag = val.to_string(),
+                "last-modified" => last_modified = val.to_string(),
+                _ => {}
             }
-            if sha256.is_empty() {
-                if let Some(d) = fetch_sha_file(proxy.as_deref()) {
-                    sha256 = d;
+        }
+    }
+    let ranges = status == 206;
+    let size = range_total.or(content_len).unwrap_or(0);
+    if size == 0 {
+        return Err("没有拿到文件大小".into());
+    }
+    if size > MAX_BYTES {
+        return Err("文件比预期大得多，已放弃下载".into());
+    }
+    if final_url.is_empty() {
+        return Err("没有拿到下载地址".into());
+    }
+    Ok(RemoteMeta {
+        url: final_url,
+        size,
+        etag,
+        last_modified,
+        sha256: String::new(),
+        version: String::new(),
+        ranges,
+    })
+}
+
+/// 用系统 curl 解析下载元信息（与 ureq 版同结构，含镜像回退）。
+fn curl_resolve_meta(
+    exe: &Path,
+    dir: &Path,
+    routes: &[Option<String>],
+    expected: Option<&str>,
+) -> Result<(RemoteMeta, Option<String>), String> {
+    let mut last = String::from("连不上 GitHub");
+    let api_url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let sha_url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}.sha256");
+    let urls = fixed_download_urls();
+    for proxy in routes {
+        if CANCEL.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        for source in &urls {
+            if CANCEL.load(Ordering::SeqCst) {
+                return Err("已取消".into());
+            }
+            match curl_fetch_meta_once(exe, dir, source, proxy.as_deref()) {
+                Ok(mut meta) => {
+                    let mut api_ver = String::new();
+                    if meta.ranges {
+                        if let Some(text) = curl_get_text(exe, &api_url, proxy.as_deref(), 12) {
+                            if let Some((v, d)) = parse_release_asset_json(&text) {
+                                api_ver = v;
+                                meta.sha256 = d;
+                            }
+                        }
+                        if meta.sha256.is_empty() {
+                            if let Some(text) =
+                                curl_get_text(exe, &sha_url, proxy.as_deref(), 10)
+                            {
+                                if let Some(d) = parse_sha_text(&text) {
+                                    meta.sha256 = d;
+                                }
+                            }
+                        }
+                    }
+                    meta.version = expected
+                        .map(normalize_ver)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(api_ver);
+                    if !source.starts_with("https://github.com/") {
+                        crate::logbuf::info(&format!(
+                            "系统下载通道：官方线路不通，改用镜像 {}",
+                            source.split('/').nth(2).unwrap_or("")
+                        ));
+                    }
+                    return Ok((meta, proxy.clone()));
+                }
+                Err(e) => {
+                    last = e;
                 }
             }
         }
-        let version = expected
-            .map(normalize_ver)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(api_ver);
-        return Ok((
-            RemoteMeta {
-                url,
-                size,
-                etag,
-                last_modified,
-                sha256,
-                version,
-                ranges,
-            },
-            proxy.clone(),
-        ));
     }
     Err(last)
 }
@@ -494,37 +747,189 @@ fn download_blocking(
         segments.unwrap_or(1)
     ));
 
-    let (meta, used_route) = resolve_meta(&routes, expected.as_deref())?;
+    let want_segments = segments.unwrap_or(1) as usize;
+    let ureq_result = (|| -> Result<String, String> {
+        let (meta, used_route) = resolve_meta(&routes, expected.as_deref())?;
+        crate::logbuf::info(&format!(
+            "更新下载：文件 {} 字节，Range={}，SHA-256={}，线路={}",
+            meta.size,
+            meta.ranges,
+            if meta.sha256.is_empty() { "无" } else { &meta.sha256 },
+            used_route.as_deref().unwrap_or("直连")
+        ));
+
+        // 拿不到大小或服务器不支持 Range：走单连接旧路径（无法断点续传，但保证能下）
+        if !meta.ranges || meta.size == 0 {
+            let mut ordered = Vec::new();
+            if let Some(r) = &used_route {
+                ordered.push(Some(r.clone()));
+            }
+            for r in &routes {
+                if !ordered.contains(r) {
+                    ordered.push(r.clone());
+                }
+            }
+            return download_legacy_blocking(app, expected.as_deref(), &ordered);
+        }
+
+        let mut retry_routes = vec![used_route.clone()];
+        for r in &routes {
+            if !retry_routes.contains(r) {
+                retry_routes.push(r.clone());
+            }
+        }
+        download_segmented(
+            app,
+            &meta,
+            expected.as_deref(),
+            want_segments,
+            &retry_routes,
+            false,
+        )
+    })();
+
+    match ureq_result {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            // 软件通道失败（典型：rustls 直连 GitHub CDN 卡 TLS 握手）时，
+            // 换系统自带 curl（Schannel）再试一次，进度/分段仍沿用同一套文件与清单。
+            let can_fallback = e.starts_with("网络错误") || e.contains("连不上 GitHub");
+            if !can_fallback {
+                return Err(e);
+            }
+            crate::logbuf::warn(&format!("软件下载通道失败，切换系统下载通道重试：{e}"));
+            match download_with_curl(app, expected.as_deref(), want_segments) {
+                Ok(p) => Ok(p),
+                Err(ce) => {
+                    crate::logbuf::warn(&format!("系统下载通道也失败：{ce}"));
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+fn download_with_curl(
+    app: &AppHandle,
+    expected: Option<&str>,
+    want_segments: usize,
+) -> Result<String, String> {
+    let Some(exe) = curl_exe() else {
+        return Err("系统没有可用的 curl.exe".into());
+    };
+    let dir = update_dir().ok_or_else(|| "没有可写的更新目录".to_string())?;
+    let routes = build_routes();
+    let (meta, used_route) = curl_resolve_meta(&exe, &dir, &routes, expected)?;
     crate::logbuf::info(&format!(
-        "更新下载：文件 {} 字节，Range={}，SHA-256={}，线路={}",
+        "系统下载通道：文件 {} 字节，Range={}，SHA-256={}，线路={}",
         meta.size,
         meta.ranges,
         if meta.sha256.is_empty() { "无" } else { &meta.sha256 },
         used_route.as_deref().unwrap_or("直连")
     ));
-
-    // 拿不到大小或服务器不支持 Range：走单连接旧路径（无法断点续传，但保证能下）
-    if !meta.ranges || meta.size == 0 {
-        let mut ordered = Vec::new();
-        if let Some(r) = &used_route {
-            ordered.push(Some(r.clone()));
-        }
-        for r in &routes {
-            if !ordered.contains(r) {
-                ordered.push(r.clone());
-            }
-        }
-        return download_legacy_blocking(app, expected.as_deref(), &ordered);
-    }
-
-    // 真正的分段/续传路径
     let mut retry_routes = vec![used_route.clone()];
     for r in &routes {
         if !retry_routes.contains(r) {
             retry_routes.push(r.clone());
         }
     }
-    download_segmented(app, &meta, expected.as_deref(), segments.unwrap_or(1) as usize, &retry_routes)
+    if !meta.ranges || meta.size == 0 {
+        return curl_single_download(app, &exe, &meta, expected, &retry_routes);
+    }
+    download_segmented(app, &meta, expected, want_segments, &retry_routes, true)
+}
+
+/// 系统不支持 Range 时的单连接 curl 下载（无法续传）。
+fn curl_single_download(
+    app: &AppHandle,
+    exe: &Path,
+    meta: &RemoteMeta,
+    expected: Option<&str>,
+    routes: &[Option<String>],
+) -> Result<String, String> {
+    let dir = update_dir().ok_or_else(|| "没有可写的更新目录".to_string())?;
+    let part = dir.join(PART);
+    purge_partials(&dir);
+    let started = Instant::now();
+    let mut last = String::from("网络错误：下载失败");
+    for route in routes {
+        if CANCEL.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        let _ = fs::remove_file(&part);
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--connect-timeout",
+            "8",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "20",
+            "-o",
+        ])
+        .arg(&part)
+        .arg(&meta.url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        apply_curl_proxy(&mut cmd, route.as_deref());
+        no_window(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                last = format!("网络错误：无法启动系统下载通道：{e}");
+                continue;
+            }
+        };
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut killed = false;
+        let status = loop {
+            if CANCEL.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                killed = true;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                        last_emit = Instant::now();
+                        let got = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                        let _ = app.emit(
+                            "update-progress",
+                            Progress {
+                                received: got.min(meta.size),
+                                total: meta.size,
+                                percent: ((got.min(meta.size)) * 100 / meta.size.max(1)) as u32,
+                            },
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
+                Err(_) => break None,
+            }
+        };
+        let ok = status.map(|s| s.success()).unwrap_or(false);
+        if killed || CANCEL.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(&part);
+            return Err("已取消".into());
+        }
+        if ok && fs::metadata(&part).map(|m| m.len()).unwrap_or(0) == meta.size {
+            return finalize_download(&dir, &part, meta.size, expected, started);
+        }
+        let _ = fs::remove_file(&part);
+        last = format!(
+            "网络错误：下载中断（退出码 {:?}）",
+            status.and_then(|s| s.code())
+        );
+        crate::logbuf::warn(&format!(
+            "系统下载通道失败（{}）：{last}",
+            route.as_deref().unwrap_or("直连")
+        ));
+    }
+    Err(last)
 }
 
 fn download_segmented(
@@ -533,6 +938,7 @@ fn download_segmented(
     expected: Option<&str>,
     want_segments: usize,
     routes: &[Option<String>],
+    use_curl: bool,
 ) -> Result<String, String> {
     let dir = update_dir().ok_or_else(|| "没有可写的更新目录".to_string())?;
     let total = meta.size;
@@ -635,7 +1041,12 @@ fn download_segmented(
         let routes2 = routes.to_vec();
         let sh = shared.clone();
         handles.push(thread::spawn(move || {
-            if let Err(e) = download_one_segment(i, start, end, &path, &routes2, &sh) {
+            let res = if use_curl {
+                download_one_segment_curl(i, start, end, &path, &routes2, &sh)
+            } else {
+                download_one_segment(i, start, end, &path, &routes2, &sh)
+            };
+            if let Err(e) = res {
                 if let Ok(mut g) = sh.err.lock() {
                     if g.is_none() {
                         *g = Some(e);
@@ -876,6 +1287,158 @@ fn download_one_segment(
                 thread::sleep(Duration::from_millis(400 * attempts as u64));
             }
         }
+    }
+}
+
+fn append_tmp_to_seg(tmp: &Path, seg: &Path, max_extra: u64) -> Result<u64, String> {
+    if !tmp.is_file() {
+        return Ok(0);
+    }
+    let src = File::open(tmp).map_err(|e| format!("读取临时分片失败：{e}"))?;
+    let mut dst = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(seg)
+        .map_err(|e| format!("写入失败：{e}"))?;
+    let mut limited = src.take(max_extra);
+    let n = std::io::copy(&mut limited, &mut dst).map_err(|e| format!("写入失败：{e}"))?;
+    drop(dst);
+    let _ = fs::remove_file(tmp);
+    Ok(n)
+}
+
+/// 用系统 curl 下载单个分片：每次尝试把 curl 输出写到临时文件，
+/// 结束后（无论成功失败）把已到的字节追加进分段文件，下次从新位置继续。
+fn download_one_segment_curl(
+    idx: usize,
+    start: u64,
+    end: u64,
+    path: &Path,
+    routes: &[Option<String>],
+    shared: &Arc<SharedDl>,
+) -> Result<(), String> {
+    let exe = curl_exe().ok_or_else(|| "系统没有可用的 curl.exe".to_string())?;
+    let seg_len = end.saturating_sub(start);
+    if seg_len == 0 {
+        return Ok(());
+    }
+    let mut attempts: u32 = 0;
+    loop {
+        if CANCEL.load(Ordering::SeqCst) || shared.abort.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        let mut len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len > seg_len {
+            if let Ok(f) = OpenOptions::new().write(true).open(path) {
+                let _ = f.set_len(seg_len);
+            }
+            len = seg_len;
+        }
+        if len >= seg_len {
+            return Ok(());
+        }
+        let route = &routes[(attempts as usize) % routes.len()];
+        let req_start = start + len;
+        let req_end = end - 1;
+        let url = shared.url.lock().map(|g| g.clone()).unwrap_or_default();
+        let tmp = path.with_file_name(format!(
+            "{}.curl",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("part")
+        ));
+        let _ = fs::remove_file(&tmp);
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--connect-timeout",
+            "8",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "20",
+            "-r",
+        ])
+        .arg(format!("{req_start}-{req_end}"))
+        .arg("-o")
+        .arg(&tmp)
+        .arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        apply_curl_proxy(&mut cmd, route.as_deref());
+        no_window(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                attempts += 1;
+                crate::logbuf::warn(&format!("启动 curl 分片 {} 失败：{e}", idx + 1));
+                if attempts >= SEG_ATTEMPTS {
+                    return Err(format!("无法启动系统下载通道：{e}"));
+                }
+                thread::sleep(Duration::from_millis(400 * attempts as u64));
+                continue;
+            }
+        };
+        let mut tracked = 0u64;
+        let mut killed = false;
+        let exit_status = loop {
+            if CANCEL.load(Ordering::SeqCst) || shared.abort.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                killed = true;
+                let _ = child.wait();
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    let sz = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                    if sz > tracked {
+                        shared.received.fetch_add(sz - tracked, Ordering::SeqCst);
+                        tracked = sz;
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+                Err(_) => break None,
+            }
+        };
+        let stderr_text = child
+            .stderr
+            .take()
+            .and_then(|mut e| {
+                let mut s = String::new();
+                let _ = e.read_to_string(&mut s);
+                Some(s.trim().to_string())
+            })
+            .unwrap_or_default();
+        let room = seg_len.saturating_sub(len);
+        let appended = append_tmp_to_seg(&tmp, path, room).unwrap_or(0);
+        if appended > tracked {
+            shared.received.fetch_add(appended - tracked, Ordering::SeqCst);
+        }
+        let cur_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0).min(seg_len);
+        if killed || CANCEL.load(Ordering::SeqCst) || shared.abort.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        if exit_status.map(|s| s.success()).unwrap_or(false) && cur_len >= seg_len {
+            return Ok(());
+        }
+        attempts += 1;
+        crate::logbuf::warn(&format!(
+            "系统下载通道分片 {} 第 {} 次失败（{}，已下 {cur_len}/{seg_len}）：退出码 {:?} {}",
+            idx + 1,
+            attempts,
+            route.as_deref().unwrap_or("直连"),
+            exit_status.and_then(|s| s.code()),
+            stderr_text
+        ));
+        if attempts >= SEG_ATTEMPTS {
+            return Err(format!(
+                "系统下载通道中断（退出码 {:?}）",
+                exit_status.and_then(|s| s.code())
+            ));
+        }
+        thread::sleep(Duration::from_millis(400 * attempts as u64));
     }
 }
 
@@ -1306,6 +1869,10 @@ pub fn cleanup() {
                 if name == STAGED || name == STAGED_META || name == MANIFEST {
                     continue;
                 }
+                if name.starts_with("curl_meta_") {
+                    let _ = fs::remove_file(&p);
+                    continue;
+                }
                 if let Some(rest) = name.strip_prefix(&format!("{PART}.")) {
                     let keep = keep_partial
                         && rest
@@ -1368,6 +1935,8 @@ mod tests {
             assert_eq!(covered, total);
         }
     }
+
+
 
 
 
