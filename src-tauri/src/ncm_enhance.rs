@@ -1739,7 +1739,7 @@ static RELEASE: Mutex<Option<ReleaseCache>> = Mutex::new(None);
 const RELEASE_OK_TTL: Duration = Duration::from_secs(30 * 60);
 const RELEASE_FAIL_TTL: Duration = Duration::from_secs(5 * 60);
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push_str(&format!("{b:02x}"));
@@ -1748,7 +1748,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// SHA-256（FIPS 180-4）：校验下载下来的插件包
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,

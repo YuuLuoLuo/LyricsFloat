@@ -7,23 +7,30 @@
 //! 为什么不用 .bat：中文路径 + 代码页 + 控制台闪窗 + 杀软对"批处理替换 exe"更敏感。
 //! 新 exe 本来就是同目录下的另一个文件，它可以覆盖旧文件；旧进程退出后不会有占用。
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::about::{ver_cmp, APP_VERSION, REPO};
 
 /// Release 里那个固定名字的附件（README 的直链也在用它）
 const ASSET: &str = "LyricsFloat.exe";
-/// 下载慢到这样就直接放弃，别让用户干等
+/// 单连接旧路径（服务器不支持 Range 时）下载慢到这样就直接放弃
 const MAX_WAIT: Duration = Duration::from_secs(180);
+/// 分段下载时多久没有任何新字节算网络错误
+const STALL_WAIT: Duration = Duration::from_secs(24);
+/// 单个分片最多尝试次数（会轮换代理/直连线路）
+const SEG_ATTEMPTS: u32 = 4;
+/// 分段最小长度：文件很小就不硬拆成很多段
+const MIN_SEG_BYTES: u64 = 128 * 1024;
 /// 太小的文件肯定不是我们的程序
 const MIN_BYTES: u64 = 1024 * 1024;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -39,6 +46,10 @@ const STAGED: &str = "LyricsFloat.exe";
 const EXE_NAME: &str = "LyricsFloat.exe";
 /// 安装包的版本号：放进文件名会被用户改坏，单独存一份
 const STAGED_META: &str = "LyricsFloat.json";
+/// 断点续传清单（记录版本、文件校验器与分段布局）
+const MANIFEST: &str = "LyricsFloat.dl.json";
+/// 合并后的半成品（分段下载完成后先合并到这里，校验通过才改名）
+const PART: &str = "LyricsFloat.exe.part";
 
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct StagedMeta {
@@ -79,14 +90,20 @@ fn read_staged_meta(dir: &Path) -> Option<StagedMeta> {
 /// 对不上说明下到的是旧版（Release 换了、缓存/CDN 落后），直接删掉重来，
 /// 免得用户点重启装了个旧包。
 #[tauri::command]
-pub async fn update_download(app: AppHandle, expected: Option<String>) -> Result<String, String> {
+pub async fn update_download(
+    app: AppHandle,
+    expected: Option<String>,
+    segments: Option<u32>,
+) -> Result<String, String> {
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err("正在下载中".into());
     }
     CANCEL.store(false, Ordering::SeqCst);
-    let res = tauri::async_runtime::spawn_blocking(move || download_blocking(&app, expected))
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        download_blocking(&app, expected, segments)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     BUSY.store(false, Ordering::SeqCst);
     match &res {
         Ok(p) => {
@@ -99,7 +116,8 @@ pub async fn update_download(app: AppHandle, expected: Option<String>) -> Result
     res
 }
 
-/// 取消下载。传输中的那一次会在下一个数据块处退出。
+/// 取消下载：传输中的分片会在下一个数据块处退出，并删除已下载的分段与清单。
+/// （主动取消才删除；网络错误/关掉软件都保留进度，下次可续传。）
 #[tauri::command]
 pub fn update_cancel() {
     CANCEL.store(true, Ordering::SeqCst);
@@ -141,6 +159,7 @@ pub fn update_discard() {
     if let Some(dir) = update_dir() {
         let _ = fs::remove_file(dir.join(STAGED));
         let _ = fs::remove_file(dir.join(STAGED_META));
+        purge_partials(&dir);
     }
 }
 
@@ -222,29 +241,656 @@ pub fn update_apply(app: AppHandle) -> Result<(), String> {
 
 // ---------------------------------------------------------------- 下载
 
-fn download_blocking(app: &AppHandle, expected: Option<String>) -> Result<String, String> {
-    // 先按系统代理，再直连（或反过来 —— 反正两条都试一遍）。
-    // 浏览器能下、客户端下不动，十有八九是代理没接上；接上了却又遇上
-    // "代理反而更慢"的网络，直连这条兜底就能救回来。
-    let mut order: Vec<Option<String>> = crate::net::proxy_candidates()
-        .into_iter()
-        .map(Some)
-        .collect();
-    order.push(None);
-    crate::logbuf::info(&format!(
-        "更新下载：候选线路 {:?}",
-        order
-            .iter()
-            .map(|o| o.as_deref().unwrap_or("直连"))
-            .collect::<Vec<_>>()
-    ));
+/// 断点续传清单：只记录能判断“还是不是同一个文件”的信息，进度本身在分段文件的长度里。
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct Manifest {
+    version: String,
+    size: u64,
+    etag: String,
+    last_modified: String,
+    sha256: String,
+    segments: usize,
+    seg_size: u64,
+}
 
-    let mut last = String::from("下载失败");
-    for (i, proxy) in order.iter().enumerate() {
+fn manifest_path(dir: &Path) -> PathBuf {
+    dir.join(MANIFEST)
+}
+
+fn seg_path(dir: &Path, i: usize) -> PathBuf {
+    dir.join(format!("{PART}.{i}"))
+}
+
+fn read_manifest(dir: &Path) -> Option<Manifest> {
+    let text = fs::read_to_string(manifest_path(dir)).ok()?;
+    let m: Manifest = serde_json::from_str(&text).ok()?;
+    (m.segments >= 1 && m.segments <= 64 && m.seg_size > 0 && m.size > 0).then_some(m)
+}
+
+fn write_manifest(dir: &Path, m: &Manifest) {
+    if let Ok(text) = serde_json::to_string(m) {
+        let _ = fs::write(manifest_path(dir), text);
+    }
+}
+
+/// 清掉所有下载中间文件（清单、合并半成品、各分段）
+fn purge_partials(dir: &Path) {
+    let _ = fs::remove_file(manifest_path(dir));
+    let _ = fs::remove_file(dir.join(PART));
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&format!("{PART}.")) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+fn normalize_ver(s: &str) -> String {
+    s.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+fn content_range_total(v: &str) -> Option<u64> {
+    v.rsplit('/').next()?.trim().parse::<u64>().ok()
+}
+
+fn build_routes() -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = Vec::new();
+    for p in crate::net::proxy_candidates() {
+        if !out.iter().any(|x| x.as_deref() == Some(p.as_str())) {
+            out.push(Some(p));
+        }
+    }
+    if !out.iter().any(|x| x.is_none()) {
+        out.push(None);
+    }
+    out
+}
+
+#[derive(Clone)]
+struct RemoteMeta {
+    url: String,
+    size: u64,
+    etag: String,
+    last_modified: String,
+    sha256: String,
+    version: String,
+    ranges: bool,
+}
+
+/// 查 GitHub API 里该 Release 的资产摘要（sha256）与版本号；失败返回 None。
+fn fetch_release_asset(proxy: Option<&str>) -> Option<(String, String)> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let agent = crate::net::agent(Duration::from_secs(6), Duration::from_secs(10), proxy);
+    let resp = agent
+        .get(&url)
+        .set("User-Agent", "lyricsfloat-updater")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?;
+    let text = resp.into_string().ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let tag = normalize_ver(json.get("tag_name").and_then(|v| v.as_str()).unwrap_or(""));
+    let assets = json.get("assets").and_then(|v| v.as_array())?;
+    for a in assets {
+        if a.get("name").and_then(|v| v.as_str()) == Some(ASSET) {
+            let digest = a
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .strip_prefix("sha256:")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            return Some((tag, digest));
+        }
+    }
+    None
+}
+
+/// API 没给 digest 时，读 Release 附带的 `.sha256` 小文件。
+fn fetch_sha_file(proxy: Option<&str>) -> Option<String> {
+    let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}.sha256");
+    let agent = crate::net::agent(Duration::from_secs(6), Duration::from_secs(10), proxy);
+    let resp = agent
+        .get(&url)
+        .set("User-Agent", "lyricsfloat-updater")
+        .call()
+        .ok()?;
+    let text = resp.into_string().ok()?;
+    let hash: String = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (hash.len() == 64).then_some(hash)
+}
+
+/// 解析真实下载地址与文件校验信息。按代理候选顺序试，成功即停。
+fn resolve_meta(
+    routes: &[Option<String>],
+    expected: Option<&str>,
+) -> Result<(RemoteMeta, Option<String>), String> {
+    let fixed = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
+    let mut last = String::from("连不上 GitHub");
+    for proxy in routes {
         if CANCEL.load(Ordering::SeqCst) {
             return Err("已取消".into());
         }
-        match download_once(app, proxy.as_deref(), expected.as_deref()) {
+        let agent = crate::net::agent(Duration::from_secs(8), Duration::from_secs(15), proxy.as_deref());
+        let resp = match agent
+            .get(&fixed)
+            .set("User-Agent", "lyricsfloat-updater")
+            .set("Range", "bytes=0-0")
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => return Err("Release 里没有找到 LyricsFloat.exe".into()),
+            Err(ureq::Error::Status(code, _)) => {
+                last = format!("GitHub 返回 {code}");
+                continue;
+            }
+            Err(e) => {
+                last = format!("连不上 GitHub：{e}");
+                continue;
+            }
+        };
+        let status = resp.status();
+        let ranges = status == 206;
+        let size = if ranges {
+            resp.header("Content-Range")
+                .and_then(content_range_total)
+                .or_else(|| resp.header("Content-Length").and_then(|s| s.parse().ok()))
+                .unwrap_or(0)
+        } else {
+            resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0)
+        };
+        let etag = resp.header("ETag").unwrap_or("").trim().to_string();
+        let last_modified = resp.header("Last-Modified").unwrap_or("").trim().to_string();
+        let url = resp.get_url().to_string();
+        drop(resp);
+        if size == 0 {
+            last = "没有拿到文件大小".into();
+            continue;
+        }
+        if size > MAX_BYTES {
+            return Err("文件比预期大得多，已放弃下载".into());
+        }
+        let mut sha256 = String::new();
+        let mut api_ver = String::new();
+        if ranges {
+            if let Some((v, d)) = fetch_release_asset(proxy.as_deref()) {
+                api_ver = v;
+                sha256 = d;
+            }
+            if sha256.is_empty() {
+                if let Some(d) = fetch_sha_file(proxy.as_deref()) {
+                    sha256 = d;
+                }
+            }
+        }
+        let version = expected
+            .map(normalize_ver)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(api_ver);
+        return Ok((
+            RemoteMeta {
+                url,
+                size,
+                etag,
+                last_modified,
+                sha256,
+                version,
+                ranges,
+            },
+            proxy.clone(),
+        ));
+    }
+    Err(last)
+}
+
+/// 签名下载地址过期（403/410）时，只重新解析一次最终地址。
+fn refresh_signed_url(routes: &[Option<String>]) -> Option<String> {
+    let fixed = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
+    for proxy in routes {
+        let agent = crate::net::agent(Duration::from_secs(8), Duration::from_secs(12), proxy.as_deref());
+        if let Ok(resp) = agent
+            .get(&fixed)
+            .set("User-Agent", "lyricsfloat-updater")
+            .set("Range", "bytes=0-0")
+            .call()
+        {
+            let url = resp.get_url().to_string();
+            if !url.is_empty() {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+struct SharedDl {
+    abort: AtomicBool,
+    received: AtomicU64,
+    err: Mutex<Option<String>>,
+    url: Mutex<String>,
+}
+
+fn download_blocking(
+    app: &AppHandle,
+    expected: Option<String>,
+    segments: Option<u32>,
+) -> Result<String, String> {
+    let routes = build_routes();
+    crate::logbuf::info(&format!(
+        "更新下载：候选线路 {:?}，分段设置 {}",
+        routes
+            .iter()
+            .map(|o| o.as_deref().unwrap_or("直连"))
+            .collect::<Vec<_>>(),
+        segments.unwrap_or(1)
+    ));
+
+    let (meta, used_route) = resolve_meta(&routes, expected.as_deref())?;
+    crate::logbuf::info(&format!(
+        "更新下载：文件 {} 字节，Range={}，SHA-256={}，线路={}",
+        meta.size,
+        meta.ranges,
+        if meta.sha256.is_empty() { "无" } else { &meta.sha256 },
+        used_route.as_deref().unwrap_or("直连")
+    ));
+
+    // 拿不到大小或服务器不支持 Range：走单连接旧路径（无法断点续传，但保证能下）
+    if !meta.ranges || meta.size == 0 {
+        let mut ordered = Vec::new();
+        if let Some(r) = &used_route {
+            ordered.push(Some(r.clone()));
+        }
+        for r in &routes {
+            if !ordered.contains(r) {
+                ordered.push(r.clone());
+            }
+        }
+        return download_legacy_blocking(app, expected.as_deref(), &ordered);
+    }
+
+    // 真正的分段/续传路径
+    let mut retry_routes = vec![used_route.clone()];
+    for r in &routes {
+        if !retry_routes.contains(r) {
+            retry_routes.push(r.clone());
+        }
+    }
+    download_segmented(app, &meta, expected.as_deref(), segments.unwrap_or(1) as usize, &retry_routes)
+}
+
+fn download_segmented(
+    app: &AppHandle,
+    meta: &RemoteMeta,
+    expected: Option<&str>,
+    want_segments: usize,
+    routes: &[Option<String>],
+) -> Result<String, String> {
+    let dir = update_dir().ok_or_else(|| "没有可写的更新目录".to_string())?;
+    let total = meta.size;
+    let mut n = want_segments.clamp(1, 8);
+    let max_n = (total / MIN_SEG_BYTES).max(1) as usize;
+    if n > max_n {
+        n = max_n;
+    }
+    let seg_size = (total + n as u64 - 1) / n as u64;
+    let started = Instant::now();
+    let cur = Manifest {
+        version: meta.version.clone(),
+        size: total,
+        etag: meta.etag.clone(),
+        last_modified: meta.last_modified.clone(),
+        sha256: meta.sha256.clone(),
+        segments: n,
+        seg_size,
+    };
+
+    // 判断旧清单还能不能用：版本、大小、分段布局与 ETag/Last-Modified 都对得上才续传
+    let mut resumed = false;
+    if let Some(old) = read_manifest(&dir) {
+        let same_ver = if !old.version.is_empty() && !cur.version.is_empty() {
+            ver_cmp(&old.version, &cur.version) == std::cmp::Ordering::Equal
+        } else {
+            old.version == cur.version
+        };
+        let same_layout = old.size == cur.size && old.segments == cur.segments && old.seg_size == cur.seg_size;
+        let same_validator = if !old.etag.is_empty() || !cur.etag.is_empty() {
+            old.etag == cur.etag
+        } else {
+            old.last_modified == cur.last_modified
+        };
+        let same_sha = old.sha256.is_empty() || cur.sha256.is_empty() || old.sha256 == cur.sha256;
+        if same_ver && same_layout && same_validator && same_sha {
+            resumed = true;
+            // 旧版分段数比现在多：清掉多出来的分段
+            for i in n..old.segments {
+                let _ = fs::remove_file(seg_path(&dir, i));
+            }
+        }
+    }
+    if !resumed {
+        purge_partials(&dir);
+    }
+    write_manifest(&dir, &cur);
+
+    // 已有进度（以各分段文件实际长度为准，过大截回去）
+    let mut initial: u64 = 0;
+    for i in 0..n {
+        let start = i as u64 * seg_size;
+        let end = ((i as u64 + 1) * seg_size).min(total);
+        let seg_len = end.saturating_sub(start);
+        let p = seg_path(&dir, i);
+        let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        if len > seg_len {
+            if let Ok(f) = OpenOptions::new().write(true).open(&p) {
+                let _ = f.set_len(seg_len);
+            }
+            initial += seg_len;
+        } else {
+            initial += len;
+        }
+    }
+    if resumed && initial > 0 {
+        crate::logbuf::info(&format!(
+            "更新下载断点续传：已有 {initial}/{total} 字节（{}%）",
+            initial * 100 / total.max(1)
+        ));
+    }
+
+    let emit = |received: u64| {
+        let _ = app.emit(
+            "update-progress",
+            Progress {
+                received,
+                total,
+                percent: ((received.min(total)) * 100 / total.max(1)) as u32,
+            },
+        );
+    };
+    emit(initial);
+
+    let shared = Arc::new(SharedDl {
+        abort: AtomicBool::new(false),
+        received: AtomicU64::new(initial),
+        err: Mutex::new(None),
+        url: Mutex::new(meta.url.clone()),
+    });
+
+    let mut handles = Vec::new();
+    for i in 0..n {
+        let start = i as u64 * seg_size;
+        let end = ((i as u64 + 1) * seg_size).min(total);
+        if start >= end {
+            continue;
+        }
+        let path = seg_path(&dir, i);
+        let routes2 = routes.to_vec();
+        let sh = shared.clone();
+        handles.push(thread::spawn(move || {
+            if let Err(e) = download_one_segment(i, start, end, &path, &routes2, &sh) {
+                if let Ok(mut g) = sh.err.lock() {
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+                sh.abort.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+
+    // 主线程盯进度、取消与卡死；期间每 120ms 推一次进度
+    let mut last_received = initial;
+    let mut last_move = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    loop {
+        if CANCEL.load(Ordering::SeqCst) {
+            shared.abort.store(true, Ordering::SeqCst);
+        }
+        let rec = shared.received.load(Ordering::SeqCst);
+        if rec != last_received {
+            last_received = rec;
+            last_move = Instant::now();
+        }
+        let done_all = handles.iter().all(|h| h.is_finished());
+        if !done_all && last_move.elapsed() > STALL_WAIT {
+            if let Ok(mut g) = shared.err.lock() {
+                if g.is_none() {
+                    *g = Some("网络错误：下载超时".into());
+                }
+            }
+            shared.abort.store(true, Ordering::SeqCst);
+            break;
+        }
+        if last_emit.elapsed() >= Duration::from_millis(120) || done_all {
+            last_emit = Instant::now();
+            emit(rec);
+        }
+        if done_all {
+            break;
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let rec = shared.received.load(Ordering::SeqCst);
+    emit(rec);
+
+    if CANCEL.load(Ordering::SeqCst) {
+        purge_partials(&dir);
+        return Err("已取消".into());
+    }
+    if let Some(e) = shared.err.lock().ok().and_then(|g| g.clone()) {
+        if e == "已取消" {
+            purge_partials(&dir);
+            return Err("已取消".into());
+        }
+        crate::logbuf::warn(&format!("更新下载中断（保留进度 {rec}/{total}）：{e}"));
+        let msg = if e.starts_with("网络错误") {
+            e
+        } else {
+            format!("网络错误：{e}")
+        };
+        return Err(format!("{msg}（已下载 {rec} 字节，可重试继续）"));
+    }
+    if rec < total {
+        return Err(format!(
+            "网络错误：下载未完成（{rec}/{total} 字节），可重试继续"
+        ));
+    }
+
+    // 合并分段并校验
+    let part = dir.join(PART);
+    let mut out = File::create(&part).map_err(|e| format!("写入失败：{e}"))?;
+    for i in 0..n {
+        let start = i as u64 * seg_size;
+        let end = ((i as u64 + 1) * seg_size).min(total);
+        let seg_len = end.saturating_sub(start);
+        let p = seg_path(&dir, i);
+        let mut f = match File::open(&p) {
+            Ok(f) => f,
+            Err(e) => {
+                purge_partials(&dir);
+                return Err(format!("分段文件丢失：{e}"));
+            }
+        };
+        match std::io::copy(&mut f, &mut out) {
+            Ok(copied) if copied == seg_len => {}
+            _ => {
+                drop(out);
+                purge_partials(&dir);
+                return Err("文件不完整，已删除已下载文件，请重新下载".into());
+            }
+        }
+    }
+    drop(out);
+    let merged = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if merged != total {
+        purge_partials(&dir);
+        return Err("文件大小不一致，已删除已下载文件，请重新下载".into());
+    }
+    if !cur.sha256.is_empty() {
+        let bytes = match fs::read(&part) {
+            Ok(b) => b,
+            Err(e) => {
+                purge_partials(&dir);
+                return Err(format!("读取下载文件失败：{e}"));
+            }
+        };
+        let got = crate::ncm_enhance::hex_lower(&crate::ncm_enhance::sha256(&bytes));
+        if !got.eq_ignore_ascii_case(&cur.sha256) {
+            crate::logbuf::warn(&format!(
+                "更新文件校验失败：期望 {}，实际 {}",
+                cur.sha256, got
+            ));
+            purge_partials(&dir);
+            return Err("文件校验失败（SHA-256 不一致），已删除已下载文件，请重新下载".into());
+        }
+        crate::logbuf::info("更新文件 SHA-256 校验通过");
+    }
+
+    finalize_download(&dir, &part, total, expected, started)
+}
+
+fn download_one_segment(
+    idx: usize,
+    start: u64,
+    end: u64,
+    path: &Path,
+    routes: &[Option<String>],
+    shared: &Arc<SharedDl>,
+) -> Result<(), String> {
+    let seg_len = end.saturating_sub(start);
+    if seg_len == 0 {
+        return Ok(());
+    }
+    let mut attempts: u32 = 0;
+    loop {
+        if CANCEL.load(Ordering::SeqCst) || shared.abort.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        let mut len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len > seg_len {
+            if let Ok(f) = OpenOptions::new().write(true).open(path) {
+                let _ = f.set_len(seg_len);
+            }
+            len = seg_len;
+        }
+        if len >= seg_len {
+            return Ok(());
+        }
+        let route = &routes[(attempts as usize) % routes.len()];
+        let agent =
+            crate::net::agent(Duration::from_secs(8), Duration::from_secs(6), route.as_deref());
+        let req_start = start + len;
+        let req_end = end - 1;
+        let url = shared.url.lock().map(|g| g.clone()).unwrap_or_default();
+        let result: Result<(), String> = (|| {
+            let resp = agent
+                .get(&url)
+                .set("User-Agent", "lyricsfloat-updater")
+                .set("Range", &format!("bytes={req_start}-{req_end}"))
+                .call()
+                .map_err(|e| match e {
+                    ureq::Error::Status(code, _) => format!("HTTP {code}"),
+                    other => format!("连不上服务器：{other}"),
+                })?;
+            let status = resp.status();
+            if status != 206 && !(status == 200 && req_start == 0 && len == 0) {
+                return Err(format!("服务器不支持断点续传（HTTP {status}）"));
+            }
+            if let Some(cr) = resp.header("Content-Range") {
+                let want = format!("bytes {req_start}-");
+                if !cr.starts_with(&want) {
+                    return Err(format!("返回的数据范围不对（{cr}）"));
+                }
+            }
+            let mut reader = resp.into_reader();
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("写入失败：{e}"))?;
+            let mut cur = len;
+            let mut buf = vec![0u8; 128 * 1024];
+            loop {
+                if CANCEL.load(Ordering::SeqCst) || shared.abort.load(Ordering::SeqCst) {
+                    return Err("已取消".into());
+                }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("下载中断：{e}"))?;
+                if n == 0 {
+                    break;
+                }
+                if cur + n as u64 > seg_len {
+                    return Err("返回的数据比请求的范围多".into());
+                }
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("写入失败：{e}"))?;
+                cur += n as u64;
+                shared.received.fetch_add(n as u64, Ordering::SeqCst);
+                if cur >= seg_len {
+                    return Ok(());
+                }
+            }
+            if cur >= seg_len {
+                Ok(())
+            } else {
+                Err(format!("连接提前结束（已下 {cur}/{seg_len}）"))
+            }
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if e == "已取消" || CANCEL.load(Ordering::SeqCst) || shared.abort.load(Ordering::SeqCst) {
+                    return Err("已取消".into());
+                }
+                // 签名地址过期：换一个最终地址再试
+                if e.contains("HTTP 403") || e.contains("HTTP 410") {
+                    if let Some(u) = refresh_signed_url(routes) {
+                        if let Ok(mut g) = shared.url.lock() {
+                            *g = u;
+                        }
+                    }
+                }
+                attempts += 1;
+                crate::logbuf::warn(&format!(
+                    "更新分片 {} 第 {} 次失败（{}）：{}",
+                    idx + 1,
+                    attempts,
+                    route.as_deref().unwrap_or("直连"),
+                    e
+                ));
+                if attempts >= SEG_ATTEMPTS {
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis(400 * attempts as u64));
+            }
+        }
+    }
+}
+
+/// 单连接旧路径（服务器不支持 Range 时）。无法续传，出错会删掉半截文件。
+fn download_legacy_blocking(
+    app: &AppHandle,
+    expected: Option<&str>,
+    routes: &[Option<String>],
+) -> Result<String, String> {
+    let mut last = String::from("网络错误：下载失败");
+    for proxy in routes {
+        if CANCEL.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
+        match download_once(app, proxy.as_deref(), expected) {
             Ok(p) => return Ok(p),
             Err(e) => {
                 if e == "已取消" {
@@ -255,8 +901,7 @@ fn download_blocking(app: &AppHandle, expected: Option<String>) -> Result<String
                     proxy.as_deref().unwrap_or("直连")
                 ));
                 last = e;
-                // 还有别的路子就悄悄换，别让用户看到第一条的报错
-                if i + 1 < order.len() {
+                if !routes.is_empty() {
                     let _ = app.emit(
                         "update-progress",
                         Progress {
@@ -278,12 +923,10 @@ fn download_once(
     expected: Option<&str>,
 ) -> Result<String, String> {
     let dir = update_dir().ok_or_else(|| "没有可写的更新目录".to_string())?;
-    let part = dir.join("LyricsFloat.exe.part");
+    let part = dir.join(PART);
     let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
 
-    // 读超时压到 20 秒：卡住的连接要能尽快报错，取消也不必等太久
     let agent = crate::net::agent(Duration::from_secs(10), Duration::from_secs(20), proxy);
-
     let resp = agent
         .get(&url)
         .set("User-Agent", "lyricsfloat-updater")
@@ -291,7 +934,7 @@ fn download_once(
         .map_err(|e| match e {
             ureq::Error::Status(404, _) => "Release 里没有找到 LyricsFloat.exe".to_string(),
             ureq::Error::Status(code, _) => format!("GitHub 返回 {code}"),
-            other => format!("连不上 GitHub：{other}"),
+            other => format!("网络错误：连不上 GitHub：{other}"),
         })?;
 
     let total = resp
@@ -318,14 +961,14 @@ fn download_once(
         if started.elapsed() > MAX_WAIT {
             drop(file);
             let _ = fs::remove_file(&part);
-            return Err("下载超时，请稍后重试".into());
+            return Err("网络错误：下载超时，请稍后重试".into());
         }
         let n = match reader.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
                 drop(file);
                 let _ = fs::remove_file(&part);
-                return Err(format!("下载中断：{e}"));
+                return Err(format!("网络错误：下载中断：{e}"));
             }
         };
         if n == 0 {
@@ -356,47 +999,59 @@ fn download_once(
         }
     }
     drop(file);
+    finalize_download(&dir, &part, got, expected, started)
+}
 
+/// 校验合并/单连接下好的文件，通过就改名成暂存安装包并写入版本号。
+/// 任何校验失败都会删掉已下载文件（分段/清单一起清），避免把坏包留成“已下载”。
+fn finalize_download(
+    dir: &Path,
+    part: &Path,
+    got: u64,
+    expected: Option<&str>,
+    started: Instant,
+) -> Result<String, String> {
+    let fail = |msg: String| -> Result<String, String> {
+        purge_partials(dir);
+        Err(msg)
+    };
     if got < MIN_BYTES {
-        let _ = fs::remove_file(&part);
-        return Err(format!("下载不完整（只有 {got} 字节）"));
+        return fail(format!("下载不完整（只有 {got} 字节）"));
     }
-    if !looks_like_exe(&part) {
-        let _ = fs::remove_file(&part);
-        return Err("下载的内容不是可执行文件".into());
+    if !looks_like_exe(part) {
+        return fail("下载的内容不是可执行文件".into());
     }
 
     // 真正跑一下它，问它自己是哪个版本：这既能确认文件没坏，
     // 也能挡住"Release 里放错了旧文件"这种事故。
-    let ver = probe_version(&part).ok_or_else(|| "下载的程序打不开，请稍后重试".to_string())?;
+    let Some(ver) = probe_version(part) else {
+        return fail("下载的程序打不开，请稍后重试".into());
+    };
     if ver_cmp(&ver, APP_VERSION) != std::cmp::Ordering::Greater {
-        let _ = fs::remove_file(&part);
-        return Err(format!("下载到的版本是 {ver}，不比当前新"));
+        return fail(format!("下载到的版本是 {ver}，不比当前新"));
     }
-    // 和界面上看到的版本对不上 = 下到的是旧包，删掉，让用户重下。
-    // 注意两边写法不同：GitHub 的 tag 带 v 前缀（v26.11_38），
-    // exe 自报的是 26.11_38，必须按版本号比而不是按字符串比。
     if let Some(want) = expected {
         let want = want.trim();
         if !want.is_empty() && ver_cmp(want, &ver) != std::cmp::Ordering::Equal {
-            let _ = fs::remove_file(&part);
-            return Err(format!(
+            return fail(format!(
                 "下载到的版本是 {ver}，与最新版 {want} 不一致，已删除，请重新下载"
             ));
         }
     }
 
-    // 固定叫 LyricsFloat.exe：用户点开更新目录时看到的就是这个程序名
     let final_path = dir.join(STAGED);
     let _ = fs::remove_file(&final_path);
-    fs::rename(&part, &final_path).map_err(|e| format!("保存失败：{e}"))?;
-    // 版本号写进旁挂文件，重启后还能认出这份是哪一版
+    if let Err(e) = fs::rename(part, &final_path) {
+        return fail(format!("保存失败：{e}"));
+    }
     let meta = StagedMeta { version: ver.clone() };
     if let Ok(text) = serde_json::to_string(&meta) {
         let _ = fs::write(dir.join(STAGED_META), text);
     }
+    // 安装包已就位，断点续传的清单与分段可以清掉了
+    purge_partials(dir);
     // 顺手清掉历史遗留的旧安装包
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let p = e.path();
             if p != final_path
@@ -409,8 +1064,7 @@ fn download_once(
         }
     }
     crate::logbuf::info(&format!(
-        "更新下载完成：{ver}（{} 字节，{:.1} 秒）",
-        got,
+        "更新下载完成：{ver}（{got} 字节，{:.1} 秒）",
         started.elapsed().as_secs_f64()
     ));
     Ok(final_path.to_string_lossy().to_string())
@@ -633,12 +1287,34 @@ pub fn cleanup() {
             let _ = fs::remove_file(&staged);
             let _ = fs::remove_file(dir.join(STAGED_META));
         }
-        // 顺带清掉 .part 和历史遗留的带版本号安装包
+        // 续传清单还在、且版本比当前新：保留分段；否则把旧 .part/清单全清掉。
+        // 合并半成品总是清掉（只有验收通过才会成为 STAGED）。
+        let manifest = read_manifest(&dir);
+        let keep_partial = manifest
+            .as_ref()
+            .map(|m| !m.version.is_empty() && ver_cmp(&m.version, APP_VERSION) == std::cmp::Ordering::Greater)
+            .unwrap_or(false);
+        let keep_n = manifest.as_ref().map(|m| m.segments).unwrap_or(0);
+        let _ = fs::remove_file(dir.join(PART));
+        if !keep_partial {
+            let _ = fs::remove_file(manifest_path(&dir));
+        }
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if name == STAGED || name == STAGED_META {
+                if name == STAGED || name == STAGED_META || name == MANIFEST {
+                    continue;
+                }
+                if let Some(rest) = name.strip_prefix(&format!("{PART}.")) {
+                    let keep = keep_partial
+                        && rest
+                            .parse::<usize>()
+                            .map(|i| i < keep_n)
+                            .unwrap_or(false);
+                    if !keep {
+                        let _ = fs::remove_file(p);
+                    }
                     continue;
                 }
                 let stale = p
@@ -663,5 +1339,41 @@ pub fn cleanup() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_range_total_parses() {
+        assert_eq!(content_range_total("bytes 0-0/5723648"), Some(5723648));
+        assert_eq!(content_range_total("bytes 100-199/*"), None);
+        assert_eq!(content_range_total("garbage"), None);
+    }
+
+    #[test]
+    fn segment_layout_covers_all_bytes() {
+        let total = 5_723_648u64;
+        for n in 1usize..=8 {
+            let seg = (total + n as u64 - 1) / n as u64;
+            let mut covered = 0u64;
+            for i in 0..n {
+                let s = i as u64 * seg;
+                let e = ((i as u64 + 1) * seg).min(total);
+                assert!(s <= e);
+                covered += e.saturating_sub(s);
+            }
+            assert_eq!(covered, total);
+        }
+    }
+
+
+
+    #[test]
+    fn normalize_version_strips_v() {
+        assert_eq!(normalize_ver(" v26.12_54 "), "26.12_54");
+        assert_eq!(normalize_ver("26.12_54"), "26.12_54");
     }
 }

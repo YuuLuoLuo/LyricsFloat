@@ -1102,11 +1102,17 @@ export interface UpdateReady {
  * 下载最新版 exe；失败时返回 error（网络问题居多）。
  * `expected` 是界面上显示的最新版本号，下完由 Rust 核对，对不上就删掉重来。
  */
-export async function downloadUpdate(expected?: string): Promise<{ path?: string; error?: string }> {
+export async function downloadUpdate(
+  expected?: string,
+  segments?: number,
+): Promise<{ path?: string; error?: string }> {
   try {
     if (!isTauri) return { error: '浏览器预览里不能更新' }
     const mod = await import('@tauri-apps/api/core')
-    const path = await mod.invoke<string>('update_download', { expected: expected || null })
+    const path = await mod.invoke<string>('update_download', {
+      expected: expected || null,
+      segments: segments ?? null,
+    })
     return { path }
   } catch (err) {
     void logLine('WARN', `更新下载失败：${String(err)}`)

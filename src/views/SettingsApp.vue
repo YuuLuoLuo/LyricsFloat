@@ -1711,6 +1711,26 @@ const {
   max: 30,
 })
 
+function toggleDlSegmented(v: boolean): void {
+  settings.update.segmented = v
+  saveSettings()
+}
+
+/** 软件更新分段数：2~8 */
+const {
+  draft: dlSegDraft,
+  onInput: onDlSegInput,
+  onChange: onDlSegChange,
+} = useNumDraft({
+  get: () => settings.update.segments,
+  set: (v) => {
+    settings.update.segments = v
+    saveSettings()
+  },
+  min: 2,
+  max: 8,
+})
+
 async function doExportLog(): Promise<void> {
   if (!isTauri) {
     say('浏览器预览里没有日志')
@@ -2059,7 +2079,8 @@ async function doDownloadUpdate(): Promise<void> {
   dlError.value = ''
   dlProgress.value = { received: 0, total: 0, percent: 0 }
   const expected = updateState.value.version ?? ''
-  const r = await downloadUpdate(expected)
+  const segs = settings.update.segmented ? settings.update.segments : 1
+  const r = await downloadUpdate(expected, segs)
   if (r.path) {
     dlState.value = 'ready'
     dlVersion.value = expected
@@ -2527,6 +2548,37 @@ onBeforeUnmount(() => {
                   <i></i>
                 </label>
               </div>
+
+              <h3>下载设置</h3>
+              <div class="row">
+                <span class="lbl">分段下载</span>
+                <div class="grow muted">多连接同时下载；关闭后单连接，仍可断点续传</div>
+                <label class="switch">
+                  <input
+                    type="checkbox"
+                    :checked="settings.update.segmented"
+                    @change="toggleDlSegmented(($event.target as HTMLInputElement).checked)"
+                  />
+                  <i></i>
+                </label>
+              </div>
+              <div class="row" :class="{ faded: !settings.update.segmented }">
+                <span class="lbl">分段数</span>
+                <input
+                  class="num"
+                  type="number"
+                  min="2"
+                  max="8"
+                  :value="dlSegDraft"
+                  :disabled="!settings.update.segmented"
+                  @input="onDlSegInput"
+                  @change="onDlSegChange"
+                />
+                <span class="val unit">段</span>
+              </div>
+              <p class="hint">
+                分段数可选 2~8。下载中断或关闭软件后再次下载会从已下载处继续；校验失败时自动删除并重新下载。
+              </p>
 
               <h3>数据与缓存</h3>
               <div class="row">
@@ -5310,6 +5362,10 @@ section > h3:first-child {
   gap: 12px;
   min-height: 30px;
   margin-bottom: 10px;
+}
+
+.row.faded {
+  opacity: 0.45;
 }
 
 /* 行内的小标签（"延迟 3 秒"这种）：不占那一列 78px 的宽度 */

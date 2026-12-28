@@ -443,6 +443,13 @@ export interface AppSettings {
     /** `artist-title` = 歌手 - 歌名；`title-artist` = 歌名 - 歌手 */
     nameFmt: 'artist-title' | 'title-artist'
   }
+  /** 软件更新下载：分段下载与断点续传 */
+  update: {
+    /** 分段下载开关（默认关：单连接；关着也能断点续传） */
+    segmented: boolean
+    /** 分段数 2~8，仅分段下载开启时生效 */
+    segments: number
+  }
   /**
    * 游戏模式（BETA）：前台命中标记过的程序时，临时改掉几项行为。
    * 标记按完整路径存，退出软件后保留，下次启动照样生效。
@@ -643,6 +650,7 @@ export const DEFAULTS: AppSettings = {
     cacheLimit: 200,
   },
   download: { nameFmt: 'artist-title' },
+  update: { segmented: false, segments: 4 },
   game: {
     marked: [],
     autoLock: false,
@@ -825,6 +833,11 @@ function tame(s: AppSettings): AppSettings {
 
   // 下载命名格式只认两种，导入的配置里写了别的一律回默认
   if (s.download.nameFmt !== 'title-artist') s.download.nameFmt = 'artist-title'
+
+  // 更新下载分段：分段数限制在 2~8，非法值回默认 4
+  s.update.segmented = !!s.update.segmented
+  const sg = Math.round(Number(s.update.segments))
+  s.update.segments = Number.isFinite(sg) ? Math.min(8, Math.max(2, sg)) : 4
 
   // 锁定可点的防误触延迟：0~30 秒（0 = 不延迟）
   s.media.clickDelay = s.media.clickDelay !== false

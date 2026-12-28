@@ -93,6 +93,8 @@ jobs:
           fi
           mkdir -p release_stage
           cp src-tauri/target/release/lyricsfloat.exe release_stage/LyricsFloat.exe
+          # 下载校验后备：SHA-256 校验文件（API digest 缺失时客户端会读它）
+          (cd release_stage && sha256sum LyricsFloat.exe | awk '{print $1}') > release_stage/LyricsFloat.exe.sha256
           # 更新日志来自 annotated tag 的 message（CHANGELOG.md 不入库）：推 tag 前把本轮日志写进 tag
           notes=""
           obj=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.type + " " + .object.sha')
@@ -109,12 +111,12 @@ jobs:
               gh release edit "v$ver" --draft=false
             fi
             gh release edit "v$ver" --latest
-            gh release upload "v$ver" release_stage/LyricsFloat.exe --clobber
+            gh release upload "v$ver" release_stage/LyricsFloat.exe release_stage/LyricsFloat.exe.sha256 --clobber
           elif [ -n "$notes" ]; then
-            gh release create "v$ver" release_stage/LyricsFloat.exe \
+            gh release create "v$ver" release_stage/LyricsFloat.exe release_stage/LyricsFloat.exe.sha256 \
               --title "LyricsFloat $ver" --notes "$notes"
           else
-            gh release create "v$ver" release_stage/LyricsFloat.exe \
+            gh release create "v$ver" release_stage/LyricsFloat.exe release_stage/LyricsFloat.exe.sha256 \
               --title "LyricsFloat $ver" --generate-notes
           fi
           echo "已发布 v$ver"
