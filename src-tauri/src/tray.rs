@@ -23,16 +23,69 @@ fn tray_icon() -> Image<'static> {
         .to_owned()
 }
 
-/// 菜单里"歌词面板 / 任务栏歌词"的开关**不在 Rust 里判**：
-/// 设置只有一个真源（前端 store），这里只把点击转成一次 intent 送过去，
-/// 由词板窗口按当前设置取反、落盘、再调后端应用。
+/// 托盘菜单的两个总开关直接由 Rust 落地（词板 WebView 挂起/关闭时也能用）。
+/// 状态同步写回 settings.json，并广播 `toggles-changed` 给活着的窗口；
+/// 没活着的窗口下次挂载时用 `toggles_get` 对齐。
 fn emit_toggle(app: &AppHandle, what: &str) {
-    // 面板和任务栏都关着时词板 WebView 被挂起释放内存了：先恢复再发事件，
-    // 否则它收不到托盘菜单的切换
-    window::resume_board_webview(app);
-    // 只发给词板窗口：它是设置的那一份真源，落盘和应用都在那边做。
-    // 两个窗口都发就会各自取反、各自落盘，来回打架。
-    let _ = app.emit_to("board", "tray-toggle", what.to_string());
+    let board_on = window::BOARD_ON.load(Ordering::Relaxed);
+    let tray_on = window::TRAY_ON.load(Ordering::Relaxed);
+    let (next_board, next_tray) = if what == "board" {
+        let next = !board_on;
+        window::BOARD_ON.store(next, Ordering::Relaxed);
+        if next {
+            let no_track = crate::player::now_playing().is_none();
+            let keep_parked = no_track && window::HIDE_IDLE.load(Ordering::Relaxed);
+            window::set_board_parked(app.clone(), keep_parked);
+        } else {
+            window::set_board_parked(app.clone(), true);
+        }
+        window::refresh_board_suspend(app);
+        (next, tray_on)
+    } else if what == "tray" {
+        let next = !tray_on;
+        window::TRAY_ON.store(next, Ordering::Relaxed);
+        crate::tray_lyrics::apply_enabled_direct(app, next);
+        (board_on, next)
+    } else {
+        return;
+    };
+    persist_toggles(next_board, next_tray);
+    apply_labels(app, next_board, next_tray);
+    let _ = app.emit("toggles-changed", (next_board, next_tray));
+}
+
+fn persist_toggles(board_on: bool, tray_on: bool) {
+    let Some(text) = crate::settings_io::read_settings() else { return };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let Some(obj) = v.as_object_mut() else { return };
+    let board = obj
+        .entry("board")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(b) = board.as_object_mut() {
+        b.insert("on".into(), serde_json::Value::Bool(board_on));
+    }
+    let tray = obj
+        .entry("tray")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(t) = tray.as_object_mut() {
+        t.insert("on".into(), serde_json::Value::Bool(tray_on));
+    }
+    if let Ok(t) = serde_json::to_string(&v) {
+        crate::settings_io::write_settings_text(&t);
+    }
+}
+
+fn apply_labels(app: &AppHandle, board_on: bool, tray_on: bool) {
+    if let Some(state) = app.try_state::<Items>() {
+        let items: &Items = &state;
+        let _ = items
+            .board
+            .set_text(if board_on { "隐藏歌词面板" } else { "显示歌词面板" });
+        let _ = items
+            .tray
+            .set_text(if tray_on { "关闭任务栏歌词" } else { "开启任务栏歌词" });
+    }
+    sync_label(app);
 }
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
@@ -110,14 +163,7 @@ pub fn sync_label(app: &AppHandle) {
 /// 前端把两个总开关的实际状态推过来，菜单文案才不会和界面对不上
 #[tauri::command]
 pub fn tray_menu_state(app: AppHandle, board_on: bool, tray_on: bool) {
-    if let Some(state) = app.try_state::<Items>() {
-        let items: &Items = &state;
-        let _ = items
-            .board
-            .set_text(if board_on { "隐藏歌词面板" } else { "显示歌词面板" });
-        let _ = items
-            .tray
-            .set_text(if tray_on { "关闭任务栏歌词" } else { "开启任务栏歌词" });
-    }
-    sync_label(&app);
+    window::BOARD_ON.store(board_on, Ordering::Relaxed);
+    window::TRAY_ON.store(tray_on, Ordering::Relaxed);
+    apply_labels(&app, board_on, tray_on);
 }

@@ -363,7 +363,7 @@ fn candidate_id(c: &LyricCandidate) -> String {
     format!("{}|{}|{}", c.source_id, c.title, c.artist)
 }
 
-fn fetch_sync(
+pub(crate) fn fetch_sync(
     title: &str,
     artist: &str,
     duration: f64,

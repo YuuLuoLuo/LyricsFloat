@@ -3,7 +3,7 @@ import { onBeforeUnmount, onMounted, watch } from 'vue'
 import Board from './components/Board.vue'
 import { clock } from './core/clock'
 import { runtime, settings, pullSettings, saveSettings, vizData, gameOpt } from './core/store'
-import { initPlayer, reapplyOffset } from './core/player'
+import { initPlayer, reapplyOffset, pushEngineConfig } from './core/player'
 import { initSettingsFile } from './core/persist'
 import {
   isTauri,
@@ -12,7 +12,8 @@ import {
   logLine,
   restorePosition,
   setBoardParked,
-  boardSetSuspend,
+  boardEnabledChanged,
+  boardHideIdleChanged,
   setPlayerPin,
   setPlayerPref,
   setAudioProbe,
@@ -24,13 +25,11 @@ import {
   setAlwaysOnTop,
   vizConfigure,
   trayApply,
-  trayLine,
   trayMenuState,
-  trayCover,
-  trayPlaying,
+  togglesGet,
+  listenTogglesChanged,
 } from './core/bridge'
-import { trayShown, trayKey, trayColor, traySecond, trayTitle, trayArtist } from './core/trayLine'
-import { vizCfg, applyBoardOn, applyTrayOn } from './core/panelSync'
+import { vizCfg, applyBoardOn, applyTrayOn, trayCfgNow } from './core/panelSync'
 import { startFrameDiag } from './core/frameDiag'
 
 /**
@@ -44,6 +43,8 @@ let stopFrameDiag: (() => void) | null = null
 let vizTimer: ReturnType<typeof setTimeout> | null = null
 let trayTimer: ReturnType<typeof setTimeout> | null = null
 let offNative: (() => void) | null = null
+let offToggles: (() => void) | null = null
+let engineTimer: ReturnType<typeof setTimeout> | null = null
 
 /**
  * 把可视化开关下发给 Rust。
@@ -69,115 +70,10 @@ function pushTray(): void {
   if (!isTauri) return
   if (trayTimer) clearTimeout(trayTimer)
   trayTimer = setTimeout(() => {
-    const t = settings.tray
-    void trayApply({
-      // 没歌的时候窗口直接关掉：一个空白的小条没有意义。
-      // 「显示范围预览」开着时保留窗口 —— 那时候用户就是要看这个条有多宽、摆在哪。
-      // 用户把「无播放时关闭」关掉，就按他说的留着（Rust 侧也不会再藏）。
-      enabled: t.on && (t.debug || !t.hideIdle || !!runtime.trackTitle),
-      maxWidth: t.maxWidth,
-      pad: t.padX,
-      minWidth: t.minWidth,
-      autoAvoid: t.autoAvoid,
-      position: t.position,
-      offsetX: t.offsetX,
-      offsetY: 0,
-      debug: t.debug,
-      hideIdle: t.hideIdle,
-      pauseHide: t.pauseHide,
-      pauseDelayMs: t.pauseDelaySec * 1000,
-      // 样式也一起下发：任务栏那条是原生自绘窗口，字体/颜色/对齐都得它自己知道
-      fontFamily: t.fontFamily,
-      fontSize: t.fontSize,
-      fontWeight: t.fontWeight,
-      color: t.color,
-      backdrop: t.backdrop,
-      backdropColor: t.backdropColor,
-      backdropHover: t.backdropHover,
-      backdropOpacity: t.backdropOpacity,
-      align: t.align,
-      scroll: t.scroll,
-      anim: t.anim,
-      animDir: t.animDir,
-      lines: t.lines,
-      cover: t.cover,
-      coverSide: t.coverSide,
-      infoPos: t.infoPos,
-      media: t.media,
-    }).then(() => {
-      // 样式下发表里带的是单色，封面取色时那一步会把颜色重置回单色 ——
-      // 重新推一次"这一句真正要用的颜色"，顺序就有保证了
-      pushTrayLine()
-    })
+    void trayApply(trayCfgNow())
   }, 200)
 }
 
-/**
- * 把「当前这一句」推给任务栏窗口（原生自绘，没有 JS，只能由词板窗口喂）。
- *
- * 换句、改字色、改歌词内容都会变；时钟每帧在走，但只有算出来的文本/颜色
- * 真的不一样才会触发调用，所以这里不需要额外节流。
- */
-function pushTrayLine(): void {
-  if (!isTauri) return
-  void trayLine(
-    trayShown.value,
-    trayKey.value,
-    trayColor.value,
-    traySecond.value,
-    trayTitle.value,
-    trayArtist.value,
-    runtime.playing,
-  )
-}
-
-/**
- * 封面：原生窗口只认 RGBA 像素，这里用 canvas 缩到 48×48 再推过去。
- * 同一张封面只解码一次（`coverPushed` 记着上次那串 data URL）。
- */
-let coverPushed = ''
-async function pushTrayCover(): Promise<void> {
-  if (!isTauri) return
-  const t = settings.tray
-  const src = t.cover ? runtime.trackCover : ''
-  if (!src) {
-    if (coverPushed) {
-      coverPushed = ''
-      await trayCover(0, 0, [])
-    }
-    return
-  }
-  if (src === coverPushed) return
-  const img = new Image()
-  await new Promise<void>((res) => {
-    img.onload = () => res()
-    img.onerror = () => res()
-    img.src = src
-  })
-  if (!img.width || !img.height) return
-  const S = 48
-  const cv = document.createElement('canvas')
-  cv.width = S
-  cv.height = S
-  const ctx = cv.getContext('2d', { willReadFrequently: true })
-  if (!ctx) return
-  // 居中裁成正方形，不然非方形封面会被拉扁
-  const side = Math.min(img.width, img.height)
-  ctx.drawImage(
-    img,
-    (img.width - side) / 2,
-    (img.height - side) / 2,
-    side,
-    side,
-    0,
-    0,
-    S,
-    S,
-  )
-  const data = ctx.getImageData(0, 0, S, S).data
-  coverPushed = src
-  await trayCover(S, S, data)
-}
 let poll: ReturnType<typeof setInterval> | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let parkTimer: ReturnType<typeof setTimeout> | null = null
@@ -350,6 +246,19 @@ onMounted(async () => {
   stopFrameDiag = startFrameDiag()
   // 先把磁盘上的设置接上（首次运行会顺手落一份），再拿尺寸去开窗口
   await initSettingsFile()
+  // 托盘菜单会直接改总开关（词板被挂起时不依赖前端）：启动先用 Rust 权威值对齐一次
+  const tgEarly = await togglesGet()
+  if (tgEarly) {
+    settings.board.on = tgEarly[0]
+    settings.tray.on = tgEarly[1]
+    saveSettings()
+  }
+  // 托盘直接切换事件监听要在可能挂起词板 WebView 之前注册好
+  offToggles = await listenTogglesChanged((b, t) => {
+    settings.board.on = b
+    settings.tray.on = t
+    saveSettings()
+  })
   // 设置摘要进日志：复盘"某个设置下才出问题"时最省事的一条线索
   void logLine(
     'INFO',
@@ -412,6 +321,9 @@ onMounted(async () => {
     }
 
     pushGameMarked()
+    // 任务栏样式/开关先落地，再决定是否挂起词板 WebView（否则只开任务栏时配置会丢）
+    await trayApply(trayCfgNow())
+    await trayMenuState(settings.board.on, settings.tray.on)
     await setPlayerPref(settings.lyric.player)
     await setPlayerPin(settings.lyric.pinPlayer)
     await setAudioProbe(settings.lyric.audioProbe)
@@ -433,10 +345,9 @@ onMounted(async () => {
     } else {
       await showSelf()
     }
-    // 面板与任务栏都关着：词板页面不需要跑，挂起 WebView 释放内存（之后由托盘/设置唤醒）
-    if (isTauri && !settings.board.on && !settings.tray.on) {
-      void boardSetSuspend(true)
-    }
+    // 词板总开关 / 无播放关闭开关同步给 Rust（Rust 统一决定 WebView 挂起）
+    await boardEnabledChanged(settings.board.on)
+    await boardHideIdleChanged(settings.behavior.hideWhenIdle)
     syncPark()
 
     // 跨窗口同步：storage 事件即时，轮询兜住极端情况
@@ -456,21 +367,19 @@ onMounted(async () => {
       { deep: true },
     )
     pushTray()
-    // 任务栏那一行字：换句 / 换色 / 换内容时推一次
-    watch([trayShown, trayKey, trayColor, traySecond, trayTitle, trayArtist], () => pushTrayLine())
-    pushTrayLine()
-    // 封面 + 播放状态（媒体控件那个按钮要画对）
+    // 取词配置（词源/偏移/标题清洗/手动匹配表）变化 → 推给后端歌词引擎
     watch(
-      () => [settings.tray.cover, runtime.trackCover],
-      () => void pushTrayCover(),
-      { immediate: true },
+      () => [settings.lyric.sources, settings.lyric.offsetMs, settings.lyric.titleClean, settings.lyric.picks, settings.lyric.matches],
+      () => {
+        if (engineTimer) clearTimeout(engineTimer)
+        engineTimer = setTimeout(() => pushEngineConfig(), 120)
+      },
+      { deep: true },
     )
     watch(
-      () => runtime.playing,
-      (v) => void trayPlaying(v),
-      { immediate: true },
+      () => settings.behavior.hideWhenIdle,
+      (v) => void boardHideIdleChanged(v),
     )
-
     // 右键菜单里的开关文案跟着设置走
     watch(
       () => [settings.board.on, settings.tray.on],
@@ -497,6 +406,8 @@ onBeforeUnmount(() => {
   if (trayTimer) clearTimeout(trayTimer)
   if (resizeTimer) clearTimeout(resizeTimer)
   if (ncmTimer) clearTimeout(ncmTimer)
+  if (engineTimer) clearTimeout(engineTimer)
+  offToggles?.()
   window.removeEventListener('storage', pullSettings)
   window.removeEventListener('keydown', onKey)
   // 退出时**不要**再 saveSettings()。

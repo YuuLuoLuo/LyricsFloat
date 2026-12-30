@@ -25,13 +25,13 @@ import {
 } from '../core/store'
 import { clock } from '../core/clock'
 import { findLineIndex } from '../core/parser'
-import { initPlayer, reapplyOffset } from '../core/player'
+import { initPlayer, reapplyOffset, pushEngineConfig } from '../core/player'
 import { exportSettingsFile, importSettingsFile, initSettingsFile } from '../core/persist'
 import { ABOUT } from '../core/about'
 import { lyricColors } from '../core/theme'
 import { useNumDraft } from '../core/useNumDraft'
 import { installGlide } from '../core/glide'
-import { applyBoardOn, applyTrayOn } from '../core/panelSync'
+import { applyBoardOn, applyTrayOn, trayCfgNow } from '../core/panelSync'
 import { trayArtist, trayColor, trayText, trayTitle } from '../core/trayLine'
 import type { LyricLine } from '../core/types'
 import type { CustomSourceConfig, GameApp, GameOverrides, LyricSource } from '../core/store'
@@ -103,6 +103,10 @@ import {
   ncmInstallPlugin,
   ncmPickPluginDir,
   ncmPluginLocation,
+  trayApply,
+  boardHideIdleChanged,
+  togglesGet,
+  listenTogglesChanged,
 } from '../core/bridge'
 
 /** 常用字体（只显示系统里确实装了的），其余靠搜索 */
@@ -2243,10 +2247,40 @@ function toggleHide(g: { path: string; hide: boolean }, on: boolean): void {
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 
-// 时间偏移改了要重建本窗口的歌词时间轴，否则预览和词板会差一截
+// 时间偏移改了：通知后端重建歌词文档（预览与词板共用同一份）
 watch(
   () => settings.lyric.offsetMs,
   () => reapplyOffset(),
+)
+
+// 词源 / 标题清洗 / 手动匹配表变化 → 推给后端歌词引擎（词板被挂起时也立即生效）
+let engineCfgTimer: ReturnType<typeof setTimeout> | null = null
+function scheduleEngineConfig(): void {
+  if (engineCfgTimer) clearTimeout(engineCfgTimer)
+  engineCfgTimer = setTimeout(() => pushEngineConfig(), 120)
+}
+watch(
+  () => [settings.lyric.sources, settings.lyric.titleClean, settings.lyric.picks, settings.lyric.matches],
+  scheduleEngineConfig,
+  { deep: true },
+)
+
+// 任务栏样式 / 展示开关变化：设置页直接下发（词板 WebView 可能被挂起/遮挡）
+let trayCfgTimer: ReturnType<typeof setTimeout> | null = null
+watch(
+  () => settings.tray,
+  () => {
+    if (!isTauri) return
+    if (trayCfgTimer) clearTimeout(trayCfgTimer)
+    trayCfgTimer = setTimeout(() => void trayApply(trayCfgNow()), 200)
+  },
+  { deep: true },
+)
+watch(
+  () => settings.behavior.hideWhenIdle,
+  (v) => {
+    if (isTauri) void boardHideIdleChanged(v)
+  },
 )
 
 /**
@@ -2323,6 +2357,7 @@ watch(
 
 let stopPlayer: (() => void) | null = null
 let stopGlide: (() => void) | null = null
+let offToggles: (() => void) | null = null
 let syncTimer: ReturnType<typeof setInterval> | null = null
 let onStorage: (() => void) | null = null
 
@@ -2395,6 +2430,26 @@ onMounted(async () => {
     fonts.value = [...merged].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))
   }
 
+  // 词板可能被挂起：设置页自己把取词配置/任务栏样式/空闲挂起开关同步给 Rust
+  if (isTauri) {
+    pushEngineConfig()
+    void trayApply(trayCfgNow())
+    await boardHideIdleChanged(settings.behavior.hideWhenIdle)
+    const tg = await togglesGet()
+    if (tg) {
+      if (settings.board.on !== tg[0] || settings.tray.on !== tg[1]) {
+        settings.board.on = tg[0]
+        settings.tray.on = tg[1]
+        saveSettings()
+      }
+    }
+    offToggles = await listenTogglesChanged((b, t) => {
+      settings.board.on = b
+      settings.tray.on = t
+      saveSettings()
+    })
+  }
+
   // 挂载完成、首帧马上上屏：让 Rust 收起更新时的等待小窗
   splashDone()
 
@@ -2419,8 +2474,11 @@ onBeforeUnmount(() => {
   if (saveTimer) clearTimeout(saveTimer)
   if (syncTimer) clearInterval(syncTimer)
   if (toastTimer) clearTimeout(toastTimer)
+  if (engineCfgTimer) clearTimeout(engineCfgTimer)
+  if (trayCfgTimer) clearTimeout(trayCfgTimer)
   stopPlayer?.()
   stopGlide?.()
+  offToggles?.()
   offDrop?.()
   if (playerTimer) clearInterval(playerTimer)
   if (onStorage) window.removeEventListener('storage', onStorage)

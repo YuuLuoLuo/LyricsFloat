@@ -147,6 +147,13 @@ pub(crate) fn read_settings() -> Option<String> {
     existing_path().and_then(|p| fs::read_to_string(p).ok())
 }
 
+/// 给 Rust 内部模块（托盘直接切换总开关）写回设置文本
+pub(crate) fn write_settings_text(json: &str) -> bool {
+    migrate_legacy();
+    let Some(path) = settings_path() else { return false };
+    atomic_write(&path, json).is_ok()
+}
+
 /// 写设置。返回实际写入的路径，失败返回空串。
 #[tauri::command]
 pub fn settings_save(json: String) -> String {

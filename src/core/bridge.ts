@@ -6,6 +6,7 @@
  */
 
 import type { AppSettings, CustomSourceConfig, NcmEnhanceSettings } from './store'
+import type { LyricDoc } from './types'
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -584,12 +585,6 @@ export async function setBoardParked(parked: boolean): Promise<void> {
   await call('set_board_parked', { parked })
 }
 
-/** 面板与任务栏都关掉时挂起词板 WebView（释放内存）；重新显示前会由恢复命令唤醒 */
-export async function boardSetSuspend(suspend: boolean): Promise<void> {
-  if (!isTauri) return
-  await call('board_set_suspend', { suspend })
-}
-
 /** 背景常显：锁定或鼠标离开时也保留玻璃背景（不可交互） */
 export async function setGlassAlways(on: boolean): Promise<void> {
   await call('set_glass_always', { on })
@@ -855,39 +850,83 @@ export function trayApply(cfg: {
   coverSide: string
   infoPos: string
   media: boolean
+  showLyric: boolean
+  showTitle: boolean
+  showArtist: boolean
+  noLyric: string
+  transSecond: boolean
+  colorMode: string
 }) {
   return call<TrayPlacement | null>('tray_apply', { cfg })
 }
 
-/**
- * 把「当前这一句」推给原生任务栏窗口。
- *
- * `color` 是 `#aarrggbb`；封面取色和间奏淡化都已经算在里面了。
- * `key` 变了才播换句动画。
- *
- * `title` / `artist` 单独给：歌名和歌手是**固定**的一块，不参与换句动画，
- * 混进 `text` 里就没法分开画（以前是拼成一串的）。
- */
-export function trayLine(
-  text: string,
-  key: number,
-  color: string,
-  second = '',
-  title = '',
-  artist = '',
-  playing = false,
-) {
-  return call<void>('tray_line', { text, key, color, second, title, artist, playing })
+/* ------------------------------------------------------- 后端歌词引擎 */
+
+export interface LyricState {
+  track: { title: string; artist: string; album: string; app: string; duration: number }
+  doc: LyricDoc | null
+  source: string
+  source_id: string
+  notice: string
+  loading: boolean
+  fetching: boolean
+  ncm_active: boolean
+  playing: boolean
+  position: number
+  kind: string
+  cover: { data_url: string; color: string; key: string }
 }
 
-/** 封面：宽高传 0 表示这次没有封面 */
-export function trayCover(width: number, height: number, px: ArrayLike<number>) {
-  return call<void>('tray_cover', { width, height, px: Array.from(px) })
+export function lyricStateGet(): Promise<LyricState | null> {
+  return call<LyricState | null>('lyric_state_get')
 }
 
-/** 播放状态：媒体控件的 ▶ / ⏸ */
-export function trayPlaying(playing: boolean) {
-  return call<void>('tray_playing', { playing })
+export async function listenLyricState(cb: (s: LyricState) => void): Promise<() => void> {
+  if (!isTauri) return () => {}
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    return await listen<LyricState>('lyric-state', (e) => cb(e.payload))
+  } catch {
+    return () => {}
+  }
+}
+
+export async function lyricEngineConfigure(cfg: unknown): Promise<void> {
+  await call<void>('lyric_engine_configure', { cfg })
+}
+
+export async function lyricEngineReload(): Promise<void> {
+  await call<void>('lyric_engine_reload')
+}
+
+/** 面板总开关变化（Rust 据此决定词板 WebView 是否挂起） */
+export async function boardEnabledChanged(on: boolean): Promise<void> {
+  await call<void>('board_enabled_changed', { on })
+}
+
+export async function boardHideIdleChanged(hide: boolean): Promise<void> {
+  await call<void>('board_hide_idle_changed', { hide })
+}
+
+/** 两个总开关的权威状态（托盘直接切换后，前端挂载时同步） */
+export async function togglesGet(): Promise<[boolean, boolean] | null> {
+  return call<[boolean, boolean] | null>('toggles_get')
+}
+
+/** 托盘直接切换两个总开关后 Rust 推的事件 */
+export async function listenTogglesChanged(
+  cb: (boardOn: boolean, trayOn: boolean) => void,
+): Promise<() => void> {
+  if (!isTauri) return () => {}
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    return await listen<[boolean, boolean]>('toggles-changed', (e) => {
+      const p = e.payload
+      if (Array.isArray(p)) cb(!!p[0], !!p[1])
+    })
+  } catch {
+    return () => {}
+  }
 }
 
 /** 换一句歌词时调一次：重新识别任务栏空档并归位 */

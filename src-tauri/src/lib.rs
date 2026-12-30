@@ -1,10 +1,13 @@
 mod about;
 mod autostart;
 mod clean;
+mod cover;
 mod custom_source;
 mod fonts;
 mod game;
 mod logbuf;
+mod lyric_engine;
+mod lyric_parse;
 mod lyrics;
 #[cfg(windows)]
 mod splash;
@@ -115,7 +118,6 @@ pub fn run() {
             window::move_window_logical,
             window::peek_board,
             window::reset_board_position,
-            window::board_set_suspend,
             window::set_board_parked,
             window::set_glass_always,
             window::set_glass_color,
@@ -143,6 +145,12 @@ pub fn run() {
             logbuf::log_line,
             autostart::get_autostart,
             autostart::set_autostart,
+            lyric_engine::lyric_state_get,
+            lyric_engine::lyric_engine_configure,
+            lyric_engine::lyric_engine_reload,
+            window::board_enabled_changed,
+            window::board_hide_idle_changed,
+            window::toggles_get,
             lyrics::fetch_lyric,
             lyrics::lyric_terms,
             lyrics::set_title_clean,
@@ -169,9 +177,6 @@ pub fn run() {
             tray_lyrics::tray_apply,
             tray_lyrics::tray_reposition,
             tray_lyrics::tray_set_enabled,
-            tray_lyrics::tray_cover,
-            tray_lyrics::tray_playing,
-            tray_lyrics::tray_line,
             player::set_player_pin,
             player::set_audio_probe,
             fonts::list_fonts,
@@ -217,6 +222,7 @@ pub fn run() {
             ));
             // 上次崩过就问一句要不要导出；线程里弹窗，别卡启动
             logbuf::prompt_crash_if_any();
+            window::init_from_settings();
             window::setup(app.handle())?;
             // 刚被更新程序拉起来的：直接把设置页摆出来，让用户看见版本号变了
             if just_updated {
@@ -229,6 +235,7 @@ pub fn run() {
             tray::setup(app.handle())?;
             player::spawn(app.handle().clone());
             ncm_enhance::spawn(app.handle().clone());
+            lyric_engine::spawn(app.handle().clone());
             // 上次更新留下的备份/半截文件，启动时清掉
             updater::cleanup();
             // 盯前台窗口，命中用户标记的程序就通知两个窗口

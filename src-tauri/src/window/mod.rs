@@ -15,6 +15,13 @@ pub(crate) static GLASS_COLOR: AtomicU32 = AtomicU32::new(0x9E_1E1A1A);
 /// 「无播放时关闭词板」：词板整个窗口藏起来，连透明的那层都不参与。
 /// 和 LOCKED 的区别是锁定时窗口还在（只是隐形），这个是彻底 hide()。
 pub(crate) static PARKED: AtomicBool = AtomicBool::new(false);
+/// 两个总开关的权威状态（Rust 侧）：托盘直接切换、无播放空闲挂起判定都要用
+pub(crate) static BOARD_ON: AtomicBool = AtomicBool::new(true);
+pub(crate) static TRAY_ON: AtomicBool = AtomicBool::new(true);
+/// 「无播放时关闭词板」：决定无播放且设置窗关闭时是否挂起词板 WebView
+pub(crate) static HIDE_IDLE: AtomicBool = AtomicBool::new(true);
+/// 词板 WebView 当前是否处于挂起状态
+static BOARD_SUSPENDED: AtomicBool = AtomicBool::new(false);
 /// 临时显形的截止时刻（epoch ms）。设置页拖宽高时反复刷新，
 /// 悬停轮询看到还没过期就不收起 —— 调尺寸时能看清面板的边界。
 pub(crate) static PEEK_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -98,6 +105,80 @@ fn store_glass(hex: &str, alpha: f64) -> u32 {
 
 fn board(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("board")
+}
+
+/// 统一判定词板 WebView 是否该挂起：
+/// - 歌词面板总开关关了 → 挂起；
+/// - 无播放空闲（开着「无播放时关闭词板」且词板已停放/隐藏）且设置窗没打开 → 挂起；
+/// - 开始播放 / 打开设置窗 / 托盘或设置重新打开面板时恢复。
+pub(crate) fn refresh_board_suspend(app: &AppHandle) {
+    let Some(win) = board(app) else { return };
+    let settings_visible = app
+        .get_webview_window("settings")
+        .map(|w| w.is_visible().unwrap_or(false))
+        .unwrap_or(false);
+    let has_track = crate::player::now_playing().is_some();
+    let suspend = if !BOARD_ON.load(Ordering::Relaxed) {
+        true
+    } else {
+        !settings_visible
+            && HIDE_IDLE.load(Ordering::Relaxed)
+            && PARKED.load(Ordering::Relaxed)
+            && !has_track
+    };
+    if suspend != BOARD_SUSPENDED.swap(suspend, Ordering::SeqCst) {
+        set_webview_suspended(&win, suspend);
+        crate::logbuf::info(if suspend {
+            "词板 WebView 挂起（释放内存）"
+        } else {
+            "词板 WebView 恢复运行"
+        });
+    }
+}
+
+pub(crate) fn note_track_presence(app: &AppHandle, _has_track: bool) {
+    refresh_board_suspend(app);
+}
+
+/// 从 settings.json 读启动时需要的子集（两个总开关、无播放关闭开关）。
+/// 读不到就用默认值；之后由前端命令/托盘切换覆盖。
+pub(crate) fn init_from_settings() {
+    let Some(text) = crate::settings_io::read_settings() else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    if let Some(b) = v.get("board").and_then(|x| x.get("on")).and_then(|x| x.as_bool()) {
+        BOARD_ON.store(b, Ordering::Relaxed);
+    }
+    if let Some(t) = v.get("tray").and_then(|x| x.get("on")).and_then(|x| x.as_bool()) {
+        TRAY_ON.store(t, Ordering::Relaxed);
+    }
+    if let Some(h) = v
+        .get("behavior")
+        .and_then(|x| x.get("hideWhenIdle"))
+        .and_then(|x| x.as_bool())
+    {
+        HIDE_IDLE.store(h, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+pub fn board_enabled_changed(app: AppHandle, on: bool) {
+    BOARD_ON.store(on, Ordering::Relaxed);
+    refresh_board_suspend(&app);
+}
+
+#[tauri::command]
+pub fn board_hide_idle_changed(app: AppHandle, hide: bool) {
+    HIDE_IDLE.store(hide, Ordering::Relaxed);
+    refresh_board_suspend(&app);
+}
+
+/// 两个总开关的当前权威状态（前端挂载时同步一次）
+#[tauri::command]
+pub fn toggles_get() -> (bool, bool) {
+    (
+        BOARD_ON.load(Ordering::Relaxed),
+        TRAY_ON.load(Ordering::Relaxed),
+    )
 }
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
@@ -384,6 +465,7 @@ pub fn open_settings(app: AppHandle) {
     if !was_fg {
         let _ = win.emit("settings-shown", ());
     }
+    refresh_board_suspend(&app);
 }
 
 /// 最小化到任务栏（前端那个「最小化」按钮走这里，不要用 JS 的 minimize）
@@ -413,6 +495,7 @@ pub fn close_settings(app: AppHandle) {
     if was {
         set_webview_suspended(&win, true);
     }
+    refresh_board_suspend(&app);
 }
 
 #[tauri::command]
@@ -547,23 +630,7 @@ pub fn set_board_parked(app: AppHandle, parked: bool) {
         apply_window_icon(&app, &win);
         crate::logbuf::info("词板恢复显示");
     }
-}
-
-/// 面板与任务栏都关掉时由设置页 / 启动流程调用：挂起词板的 WebView 以释放内存。
-///
-/// 只在「歌词面板和任务栏歌词都关着」时挂起：任务栏歌词的行、封面取色都是由词板页面
-/// 计算并推给原生窗口的，只要任务栏开着，词板页面的 JS 就必须活着。
-/// 恢复走托盘菜单 / 设置页开关（都会先调 `resume_board_webview` 或 `set_board_parked(false)`）。
-#[tauri::command]
-pub fn board_set_suspend(app: AppHandle, suspend: bool) {
-    let Some(win) = board(&app) else { return };
-    set_webview_suspended(&win, suspend);
-}
-
-/// 让词板 WebView 恢复运行（托盘菜单要给它发事件前、任务栏歌词开启时都要先调一下）
-pub(crate) fn resume_board_webview(app: &AppHandle) {
-    let Some(win) = board(app) else { return };
-    set_webview_suspended(&win, false);
+    refresh_board_suspend(&app);
 }
 
 /// 把词板挪回主屏顶部居中 —— 拖到屏幕外面之后唯一的找回手段。

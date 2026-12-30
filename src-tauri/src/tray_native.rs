@@ -2572,6 +2572,7 @@ pub fn clear_cover() {
 }
 
 /// 播放状态变了：媒体控件的 ▶/⏸ 要跟着换
+#[allow(dead_code)]
 pub fn set_media_playing(playing: bool) {
     if MEDIA_PLAYING.swap(playing, Ordering::Relaxed) != playing {
         request_draw();

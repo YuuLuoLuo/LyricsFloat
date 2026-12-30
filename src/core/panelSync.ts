@@ -10,7 +10,7 @@
  * 词板窗口那边的 watcher 保留，两边都调也不会打架（设置是幂等的）。
  */
 import { settings, gameOpt, runtime } from './store'
-import { isTauri, boardSetSuspend, setBoardParked, traySetEnabled, vizConfigure } from './bridge'
+import { isTauri, boardEnabledChanged, setBoardParked, traySetEnabled, vizConfigure } from './bridge'
 
 /** 可视化配置。词板窗口和设置页共用这一份，别再各拼一遍 */
 export function vizCfg(forceOff = false) {
@@ -31,14 +31,54 @@ export async function applyBoardOn(on: boolean): Promise<void> {
   if (!isTauri) return
   await vizConfigure(vizCfg(!on))
   await setBoardParked(!on)
-  // 面板和任务栏都关着 → 挂起词板 WebView 释放内存；否则（任务栏还要词板页面算歌词）保持运行
-  await boardSetSuspend(!on && !settings.tray.on)
+  // 词板 WebView 挂起由 Rust 统一判定（总开关关闭 / 空闲且设置窗关闭），不再看任务栏开关
+  await boardEnabledChanged(on)
 }
 
 /** 任务栏歌词总开关：关掉＝拆掉原生窗口释放内存，开＝重建并摆回去 */
 export async function applyTrayOn(on: boolean): Promise<void> {
   if (!isTauri) return
   await traySetEnabled(on)
-  // 任务栏歌词的行由词板页面推送：开着任务栏时词板 WebView 必须活着；都关了才挂起
-  await boardSetSuspend(!on && !settings.board.on)
+}
+
+/** 任务栏歌词完整配置（样式 + 几何 + 歌词展示开关）；词板与设置页共用 */
+export function trayCfgNow() {
+  const t = settings.tray
+  return {
+    enabled: t.on,
+    maxWidth: t.maxWidth,
+    pad: t.padX,
+    minWidth: t.minWidth,
+    autoAvoid: t.autoAvoid,
+    position: t.position,
+    offsetX: t.offsetX,
+    offsetY: 0,
+    debug: t.debug,
+    hideIdle: t.hideIdle,
+    pauseHide: t.pauseHide,
+    pauseDelayMs: t.pauseDelaySec * 1000,
+    fontFamily: t.fontFamily,
+    fontSize: t.fontSize,
+    fontWeight: t.fontWeight,
+    color: t.color,
+    backdrop: t.backdrop,
+    backdropColor: t.backdropColor,
+    backdropHover: t.backdropHover,
+    backdropOpacity: t.backdropOpacity,
+    align: t.align,
+    scroll: t.scroll,
+    anim: t.anim,
+    animDir: t.animDir,
+    lines: t.lines,
+    cover: t.cover,
+    coverSide: t.coverSide,
+    infoPos: t.infoPos,
+    media: t.media,
+    showLyric: t.showLyric,
+    showTitle: t.showTitle,
+    showArtist: t.showArtist,
+    noLyric: t.noLyric,
+    transSecond: t.transSecond,
+    colorMode: t.colorMode,
+  }
 }

@@ -88,6 +88,19 @@ pub struct TrayCfg {
     /// 底色不透明度 0..1
     #[serde(default = "default_backdrop_opacity")]
     pub backdrop_opacity: f64,
+    // ---- 歌词展示开关（歌词引擎按这些算任务栏文案）----
+    #[serde(default = "default_true")]
+    pub show_lyric: bool,
+    #[serde(default)]
+    pub show_title: bool,
+    #[serde(default)]
+    pub show_artist: bool,
+    #[serde(default = "default_no_lyric")]
+    pub no_lyric: String,
+    #[serde(default)]
+    pub trans_second: bool,
+    #[serde(default = "default_color_mode")]
+    pub color_mode: String,
 }
 
 fn default_anim_dir() -> String {
@@ -116,6 +129,15 @@ fn default_backdrop_color() -> String {
 
 fn default_backdrop_opacity() -> f64 {
     0.88
+}
+fn default_true() -> bool {
+    true
+}
+fn default_no_lyric() -> String {
+    "hide".into()
+}
+fn default_color_mode() -> String {
+    "fixed".into()
 }
 
 impl Default for TrayCfg {
@@ -150,6 +172,12 @@ impl Default for TrayCfg {
             backdrop_color: default_backdrop_color(),
             backdrop_hover: false,
             backdrop_opacity: default_backdrop_opacity(),
+            show_lyric: true,
+            show_title: false,
+            show_artist: false,
+            no_lyric: "hide".into(),
+            trans_second: false,
+            color_mode: "fixed".into(),
         }
     }
 }
@@ -192,6 +220,8 @@ static LAST_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 /// 上一次算位置时看到的任务栏矩形（物理像素 left/top/right/bottom）。
 /// 任务栏被挪位置 / 改缩放 / 换边以后，这个值就变了 —— 守护线程据此立刻重摆。
 static LAST_TB: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+/// 样式下发代数：每次 tray_apply / 切开关 +1，歌词引擎据此重推一次当前句颜色/封面
+static STYLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 任务栏矩形的当前值（读不到返回 None）
 #[cfg(windows)]
@@ -233,6 +263,87 @@ fn cfg() -> TrayCfg {
 
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::Relaxed)
+}
+
+/// 歌词引擎读取任务栏展示/几何配置
+pub(crate) fn engine_tray_cfg() -> TrayCfg {
+    cfg()
+}
+
+pub(crate) fn engine_style_gen() -> u64 {
+    STYLE_GEN.load(Ordering::Relaxed)
+}
+
+/// 歌词引擎直连更新任务栏这一句（替代旧前端 tray_line）
+pub(crate) fn engine_set_line(
+    app: &tauri::AppHandle,
+    text: String,
+    key: u64,
+    color: String,
+    second: String,
+    title: String,
+    artist: String,
+    playing: bool,
+) {
+    if !color.trim().is_empty() && tray_native::alive() {
+        tray_native::set_color(parse_hex_color(&color));
+    }
+    let changed = tray_native::set_line(text, second, title, artist, playing, key);
+    if changed && is_running() && tray_native::alive() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = place(&app).await;
+        });
+    }
+}
+
+/// 歌词引擎直连更新/清除任务栏封面
+pub(crate) fn engine_set_cover(width: u32, height: u32, px: Vec<u8>) {
+    if width == 0 || height == 0 {
+        tray_native::clear_cover();
+        return;
+    }
+    tray_native::set_cover(width, height, px);
+}
+
+/// 有曲目起播时，若任务栏开关开着但窗口还没建，立即补建
+pub(crate) fn engine_wake(app: &tauri::AppHandle) {
+    let c = cfg();
+    if !c.enabled || tray_native::alive() {
+        return;
+    }
+    if crate::player::now_playing().is_none() || screen_blocked() || hold_reason().is_some() {
+        return;
+    }
+    if ensure_window(app).is_ok() {
+        let _ = place_blocking(app);
+    }
+}
+
+/// 直接落地任务栏总开关（托盘菜单用，不依赖前端）。返回新的开关状态。
+pub(crate) fn apply_enabled_direct(app: &tauri::AppHandle, on: bool) -> bool {
+    let mut c = cfg();
+    c.enabled = on;
+    STYLE_GEN.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut g) = CFG.lock() {
+        *g = Some(c.clone());
+    }
+    if !on {
+        RUNNING.store(false, Ordering::Relaxed);
+        HELD.store(false, Ordering::Relaxed);
+        GATED.store(false, Ordering::Relaxed);
+        tray_native::shutdown();
+        return false;
+    }
+    tray_native::set_style(style_of(&c, 1.0));
+    if crate::player::now_playing().is_some() {
+        if ensure_window(app).is_ok() {
+            let _ = place_blocking(app);
+        }
+    } else {
+        start_keeper(app.clone());
+    }
+    true
 }
 
 /// 播放状态门控：没在播放 / 暂停超过延迟 → 藏起来。
@@ -297,14 +408,13 @@ pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<Tr
     // 开着「无播放时关闭」又没有在播：连窗口都不建，省那几 MB
     let idle_skip = !cfg.debug && cfg.hide_idle && crate::player::now_playing().is_none();
     let style = style_of(&cfg, 1.0);
+    crate::window::TRAY_ON.store(on, Ordering::Relaxed);
+    STYLE_GEN.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut g) = CFG.lock() {
         *g = Some(cfg);
     }
-    // 样式**先落地**再判显示：以前这段在 enabled 检查之后，赶上没在播的那一拍
-    // 整份样式就被丢了，之后也不会再推 —— 表现是"设置改了没用，得等换首歌"。
-    if tray_native::alive() {
-        tray_native::set_style(style.clone());
-    }
+    // 样式**先落地**再判显示：窗口不存在也要把样式存进 Frame（后续按需重建时沿用）
+    tray_native::set_style(style.clone());
     if !on || idle_skip {
         RUNNING.store(false, Ordering::Relaxed);
         if idle_skip && on {
@@ -319,6 +429,9 @@ pub async fn tray_apply(app: tauri::AppHandle, cfg: TrayCfg) -> Result<Option<Tr
             tray_native::shutdown();
             return Ok(None);
         }
+        // 开着但当前没在播：先不建窗口（省内存），但守护线程要跑起来，
+        // 等有曲目时（任务栏歌词现在不依赖词板页面了）自己把窗口建出来
+        start_keeper(app.clone());
         return Ok(Some(TrayPlacement {
             x: 0,
             y: 0,
@@ -352,6 +465,8 @@ pub async fn tray_reposition(app: tauri::AppHandle) -> Result<Option<TrayPlaceme
 pub async fn tray_set_enabled(app: tauri::AppHandle, on: bool) -> Result<Option<TrayPlacement>, String> {
     let mut c = cfg();
     c.enabled = on;
+    crate::window::TRAY_ON.store(on, Ordering::Relaxed);
+    STYLE_GEN.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut g) = CFG.lock() {
         *g = Some(c.clone());
     }
@@ -362,67 +477,9 @@ pub async fn tray_set_enabled(app: tauri::AppHandle, on: bool) -> Result<Option<
         tray_native::shutdown();
         return Ok(None);
     }
-    // 任务栏歌词的行是词板页面算好推过来的：开启前先把挂起的词板 WebView 唤醒
-    crate::window::resume_board_webview(&app);
     ensure_window(&app)?;
     tray_native::set_style(style_of(&c, 1.0));
     place(&app).await
-}
-
-/// 前端把「当前这一句」推过来。
-///
-/// 文本由前端算（它已经有时钟、有歌词文档、有封面取色），这里只负责画。
-/// `color` 是这一句最终要用的颜色（`#rrggbb` 或 `#aarrggbb`），
-/// 封面取色 / 间奏淡化都在前端算完再传，Rust 不再二次推断。
-#[tauri::command]
-pub async fn tray_line(
-    app: tauri::AppHandle,
-    text: String,
-    key: u64,
-    color: String,
-    second: Option<String>,
-    title: Option<String>,
-    artist: Option<String>,
-    playing: Option<bool>,
-) {
-    // 窗口还没建好也要先把内容存进 Frame：启动那一拍 `ensure()` 还没跑完，
-    // 直接 return 的话这一句就永远丢了（要等下一句才出现）。
-    if !color.trim().is_empty() && tray_native::alive() {
-        tray_native::set_color(parse_hex_color(&color));
-    }
-    let changed = tray_native::set_line(
-        text,
-        second.unwrap_or_default(),
-        title.unwrap_or_default(),
-        artist.unwrap_or_default(),
-        playing.unwrap_or(false),
-        key,
-    );
-    // 换句顺手重算一次位置：任务栏上的图标是会变的（开新程序、图标重排、
-    // 通知区冒出来），只在"改设置"时算一次的话，避让就会一直按老空档摆 ——
-    // 看着就是"切换句子时自动避让不生效，压在图标上"。
-    if changed && is_running() && tray_native::alive() {
-        let _ = place(&app).await;
-    }
-}
-
-/// 封面：前端已经把图缩到 48×48 左右，这里只收 RGBA 原始像素。
-/// 宽高传 0 表示"这次没有封面，清掉"。
-#[tauri::command]
-pub fn tray_cover(width: u32, height: u32, px: Vec<u8>) {
-    if width == 0 || height == 0 {
-        tray_native::clear_cover();
-        return;
-    }
-    tray_native::set_cover(width, height, px);
-}
-
-/// 播放状态：媒体控件的第三个按钮画 ▶ 还是 ⏸
-#[tauri::command]
-pub fn tray_playing(playing: bool) {
-    // 窗口还没建好也要记下来：以前这里先判 alive() 就返回，首次状态直接丢掉，
-    // 结果播放中显示成暂停（图标和实际状态反着）。状态只是内存里的一个原子量。
-    tray_native::set_media_playing(playing);
 }
 
 /// 没有窗口就按需创建一个 —— 不开这个功能时连窗口都不建，内存占用为零。
@@ -514,10 +571,14 @@ fn start_keeper(app: tauri::AppHandle) {
             std::thread::sleep(std::time::Duration::from_millis(600));
             tick = tick.wrapping_add(1);
             if !tray_native::alive() {
-                // 窗口没了：explorer 重启会把任务栏连同 owned 窗口一起销毁。
-                // 该显示的话就重建一个，owner 挂到新的任务栏上 —— 新任务栏的位置/图标
-                // 全都变了，所以重建完必须重新摆一次，不能沿用老坐标。
-                if is_running() && ensure_window(&app).is_ok() {
+                // 窗口没了：explorer 重启会把任务栏连同 owned 窗口一起销毁；
+                // 或者开着歌词但起播前按需不建窗口。该显示时重建/创建。
+                let want_build = is_running()
+                    || (cfg().enabled
+                        && crate::player::now_playing().is_some()
+                        && !screen_blocked()
+                        && hold_reason().is_none());
+                if want_build && ensure_window(&app).is_ok() {
                     let _ = place_blocking(&app);
                 }
                 continue;
