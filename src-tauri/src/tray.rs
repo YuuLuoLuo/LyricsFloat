@@ -89,9 +89,24 @@ fn apply_labels(app: &AppHandle, board_on: bool, tray_on: bool) {
 }
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
+    // 初始文案按 settings 读出来的真实状态建，否则开着「隐藏歌词面板」重启后菜单还写「隐藏」
+    let board_on = window::BOARD_ON.load(Ordering::Relaxed);
+    let tray_on = window::TRAY_ON.load(Ordering::Relaxed);
     let lock = MenuItem::with_id(app, "toggle_lock", "锁定词板", true, None::<&str>)?;
-    let board = MenuItem::with_id(app, "toggle_board", "隐藏歌词面板", true, None::<&str>)?;
-    let tray = MenuItem::with_id(app, "toggle_tray", "关闭任务栏歌词", true, None::<&str>)?;
+    let board = MenuItem::with_id(
+        app,
+        "toggle_board",
+        if board_on { "隐藏歌词面板" } else { "显示歌词面板" },
+        true,
+        None::<&str>,
+    )?;
+    let tray = MenuItem::with_id(
+        app,
+        "toggle_tray",
+        if tray_on { "关闭任务栏歌词" } else { "开启任务栏歌词" },
+        true,
+        None::<&str>,
+    )?;
     let settings = MenuItem::with_id(app, "settings", "打开设置", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
@@ -137,7 +152,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         .build(app)?;
 
     app.manage(Items { lock, board, tray });
-    sync_label(app);
+    apply_labels(app, board_on, tray_on);
     Ok(())
 }
 

@@ -22,6 +22,12 @@ use crate::lyric_parse::{
 use crate::lyrics::{self, SearchQuery, SourceSpec};
 use crate::player::NowPlaying;
 
+/// 与前端 `LyricStage` 的换行迟滞保持一致：词板换句要过了下一句起点 150ms 才切，
+/// 任务栏也用同一延迟，否则任务栏会看着比词板快半拍。
+const TRAY_LINE_HYST_MS: f64 = 150.0;
+/// 网易云增强原生歌词最长等待：插件迟迟不回结果（请求卡住/被节流）时按失败回落在线源
+const NCM_NATIVE_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct MatchEntry {
     pub title: String,
@@ -190,6 +196,8 @@ struct Eng {
     fail_count: u32,
     retry_at: Option<Instant>,
     ncm_retry_at: Option<Instant>,
+    /// 原生歌词开始等待的时刻：插件一直不回结果时据此超时回落在线源
+    ncm_wait_at: Option<Instant>,
 
     last_pos: f64,
     last_pos_at: Instant,
@@ -294,6 +302,7 @@ impl Eng {
         self.fail_count = 0;
         self.retry_at = None;
         self.ncm_retry_at = None;
+        self.ncm_wait_at = None;
         self.cover = CoverState::default();
         self.cover_pending = false;
         self.cover_tries = 0;
@@ -326,6 +335,7 @@ impl Eng {
         self.fail_count = 0;
         self.retry_at = None;
         self.ncm_retry_at = None;
+        self.ncm_wait_at = None;
         self.cover = CoverState::default();
         self.cover_pending = false;
         self.cover_tries = 0;
@@ -361,6 +371,9 @@ impl Eng {
         self.fetching = true;
         self.retry_at = None;
         self.ncm_retry_at = None;
+        if !fallback_netease {
+            self.ncm_wait_at = None;
+        }
         self.loaded_key = key.clone();
         let _ = now;
         std::thread::spawn(move || {
@@ -493,6 +506,9 @@ impl Eng {
         }
         self.retry_at = None;
         self.ncm_retry_at = None;
+        if !self.ncm_active {
+            self.ncm_wait_at = None;
+        }
         self.publish();
 
         if self.ncm_active {
@@ -518,6 +534,7 @@ impl Eng {
                         self.fetching = false;
                         self.fail_count = 0;
                         self.retry_at = None;
+                        self.ncm_wait_at = None;
                         crate::ncm_enhance::ncm_report_lyric(info.song_id.clone(), "native".into());
                         crate::logbuf::info(&format!(
                             "歌词已装载：{}（网易云增强，{} 行）",
@@ -537,11 +554,22 @@ impl Eng {
                         self.fetching = false;
                         self.fail_count = 0;
                         self.retry_at = None;
+                        self.ncm_wait_at = None;
                         crate::ncm_enhance::ncm_report_lyric(info.song_id.clone(), "pure".into());
                         self.publish();
                         return;
                     }
                     "loading" => {
+                        let started = *self.ncm_wait_at.get_or_insert(now);
+                        if now.duration_since(started) >= NCM_NATIVE_WAIT {
+                            crate::logbuf::warn(&format!(
+                                "原生歌词获取超时（{} 秒），回落网易云在线源：{}",
+                                NCM_NATIVE_WAIT.as_secs(),
+                                np.title
+                            ));
+                            self.spawn_fetch(np, true, now);
+                            return;
+                        }
                         self.notice = "正在获取原生歌词".into();
                         self.loading = false;
                         self.fetching = false;
@@ -705,10 +733,11 @@ impl Eng {
             return;
         }
         let time_ms = self.current_time_sec(now) * 1000.0;
+        // 与词板同一迟滞：词板在下一句起点 +150ms 才换句
         let idx = self
             .doc
             .as_ref()
-            .map(|d| current_index(&d.lines, time_ms))
+            .map(|d| current_index(&d.lines, time_ms - TRAY_LINE_HYST_MS))
             .unwrap_or(-1);
         let idle = self
             .doc
@@ -944,6 +973,7 @@ pub fn spawn(app: AppHandle) {
             fail_count: 0,
             retry_at: None,
             ncm_retry_at: None,
+            ncm_wait_at: None,
             last_pos: 0.0,
             last_pos_at: Instant::now(),
             playing: false,
