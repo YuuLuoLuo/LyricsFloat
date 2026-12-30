@@ -16,8 +16,8 @@ use tauri::{AppHandle, Emitter};
 
 use crate::cover::{self, CoverData};
 use crate::lyric_parse::{
-    apply_offset, current_index, merge_translation, parse_lrc, parse_yrc, synthesize_words,
-    LyricDoc,
+    apply_offset, current_index, merge_translation, parse_lrc, parse_yrc, pin_placeholder_lines,
+    synthesize_words, LyricDoc, PIN_END_MS,
 };
 use crate::lyrics::{self, SearchQuery, SourceSpec};
 use crate::player::NowPlaying;
@@ -25,8 +25,9 @@ use crate::player::NowPlaying;
 /// 与前端 `LyricStage` 的换行迟滞保持一致：词板换句要过了下一句起点 150ms 才切，
 /// 任务栏也用同一延迟，否则任务栏会看着比词板快半拍。
 const TRAY_LINE_HYST_MS: f64 = 150.0;
-/// 网易云增强原生歌词最长等待：插件迟迟不回结果（请求卡住/被节流）时按失败回落在线源
-const NCM_NATIVE_WAIT: Duration = Duration::from_secs(5);
+/// 网易云增强原生歌词最长等待：插件迟迟不回结果（渲染进程跨域失败/请求卡住）时
+/// 由本进程直接按歌曲 ID 取原生歌词，再失败才回落在线搜索
+const NCM_NATIVE_WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct MatchEntry {
@@ -263,7 +264,9 @@ fn build_doc(raw: &RawLyric, offset_ms: f64, ncm_active: bool) -> Option<LyricDo
     }
     doc = synthesize_words(doc);
     let off = if ncm_active { 0.0 } else { offset_ms };
-    Some(apply_offset(doc, off))
+    let mut doc = apply_offset(doc, off);
+    pin_placeholder_lines(&mut doc);
+    Some(doc)
 }
 
 impl Eng {
@@ -469,6 +472,117 @@ impl Eng {
         self.publish();
     }
 
+    /// 网易云增强下插件拿不到原生歌词时的兜底：
+    /// 先用歌单里的网易云歌曲 ID 由本进程直接取原生歌词（不依赖网易云渲染进程的网络），
+    /// 仍取不到再回落网易云在线搜索。
+    fn spawn_ncm_fallback(&mut self, np: &NowPlaying, song_id: String, now: Instant) {
+        let token = self.token;
+        let key = self.track_key.clone();
+        let title = np.title.clone();
+        let artist = np.artist.clone();
+        let duration = np.duration;
+        let tx = self.tx.clone();
+        self.fetching = true;
+        self.retry_at = None;
+        self.ncm_retry_at = None;
+        self.loaded_key = key.clone();
+        let _ = now;
+        std::thread::spawn(move || {
+            let sid = song_id.trim().to_string();
+            if !sid.is_empty() {
+                if let Some(p) = lyrics::fetch_netease_by_id(&sid) {
+                    let raw = RawLyric {
+                        lrc: p.lrc,
+                        trans: p.trans,
+                        yrc: p.yrc,
+                    };
+                    let lines = build_doc(&raw, 0.0, false)
+                        .map(|d| d.lines.len())
+                        .unwrap_or(0);
+                    let doc_empty = lines == 0;
+                    crate::ncm_enhance::ncm_report_lyric(sid.clone(), "native".into());
+                    crate::logbuf::info(&format!(
+                        "歌词已装载：{title}（网易云增强：按歌曲 ID 直取原生歌词，{lines} 行）"
+                    ));
+                    let _ = tx.send(Msg::Fetch {
+                        token,
+                        key,
+                        raw: Some(raw),
+                        source: "网易云增强".into(),
+                        source_id: "ncm".into(),
+                        notice: if doc_empty {
+                            "歌词内容为空".to_string()
+                        } else {
+                            String::new()
+                        },
+                    });
+                    return;
+                }
+            }
+            // 直取也失败：按歌名/歌手回落网易云在线词源
+            let sources = vec![SourceSpec {
+                id: "netease".into(),
+                kind: "builtin".into(),
+                path: String::new(),
+                name: "网易云".into(),
+                custom: None,
+            }];
+            let payload = lyrics::fetch_sync(&title, &artist, duration, &sources, "", None);
+            let (raw, source, source_id, notice) = match payload {
+                Some(p) => {
+                    let raw = RawLyric {
+                        lrc: p.lrc,
+                        trans: p.trans,
+                        yrc: p.yrc,
+                    };
+                    let lines = build_doc(&raw, 0.0, false)
+                        .map(|d| d.lines.len())
+                        .unwrap_or(0);
+                    let doc_empty = lines == 0;
+                    crate::ncm_enhance::ncm_report_lyric(sid.clone(), "fallback_ok".into());
+                    crate::logbuf::info(&format!(
+                        "歌词已装载：{title}（原生失败，已回落网易云在线源，{lines} 行）"
+                    ));
+                    (
+                        Some(raw),
+                        "网易云在线源（回落）".to_string(),
+                        if p.source_id.is_empty() {
+                            "netease".to_string()
+                        } else {
+                            p.source_id
+                        },
+                        if doc_empty {
+                            "歌词内容为空".to_string()
+                        } else {
+                            String::new()
+                        },
+                    )
+                }
+                None => {
+                    let _ = crate::ncm_enhance::ncm_report_lyric(sid.clone(), "fallback_fail".into());
+                    crate::logbuf::warn(&format!(
+                        "歌词为空：{title} - {artist}（网易云增强原生失败，回落网易云在线源也无结果）"
+                    ));
+                    (
+                        None,
+                        String::new(),
+                        String::new(),
+                        format!("没有找到《{title}》的歌词"),
+                    )
+                }
+            };
+            let _ = tx.send(Msg::Fetch {
+                token,
+                key,
+                raw,
+                source,
+                source_id,
+                notice,
+            });
+        });
+        self.publish();
+    }
+
     fn maybe_load(&mut self, np: &NowPlaying, now: Instant, retry_due: bool, force: bool) {
         let key = self.track_key.clone();
         if key.is_empty() {
@@ -545,11 +659,36 @@ impl Eng {
                         return;
                     }
                     "pure" => {
-                        self.raw = None;
-                        self.doc = None;
-                        self.source = "网易云增强".into();
-                        self.source_id = "ncm".into();
-                        self.notice = "纯音乐，无歌词".into();
+                        // 纯音乐歌词里常带「纯音乐，请欣赏」这一行：有内容就照样解析并固定显示它
+                        let has_text =
+                            !info.lrc.trim().is_empty() || !info.yrc.trim().is_empty();
+                        if has_text {
+                            let raw = RawLyric {
+                                lrc: info.lrc,
+                                trans: info.trans,
+                                yrc: info.yrc,
+                            };
+                            self.raw = Some(raw.clone());
+                            self.doc = build_doc(&raw, self.cfg.offset_ms, true);
+                            self.source = "网易云增强".into();
+                            self.source_id = "ncm".into();
+                            self.notice = if self.doc.is_some() {
+                                String::new()
+                            } else {
+                                "纯音乐，无歌词".into()
+                            };
+                            crate::logbuf::info(&format!(
+                                "歌词已装载：{}（网易云增强·纯音乐，{} 行）",
+                                np.title,
+                                self.doc.as_ref().map(|d| d.lines.len()).unwrap_or(0)
+                            ));
+                        } else {
+                            self.raw = None;
+                            self.doc = None;
+                            self.source = "网易云增强".into();
+                            self.source_id = "ncm".into();
+                            self.notice = "纯音乐，无歌词".into();
+                        }
                         self.loading = false;
                         self.fetching = false;
                         self.fail_count = 0;
@@ -563,11 +702,11 @@ impl Eng {
                         let started = *self.ncm_wait_at.get_or_insert(now);
                         if now.duration_since(started) >= NCM_NATIVE_WAIT {
                             crate::logbuf::warn(&format!(
-                                "原生歌词获取超时（{} 秒），回落网易云在线源：{}",
-                                NCM_NATIVE_WAIT.as_secs(),
+                                "原生歌词插件未返回（>{}ms），改由本进程按歌曲 ID 直取：{}",
+                                NCM_NATIVE_WAIT.as_millis(),
                                 np.title
                             ));
-                            self.spawn_fetch(np, true, now);
+                            self.spawn_ncm_fallback(np, info.song_id.clone(), now);
                             return;
                         }
                         self.notice = "正在获取原生歌词".into();
@@ -580,7 +719,7 @@ impl Eng {
                         return;
                     }
                     "fail" => {
-                        self.spawn_fetch(np, true, now);
+                        self.spawn_ncm_fallback(np, info.song_id.clone(), now);
                         return;
                     }
                     _ => {}
@@ -739,12 +878,19 @@ impl Eng {
             .as_ref()
             .map(|d| current_index(&d.lines, time_ms - TRAY_LINE_HYST_MS))
             .unwrap_or(-1);
+        // 固定占位行（纯音乐请欣赏）不按「唱了很久」变暗
+        let pinned = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.lines.get(idx.max(0) as usize).map(|l| l.end >= PIN_END_MS * 0.5))
+            .unwrap_or(false);
         let idle = self
             .doc
             .as_ref()
             .and_then(|d| d.lines.get(idx.max(0) as usize).map(|l| time_ms - l.start > 12000.0))
             .unwrap_or(false)
-            && idx >= 0;
+            && idx >= 0
+            && !pinned;
         let line_text = if idx >= 0 {
             self.doc
                 .as_ref()

@@ -462,6 +462,49 @@ pub fn apply_offset(mut doc: LyricDoc, offset_ms: f64) -> LyricDoc {
     doc
 }
 
+/// 固定占位行（纯音乐 / 请欣赏）的结束时间：足够大，整首歌都在这一句上
+pub const PIN_END_MS: f64 = 1.0e15;
+
+/// 是否是「纯音乐，请欣赏」这类没有实际歌词内容的占位行。
+pub fn is_placeholder_line(text: &str) -> bool {
+    let t: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !"，,。.、!！?？~～…：:；;（）()【】[]《》\"'“”‘’".contains(*c)
+        })
+        .collect::<String>()
+        .to_lowercase();
+    if t.is_empty() || t.chars().count() > 24 {
+        return false;
+    }
+    let has = |k: &str| t.contains(k);
+    (has("纯音乐") && (has("欣赏") || t.chars().count() <= 12))
+        || (has("请欣赏") && !has("歌手"))
+        || (has("instrumental") && t.chars().count() <= 24)
+        || t == "暂无歌词"
+}
+
+/// 占位行的展示规则：
+/// - 整份歌词只有一行占位行 → 从 0 到曲末都固定显示这一行；
+/// - 多行且最后一行是占位行 → 按时间线走，最后一行播放完后仍固定停在它上面，不再留空。
+pub fn pin_placeholder_lines(doc: &mut LyricDoc) {
+    let n = doc.lines.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if is_placeholder_line(&doc.lines[0].text) {
+            doc.lines[0].start = 0.0;
+            doc.lines[0].end = PIN_END_MS;
+        }
+        return;
+    }
+    if is_placeholder_line(&doc.lines[n - 1].text) {
+        doc.lines[n - 1].end = PIN_END_MS;
+    }
+}
+
 pub fn current_index(lines: &[LyricLine], time_ms: f64) -> isize {
     if lines.is_empty() || time_ms < lines[0].start {
         return -1;
@@ -542,5 +585,31 @@ mod tests {
         assert_eq!(current_index(&doc.lines, 1000.0), -1);
         assert_eq!(current_index(&doc.lines, 1600.0), 0);
         assert_eq!(current_index(&doc.lines, 3500.0), 1);
+    }
+
+    #[test]
+    fn placeholder_single_line_pins_whole_song() {
+        for text in ["纯音乐，请欣赏", "纯音乐 请欣赏", "此歌曲为没有填词的纯音乐，请您欣赏", "Instrumental"] {
+            let mut doc = parse_lrc(&format!("[00:05.00]{text}"), Some(200.0));
+            pin_placeholder_lines(&mut doc);
+            assert_eq!(doc.lines[0].start, 0.0, "{text}");
+            assert_eq!(doc.lines[0].end, PIN_END_MS, "{text}");
+            assert_eq!(current_index(&doc.lines, 0.0), 0);
+            assert_eq!(current_index(&doc.lines, 150_000.0), 0);
+        }
+    }
+
+    #[test]
+    fn placeholder_multi_line_pins_last_line_only() {
+        let mut doc = parse_lrc("[00:01.00]Verse\n[00:10.00]纯音乐，请欣赏", None);
+        pin_placeholder_lines(&mut doc);
+        assert_eq!(doc.lines[0].end, 10_000.0);
+        assert!(doc.lines[0].end < PIN_END_MS);
+        assert_eq!(doc.lines[1].end, PIN_END_MS);
+        // 普通多行歌词（最后一行不是占位行）保持原样
+        let mut normal = parse_lrc("[00:01.00]A\n[00:05.00]B", None);
+        let before = normal.lines[1].end;
+        pin_placeholder_lines(&mut normal);
+        assert_eq!(normal.lines[1].end, before);
     }
 }

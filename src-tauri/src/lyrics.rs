@@ -1193,6 +1193,12 @@ fn netease_candidates(
         .collect()
 }
 
+/// 按网易云歌曲 ID 直接取原生歌词（不经过插件，供网易云增强接管时兜底）。
+pub(crate) fn fetch_netease_by_id(id: &str) -> Option<LyricResult> {
+    let idn: i64 = id.trim().parse().ok()?;
+    netease_lyric(idn, "", "")
+}
+
 fn netease_lyric(id: i64, title: &str, artist: &str) -> Option<LyricResult> {
     let lyric_url = format!(
         "https://music.163.com/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1&yv=-1&ytv=-1&yrv=-1"
