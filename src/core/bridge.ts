@@ -1174,6 +1174,17 @@ export function discardUpdate(): void {
 }
 
 /** 设置页已经画出来了 —— 让 Rust 收起更新时的等待小窗 */
+/** 新年彩蛋状态：是否在跨年窗口内、祝福年份、副标题（空串 = 不显示） */
+export interface SeasonStatus {
+  active: boolean
+  year: number
+  subtitle: string
+}
+
+export async function seasonStatus(): Promise<SeasonStatus | null> {
+  return await call<SeasonStatus>('season_status')
+}
+
 export function splashDone(): void {
   void call('splash_done')
 }

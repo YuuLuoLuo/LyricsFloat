@@ -29,6 +29,7 @@ import { initPlayer, reapplyOffset, pushEngineConfig } from '../core/player'
 import { exportSettingsFile, importSettingsFile, initSettingsFile } from '../core/persist'
 import { ABOUT } from '../core/about'
 import { lyricColors } from '../core/theme'
+import { season, startSeasonPolling } from '../core/season'
 import { useNumDraft } from '../core/useNumDraft'
 import { installGlide } from '../core/glide'
 import { applyBoardOn, applyTrayOn, trayCfgNow } from '../core/panelSync'
@@ -2358,6 +2359,7 @@ watch(
 let stopPlayer: (() => void) | null = null
 let stopGlide: (() => void) | null = null
 let offToggles: (() => void) | null = null
+let stopSeason: (() => void) | null = null
 let syncTimer: ReturnType<typeof setInterval> | null = null
 let onStorage: (() => void) | null = null
 
@@ -2365,6 +2367,8 @@ onMounted(async () => {
   raf = requestAnimationFrame(tick)
   // 页签高亮块滑动（导航 / 分段页签 / 三级文字页签 / 单选 chips）
   stopGlide = installGlide(document.querySelector('.win') ?? document.body)
+  // 新年彩蛋：跨年窗口内切换设置页主题色并显示置顶祝福
+  stopSeason = startSeasonPolling()
   if (isTauri) {
     const v = await getAutostart()
     if (typeof v === 'boolean') autostart.value = v
@@ -2466,6 +2470,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearNcmCd()
+  stopSeason?.()
   if (ncmPoll) clearInterval(ncmPoll)
   offUpdateProgress?.()
   offSettingsShown?.()
@@ -2487,7 +2492,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="win">
+  <div class="win" :class="{ 'season-newyear': season.active }">
     <header class="titlebar" @pointerdown="onTitleDown" @dblclick="minimizeSelf">
       <div class="brand">
         <img src="/icon.svg" alt="" class="logo" />
@@ -2506,6 +2511,12 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </header>
+
+    <!-- 新年彩蛋：跨年窗口内固定在设置页顶部（所有页签可见） -->
+    <div v-if="season.active" class="season-banner">
+      <div class="season-main">LyricsFloat 祝您 {{ season.year }} 新年快乐</div>
+      <div v-if="season.subtitle" class="season-sub">{{ season.subtitle }}</div>
+    </div>
 
     <div class="main">
       <nav class="nav">
@@ -5191,6 +5202,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .win {
+  /* 主题强调色（默认蓝；新年模式下整套换成红金） */
+  --acc-rgb: 127, 212, 255;
+  --acc-bright: #cfeeff;
+  --acc-text: #a6e3ff;
+  --acc-soft: rgba(166, 227, 255, 0.9);
   position: relative;
   /* 从托盘唤出 / 关掉时的出入场。窗口是 hide/show 而不是销毁，
      挂载钩子只跑一次，所以动画由 class 触发 */
@@ -5303,7 +5319,7 @@ onBeforeUnmount(() => {
 .nav button.on {
   /* 高亮底色由 glide 指示块画（见 core/glide.ts），这里只负责文字颜色过渡 */
   background: transparent;
-  color: #a6e3ff;
+  color: var(--acc-text);
 }
 
 .nav > button,
@@ -5493,7 +5509,7 @@ section > h3:first-child {
 }
 
 .txt:focus {
-  border-color: rgba(127, 212, 255, 0.45);
+  border-color: rgba(var(--acc-rgb), 0.45);
 }
 
 .dlbox {
@@ -5542,8 +5558,8 @@ section > h3:first-child {
   height: 22px;
   padding: 0 6px;
   border-radius: 5px;
-  border: 1px solid rgba(127, 212, 255, 0.28);
-  background: rgba(127, 212, 255, 0.1);
+  border: 1px solid rgba(var(--acc-rgb), 0.28);
+  background: rgba(var(--acc-rgb), 0.1);
   color: #bfe9ff;
   font-family: inherit;
   font-size: 11px;
@@ -5551,7 +5567,7 @@ section > h3:first-child {
 }
 
 .dlbtn:hover {
-  background: rgba(127, 212, 255, 0.2);
+  background: rgba(var(--acc-rgb), 0.2);
 }
 
 .dlbtn:disabled {
@@ -5598,7 +5614,7 @@ section > h3:first-child {
   left: 0;
   right: 0;
   height: 2px;
-  background: #7fd4ff;
+  background: rgb(var(--acc-rgb));
   z-index: 2;
 }
 
@@ -5689,7 +5705,7 @@ section > h3:first-child {
 }
 
 .tinyswitch input:checked + i {
-  background: rgba(127, 212, 255, 0.42);
+  background: rgba(var(--acc-rgb), 0.42);
 }
 
 .tinyswitch input:checked + i::after {
@@ -5763,7 +5779,7 @@ section > h3:first-child {
 
 /* 选中（自动选中的、手动点中的都算）：一层底色 + 一条左侧竖线，只画一次 */
 .cand.sel {
-  background: rgba(127, 212, 255, 0.1);
+  background: rgba(var(--acc-rgb), 0.1);
   color: rgba(255, 255, 255, 0.9);
 }
 
@@ -5774,7 +5790,7 @@ section > h3:first-child {
   top: 0;
   bottom: 0;
   width: 2px;
-  background: #7fd4ff;
+  background: rgb(var(--acc-rgb));
 }
 
 .cand:first-child {
@@ -5789,7 +5805,7 @@ section > h3:first-child {
 }
 
 .cand.cur .csrc {
-  color: #7fd4ff;
+  color: rgb(var(--acc-rgb));
 }
 
 .cname,
@@ -5895,12 +5911,12 @@ section > h3:first-child {
   /* 选中底色/描边由 glide 指示块画，这里只保留文字颜色 */
   border-color: transparent;
   background: transparent;
-  color: #cfeeff;
+  color: var(--acc-bright);
 }
 
 .chip.on:hover {
   background: transparent;
-  color: #cfeeff;
+  color: var(--acc-bright);
 }
 
 /* 三级页签（歌词来源的「播放与歌词 / 词源管理」、歌词下载的「当前播放 / 手动搜索」）：
@@ -5930,7 +5946,7 @@ section > h3:first-child {
 
 .lv3 .chip.on {
   background: transparent;
-  color: #cfeeff;
+  color: var(--acc-bright);
 }
 
 /* 三级页签的下划线由 glide 指示块画（滑到新位置），不再用单个按钮的 ::after */
@@ -5966,9 +5982,9 @@ section > h3:first-child {
 }
 
 .chipbtn.on {
-  border-color: rgba(127, 212, 255, 0.48);
-  background: rgba(127, 212, 255, 0.16);
-  color: #a6e3ff;
+  border-color: rgba(var(--acc-rgb), 0.48);
+  background: rgba(var(--acc-rgb), 0.16);
+  color: var(--acc-text);
 }
 
 /* 手填的秒数：只占一小格，别像滑块那样拉满 */
@@ -5988,7 +6004,7 @@ section > h3:first-child {
 }
 
 .num:focus {
-  border-color: rgba(127, 212, 255, 0.5);
+  border-color: rgba(var(--acc-rgb), 0.5);
 }
 
 .chip-dot {
@@ -6090,7 +6106,7 @@ section > h3:first-child {
 .dlbar i {
   display: block;
   height: 100%;
-  background: rgba(127, 212, 255, 0.8);
+  background: rgba(var(--acc-rgb), 0.8);
   transition: width 160ms linear;
 }
 
@@ -6153,7 +6169,7 @@ section > h3:first-child {
 }
 
 .gcheck input {
-  accent-color: #7fd4ff;
+  accent-color: rgb(var(--acc-rgb));
   cursor: pointer;
 }
 
@@ -6293,7 +6309,7 @@ section > h3:first-child {
   /* 选中底色/描边由 glide 指示块画，这里只保留文字颜色 */
   background: transparent;
   border-color: transparent;
-  color: #a6e3ff;
+  color: var(--acc-text);
 }
 
 /* 五个选项的分段控件（音频可视化「歌词隐藏时」）：字稍微收一点，避免「跟随进度条」折行 */
@@ -6356,7 +6372,7 @@ section > h3:first-child {
 /* 「显示范围预览」打开时垫底色 + 一圈描边，跟真实窗口一个样子 */
 .tbslot.dbg {
   background: rgba(0, 0, 0, 0.55);
-  box-shadow: inset 0 0 0 1px rgba(127, 212, 255, 0.35);
+  box-shadow: inset 0 0 0 1px rgba(var(--acc-rgb), 0.35);
 }
 
 /* 预览里的封面：跟真实窗口一个比例（高度七成八、圆角） */
@@ -6571,17 +6587,17 @@ section > h3:first-child {
 
 .seg.subtabs button.on {
   background: transparent;
-  color: #cfeeff;
+  color: var(--acc-bright);
 }
 
 .seg.subtabs button.on:hover {
   background: transparent;
-  color: #cfeeff;
+  color: var(--acc-bright);
 }
 
 .nav button.on:hover {
   background: transparent;
-  color: #a6e3ff;
+  color: var(--acc-text);
 }
 
 /* 两个短项并排。窄窗口自动退回一列，不至于把控件压成一条缝 */
@@ -6804,7 +6820,7 @@ section > h3:first-child {
 }
 
 .switch input:checked + i {
-  background: rgba(127, 212, 255, 0.62);
+  background: rgba(var(--acc-rgb), 0.62);
 }
 
 .switch input:checked + i::after {
@@ -6861,13 +6877,13 @@ section > h3:first-child {
   font-size: 12px;
   font-family: inherit;
   cursor: pointer;
-  border: 1px solid rgba(127, 212, 255, 0.42);
-  background: rgba(127, 212, 255, 0.16);
-  color: #cfeeff;
+  border: 1px solid rgba(var(--acc-rgb), 0.42);
+  background: rgba(var(--acc-rgb), 0.16);
+  color: var(--acc-bright);
 }
 
 .primary:hover {
-  background: rgba(127, 212, 255, 0.26);
+  background: rgba(var(--acc-rgb), 0.26);
   color: #fff;
 }
 
@@ -6945,11 +6961,11 @@ section > h3:first-child {
   margin: 0 0 10px;
   padding: 7px 10px;
   border-radius: 7px;
-  border: 1px solid rgba(127, 212, 255, 0.28);
-  background: rgba(127, 212, 255, 0.08);
+  border: 1px solid rgba(var(--acc-rgb), 0.28);
+  background: rgba(var(--acc-rgb), 0.08);
   font-size: 12px;
   line-height: 1.6;
-  color: rgba(166, 227, 255, 0.9);
+  color: var(--acc-soft);
 }
 
 .ncm-disabled {
@@ -7009,12 +7025,12 @@ section > h3:first-child {
   background: none;
   font-family: inherit;
   font-size: 11.5px;
-  color: rgba(127, 212, 255, 0.78);
+  color: rgba(var(--acc-rgb), 0.78);
   cursor: pointer;
 }
 
 .linkbtn:hover {
-  color: #cfeeff;
+  color: var(--acc-bright);
   text-decoration: underline;
 }
 
@@ -7107,13 +7123,13 @@ section > h3:first-child {
 }
 
 .upmodal-actions button.primary {
-  border: 1px solid rgba(127, 212, 255, 0.42);
-  background: rgba(127, 212, 255, 0.16);
-  color: #cfeeff;
+  border: 1px solid rgba(var(--acc-rgb), 0.42);
+  background: rgba(var(--acc-rgb), 0.16);
+  color: var(--acc-bright);
 }
 
 .upmodal-actions button.primary:hover:not(:disabled) {
-  background: rgba(127, 212, 255, 0.26);
+  background: rgba(var(--acc-rgb), 0.26);
   color: #fff;
 }
 
@@ -7153,4 +7169,71 @@ section > h3:first-child {
   opacity: 0;
   transform: translateX(-50%) translateY(6px);
 }
+
+/* ============================================================ 新年彩蛋
+   仅设置窗口生效：主题强调色换红，顶部固定显示祝福 */
+.win.season-newyear {
+  --acc-rgb: 255, 98, 92;
+  --acc-bright: #ffd9d2;
+  --acc-text: #ffe2d9;
+  --acc-soft: rgba(255, 192, 178, 0.92);
+  background: linear-gradient(180deg, #1c1114 0%, #151216 55%, #121317 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 120, 105, 0.22);
+}
+
+.win.season-newyear .titlebar {
+  background: linear-gradient(90deg, rgba(255, 86, 80, 0.18), rgba(255, 176, 96, 0.08));
+  box-shadow: inset 0 -1px 0 rgba(255, 120, 105, 0.22);
+}
+
+.win.season-newyear .nav {
+  background: linear-gradient(180deg, rgba(255, 86, 80, 0.07), rgba(255, 255, 255, 0.015));
+  box-shadow: inset -1px 0 0 rgba(255, 120, 105, 0.16);
+}
+
+.win.season-newyear :focus-visible {
+  outline-color: rgba(var(--acc-rgb), 0.75);
+}
+
+.season-banner {
+  flex: none;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 9px 26px 10px;
+  text-align: center;
+  background:
+    radial-gradient(120% 180% at 15% 0%, rgba(255, 196, 120, 0.28), transparent 55%),
+    linear-gradient(100deg, #b3261e 0%, #d63a2c 48%, #a51c1c 100%);
+  box-shadow:
+    inset 0 -1px 0 rgba(255, 210, 150, 0.35),
+    0 6px 18px rgba(120, 20, 15, 0.35);
+  color: #fff7ed;
+}
+
+.season-banner::before {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border: 1px solid rgba(255, 220, 165, 0.38);
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.season-main {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fff8e7;
+  text-shadow: 0 1px 2px rgba(90, 10, 10, 0.45);
+}
+
+.season-sub {
+  font-size: 11.5px;
+  letter-spacing: 0.05em;
+  color: rgba(255, 236, 205, 0.9);
+}
+
 </style>

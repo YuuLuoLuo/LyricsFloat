@@ -20,6 +20,7 @@ mod splash {
 }
 mod ncm_enhance;
 mod net;
+mod season;
 mod player;
 mod settings_io;
 mod startup;
@@ -139,6 +140,7 @@ pub fn run() {
             splash_done,
             about::app_version,
             about::log_build,
+            season::season_status,
             about::open_url,
             about::check_update,
             logbuf::export_log,

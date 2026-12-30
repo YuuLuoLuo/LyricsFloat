@@ -47,8 +47,12 @@ function makeIndicator(line: boolean, radius: string): HTMLElement {
     zIndex: '0',
     opacity: '0',
     borderRadius: line ? '1px' : radius,
-    background: line ? '#7fd4ff' : 'rgba(127, 212, 255, 0.17)',
-    boxShadow: line ? 'none' : 'inset 0 0 0 1px rgba(127, 212, 255, 0.5)',
+    background: line
+      ? 'rgb(var(--acc-rgb, 127, 212, 255))'
+      : 'rgba(var(--acc-rgb, 127, 212, 255), 0.17)',
+    boxShadow: line
+      ? 'none'
+      : 'inset 0 0 0 1px rgba(var(--acc-rgb, 127, 212, 255), 0.5)',
     transition: `transform 240ms ${EASE}, width 240ms ${EASE}, height 240ms ${EASE}, opacity 160ms ease`,
     willChange: 'transform, width, height',
   })
