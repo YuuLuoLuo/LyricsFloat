@@ -2511,13 +2511,6 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </header>
-
-    <!-- 新年彩蛋：跨年窗口内固定在设置页顶部（所有页签可见） -->
-    <div v-if="season.active" class="season-banner">
-      <div class="season-main">LyricsFloat 祝您 {{ season.year }} 新年快乐</div>
-      <div v-if="season.subtitle" class="season-sub">{{ season.subtitle }}</div>
-    </div>
-
     <div class="main">
       <nav class="nav">
         <button
@@ -2590,8 +2583,11 @@ onBeforeUnmount(() => {
             <div :key="tab" class="pgpane" :class="{ 'pg-ready': pgReady }">
             <!-- ---------------------------------------------------- 常规 -->
             <section v-show="tab === 'general'">
-              <!-- 置顶更新通知：本体 / 插件有更新时出现，点「前往」跳到对应页面 -->
-              <div v-if="genAppNewer || genPluginNewer" class="upd-sticky">
+              <!-- 置顶通知：新年彩蛋 / 本体或插件有更新；有新版本时和新年祝福各占一行 -->
+              <div v-if="season.active || genAppNewer || genPluginNewer" class="upd-sticky">
+                <div v-if="season.active" class="ncm-takeover-tip upd-banner season-upd">
+                  <span>LyricsFloat 祝您 {{ season.year }} 新年快乐<template v-if="season.subtitle"> · {{ season.subtitle }}</template></span>
+                </div>
                 <div v-if="genAppNewer" class="ncm-takeover-tip upd-banner">
                   <span>LyricsFloat 有新版本 {{ updateState.version || '' }} 可用</span>
                   <button type="button" class="linkbtn" @click="gotoUpdate('app')">前往</button>
@@ -7195,45 +7191,5 @@ section > h3:first-child {
   outline-color: rgba(var(--acc-rgb), 0.75);
 }
 
-.season-banner {
-  flex: none;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  padding: 9px 26px 10px;
-  text-align: center;
-  background:
-    radial-gradient(120% 180% at 15% 0%, rgba(255, 196, 120, 0.28), transparent 55%),
-    linear-gradient(100deg, #b3261e 0%, #d63a2c 48%, #a51c1c 100%);
-  box-shadow:
-    inset 0 -1px 0 rgba(255, 210, 150, 0.35),
-    0 6px 18px rgba(120, 20, 15, 0.35);
-  color: #fff7ed;
-}
-
-.season-banner::before {
-  content: '';
-  position: absolute;
-  inset: 3px;
-  border: 1px solid rgba(255, 220, 165, 0.38);
-  border-radius: 6px;
-  pointer-events: none;
-}
-
-.season-main {
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: #fff8e7;
-  text-shadow: 0 1px 2px rgba(90, 10, 10, 0.45);
-}
-
-.season-sub {
-  font-size: 11.5px;
-  letter-spacing: 0.05em;
-  color: rgba(255, 236, 205, 0.9);
-}
 
 </style>
