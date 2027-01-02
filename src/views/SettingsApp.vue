@@ -3353,6 +3353,7 @@ onBeforeUnmount(() => {
                   <!-- ------------------------------------------------ 常规（词板自己的） -->
                   <template v-if="lookTab === 'general'">
                     <Collapse :show="settings.board.on">
+                    <div class="set-card">
                     <h3>显示时机</h3>
                     <div class="swrow single">
                       <label class="switch">
@@ -3491,6 +3492,8 @@ onBeforeUnmount(() => {
                       </p>
                     </Collapse>
 
+                    </div>
+                    <div class="set-card">
                     <h3>锁定与置顶</h3>
                     <div class="swrow">
                       <label class="switch">
@@ -3516,6 +3519,8 @@ onBeforeUnmount(() => {
                     </div>
                     <p class="hint">锁定后鼠标穿过词板，不再挡住下面的窗口。</p>
 
+                    </div>
+                    <div class="set-card">
                     <h3>位置</h3>
                     <div class="row">
                       <span class="lbl">词板位置</span>
@@ -3523,11 +3528,13 @@ onBeforeUnmount(() => {
                       <button class="mini" @click="resetPos">移回屏幕中央</button>
                     </div>
                     <p class="hint">拖到屏幕外面找不回来时点这里。</p>
+                    </div>
                     </Collapse>
                   </template>
 
                   <!-- ------------------------------------------------ 文本 -->
                   <template v-else-if="lookTab === 'text'">
+                    <div class="set-card">
                     <h3>显示内容</h3>
                     <div class="swrow three">
                       <label class="switch">
@@ -3554,6 +3561,8 @@ onBeforeUnmount(() => {
                       <p class="hint">没有逐字时间轴时，按这一句的时长平均点亮。</p>
                     </Collapse>
 
+                    </div>
+                    <div class="set-card">
                     <h3>字体与排版</h3>
                     <div class="row">
                       <span class="lbl">字体</span>
@@ -3651,6 +3660,8 @@ onBeforeUnmount(() => {
                       <span class="val"></span>
                     </div>
 
+                    </div>
+                    <div class="set-card">
                     <h3>颜色</h3>
                     <div class="row">
                       <span class="lbl">颜色来源</span>
@@ -3765,6 +3776,8 @@ onBeforeUnmount(() => {
 
                     <!-- 描边宽度放在 .dimmed 外面：封面取色时颜色由算法自动配，
                          但粗细是用户自己的审美选择，不该跟着一起被禁用 -->
+                    </div>
+                    <div class="set-card">
                     <h3>描边与阴影</h3>
                     <div class="row">
                       <span class="lbl">描边</span>
@@ -3815,6 +3828,7 @@ onBeforeUnmount(() => {
                         </label>
                       </transition>
                     </div>
+                    </div>
                   </template>
 
                   <!-- ------------------------------------------------ 布局 -->
@@ -3823,6 +3837,7 @@ onBeforeUnmount(() => {
                       请先关闭「无播放时关闭词板」或开始播放后再调整相关设置
                     </p>
                     <div class="dimmed" :class="{ on: parkMode }">
+                      <div class="set-card">
                       <h3>尺寸</h3>
                       <div class="cols">
                         <div class="row">
@@ -3850,6 +3865,8 @@ onBeforeUnmount(() => {
                         <span class="lbl">可显示</span>
                         <div class="grow muted">当前大约可显示 {{ capacity }} 行歌词</div>
                       </div>
+                      </div>
+                      <div class="set-card">
                       <h3>背景</h3>
                       <div class="row">
                         <span class="lbl">不透明度</span>
@@ -3906,11 +3923,14 @@ onBeforeUnmount(() => {
                         </label>
                         <span class="val"></span>
                       </div>
+                      </div>
                     </div>
                   </template>
 
                   <!-- ------------------------------------------------ 动效 -->
                   <template v-else-if="lookTab === 'motion'">
+                    <div class="set-card">
+                    <h3>歌词动效</h3>
                     <div class="cols">
                       <div class="row">
                         <span class="lbl">当前行放大</span>
@@ -3947,7 +3967,9 @@ onBeforeUnmount(() => {
                         />
                       </div>
                     </Collapse>
+                    </div>
 
+                    <div class="set-card">
                     <div class="swrow single viz-master">
                       <label class="switch">
                         <span>音频可视化</span>
@@ -3957,6 +3979,8 @@ onBeforeUnmount(() => {
                     </div>
                     <Collapse :show="settings.viz.on">
                       <Collapse :show="settings.viz.on">
+                        <div class="set-sub">
+                        <div class="set-sub-title">显示位置</div>
                         <div class="row">
                           <span class="lbl">位置</span>
                           <div class="seg grow four">
@@ -4033,6 +4057,9 @@ onBeforeUnmount(() => {
                             unit="px"
                           />
                         </div>
+                        </div>
+                        <div class="set-sub">
+                        <div class="set-sub-title">波形外观</div>
                         <div class="row">
                           <span class="lbl">跳动方向</span>
                           <div class="seg grow">
@@ -4057,26 +4084,24 @@ onBeforeUnmount(() => {
                           </div>
                           <span class="val"></span>
                         </div>
-                        <div class="cols">
-                          <div class="row">
-                            <span class="lbl">宽度</span>
-                            <RangeNum
-                              v-model="settings.viz.waveWidth"
-                              :min="60"
-                              :max="100"
-                              :step="5"
-                              unit="%"
-                            />
-                          </div>
-                          <div class="row">
-                            <span class="lbl">段数</span>
-                            <RangeNum
-                              v-model="settings.viz.waveBands"
-                              :min="16"
-                              :max="96"
-                              :step="8"
-                            />
-                          </div>
+                        <div class="row">
+                          <span class="lbl">宽度</span>
+                          <RangeNum
+                            v-model="settings.viz.waveWidth"
+                            :min="60"
+                            :max="100"
+                            :step="5"
+                            unit="%"
+                          />
+                        </div>
+                        <div class="row">
+                          <span class="lbl">段数</span>
+                          <RangeNum
+                            v-model="settings.viz.waveBands"
+                            :min="16"
+                            :max="96"
+                            :step="8"
+                          />
                         </div>
                         <div class="cols">
                           <div class="row">
@@ -4184,8 +4209,11 @@ onBeforeUnmount(() => {
                             <i></i>
                           </label>
                         </div>
+                      </div>
                       </Collapse>
 
+                      <div class="set-sub">
+                      <div class="set-sub-title">响应</div>
                       <div class="row">
                         <span class="lbl">响应</span>
                         <div class="seg grow">
@@ -4204,11 +4232,14 @@ onBeforeUnmount(() => {
                         </div>
                         <span class="val"></span>
                       </div>
+                      </div>
                     </Collapse>
+                    </div>
                   </template>
 
                   <!-- -------------------------------------------- 歌词信息 -->
                   <template v-else-if="lookTab === 'info'">
+                    <div class="set-card">
                     <div class="swrow single">
                       <label class="switch">
                         <span>显示歌词信息</span>
@@ -4350,10 +4381,12 @@ onBeforeUnmount(() => {
                         <span class="val"></span>
                       </div>
                     </Collapse>
+                    </div>
                   </template>
 
                   <!-- -------------------------------------------- 媒体控件 -->
                   <template v-else>
+                    <div class="set-card">
                     <div class="swrow single">
                       <label class="switch">
                         <span>显示媒体控件</span>
@@ -4545,6 +4578,7 @@ onBeforeUnmount(() => {
                         </label>
                       </div>
                     </Collapse>
+                    </div>
                   </template>
                 </div>
               </transition>
@@ -4577,6 +4611,7 @@ onBeforeUnmount(() => {
               <transition name="lk" mode="out-in">
                 <div :key="trayTab" class="lkpane">
                   <template v-if="trayTab === 'general'">
+                    <div class="set-card">
                     <Collapse :show="settings.tray.on">
                       <div class="row">
                         <span class="lbl">显示屏幕</span>
@@ -4625,9 +4660,11 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                     </Collapse>
+                    </div>
                   </template>
 
                   <template v-else-if="trayTab === 'place'">
+                    <div class="set-card">
                     <h3>摆放</h3>
                     <div class="swrow single">
                       <label class="switch">
@@ -4667,7 +4704,9 @@ onBeforeUnmount(() => {
                     <p class="hint">
                       避让开着时「摆放位置」是倾向：先在那一带附近找空档，实在没有才退回那一段。
                     </p>
+                    </div>
 
+                    <div class="set-card">
                     <h3>尺寸</h3>
                     <div class="cols">
                       <div class="row">
@@ -4719,9 +4758,11 @@ onBeforeUnmount(() => {
                       <button class="mini" @click="retryTray">立即识别一次</button>
                     </div>
                     <p class="hint">建议打开「显示底色」开关后再调整相关设置。</p>
+                    </div>
                   </template>
 
                   <template v-else>
+                    <div class="set-card">
                     <h3>字体</h3>
                     <div class="row">
                       <span class="lbl">字体</span>
@@ -4754,6 +4795,8 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
 
+                    </div>
+                    <div class="set-card">
                     <h3>颜色</h3>
                     <div class="row">
                       <span class="lbl">字色</span>
@@ -4841,6 +4884,8 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
 
+                    </div>
+                    <div class="set-card">
                     <h3>显示内容</h3>
                     <div class="row">
                       <span class="lbl">歌词行数</span>
@@ -4969,6 +5014,8 @@ onBeforeUnmount(() => {
                       <span class="val"></span>
                     </div>
 
+                    </div>
+                    <div class="set-card">
                     <h3>排版</h3>
                     <div class="row">
                       <span class="lbl">超长处理</span>
@@ -5035,6 +5082,7 @@ onBeforeUnmount(() => {
                       </div>
                       <p class="hint">「向上」= 新的一句从下面推上来。</p>
                     </Collapse>
+                    </div>
                   </template>
                 </div>
               </transition>
@@ -6807,6 +6855,47 @@ section > h3:first-child {
 /* 合并原标题后的「音频可视化」开关行：保留原 h3 的上间距 */
 .swrow.single.viz-master {
   margin-top: 24px;
+}
+
+/* ============================================================ 设置卡片
+   歌词面板 / 任务栏歌词分组卡片：用量大停留白，降低密集感 */
+.set-card {
+  background: rgba(255, 255, 255, 0.022);
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  border-radius: 12px;
+  padding: 14px 16px 4px;
+  margin: 0 0 16px;
+}
+
+.set-card > h3 {
+  margin: 0 0 12px;
+}
+
+.set-card .row {
+  min-height: 34px;
+  margin-bottom: 12px;
+}
+
+.set-card .swrow.single {
+  margin-top: 0;
+  margin-bottom: 12px;
+}
+
+.set-card > .hint:last-child {
+  margin-bottom: 10px;
+}
+
+.set-sub {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.set-sub-title {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: rgba(255, 255, 255, 0.36);
+  margin: 0 0 10px;
 }
 
 .switch input {
