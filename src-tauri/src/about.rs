@@ -306,6 +306,12 @@ mod tests {
         assert!(is_newer("v26.12_1", "26.11_9"));
         assert!(is_newer("27.1_1", "26.12_15"));
         assert!(is_newer("2027.1_1", "2026.12_15"));
+        // 新规则：年份.月份_编译号（月份补零）与发布时间/远端 tag 比对
+        assert!(is_newer("v27.01_2", "27.01_1"));
+        assert!(!is_newer("v27.01_1", "27.01_1"));
+        assert!(!is_newer("v27.01_1", "27.1.1"));
+        assert!(is_newer("v27.01_1", "26.12_61"));
+        assert!(!is_newer("v26.12_61", "27.01_1"));
         // 点号版（exe 文件属性那种写法）和带下划线的等价
         assert!(!is_newer("26.11.2", "26.11_2"));
         // 老式语义仍然可用
@@ -326,6 +332,13 @@ mod tests {
         // 位不够时补 0：26.11 和 26.11_0 是同一个版本
         assert_eq!(ver_cmp("26.11", "26.11_0"), Ordering::Equal);
         assert_eq!(ver_cmp("27.1_1", "26.12_15"), Ordering::Greater);
+        // 27.01_1（APP_VERSION）与 27.1.1（semver）等价；跨年号升级正常
+        assert_eq!(ver_cmp("27.01_1", "27.1.1"), Ordering::Equal);
+        assert_eq!(ver_cmp("v27.01_1", "27.01_1"), Ordering::Equal);
+        assert_eq!(ver_cmp("27.01_1", "26.12_61"), Ordering::Greater);
+        assert_eq!(ver_cmp("26.12_61", "27.01_1"), Ordering::Less);
+        assert_eq!(ver_cmp("27.01_2", "27.01_1"), Ordering::Greater);
+        assert_eq!(ver_cmp("27.02_1", "27.01_9"), Ordering::Greater);
     }
 
     /// APP_VERSION（如 27.01_1）和 Cargo.toml 的 package.version（合法 semver，如 27.1.1）
