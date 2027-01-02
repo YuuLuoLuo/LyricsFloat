@@ -6977,9 +6977,26 @@ section > h3:first-child {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin: -2px 0 10px;
-  padding: 6px 0 4px;
-  background: linear-gradient(rgba(22, 24, 30, 0.96), rgba(22, 24, 30, 0.9) 80%, rgba(22, 24, 30, 0));
+  margin: -2px 0 12px;
+  padding: 6px 0 8px;
+  background: linear-gradient(rgba(22, 24, 30, 0.97), rgba(22, 24, 30, 0.92) 78%, rgba(22, 24, 30, 0));
+  -webkit-backdrop-filter: blur(12px) saturate(1.12);
+  backdrop-filter: blur(12px) saturate(1.12);
+}
+
+/* 底部渐变模糊：模糊向下延伸并渐隐，防止滚动内容从通知底部透出 */
+.upd-sticky::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 16px;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(10px) saturate(1.1);
+  backdrop-filter: blur(10px) saturate(1.1);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
 }
 
 .upd-banner {

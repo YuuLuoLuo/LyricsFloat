@@ -19,7 +19,7 @@ pub(crate) const REPO: &str = "YuuLuoLuo/LyricsFloat";
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "26.12_61";
+pub const APP_VERSION: &str = "27.01_1";
 
 /// 详细日志：把每一拍的时间线细节写进 session.log（见 player.rs 的 `diag_sync`
 /// 与前端 player.ts 的 `diagSync`），用来查"歌词时快时慢"这类只有数字能讲清的问题。
@@ -328,13 +328,16 @@ mod tests {
         assert_eq!(ver_cmp("27.1_1", "26.12_15"), Ordering::Greater);
     }
 
-    /// APP_VERSION 和 Cargo.toml 的 package.version 必须对得上，
-    /// 否则"关于"页显示 26.11_2、exe 属性却是别的数，发版时容易搞错。
+    /// APP_VERSION（如 27.01_1）和 Cargo.toml 的 package.version（合法 semver，如 27.1.1）
+    /// 数值必须对得上：月份补零导致两者的字符串不同，按数值比较。
     #[test]
     fn version_matches_cargo() {
-        let cargo = env!("CARGO_PKG_VERSION"); // 例如 "26.11.2"
-        let dotted = APP_VERSION.replace('_', ".");
-        assert_eq!(cargo, dotted, "请同步修改 src-tauri/Cargo.toml 的 version");
+        let cargo = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            parse_ver(APP_VERSION),
+            parse_ver(cargo),
+            "请同步修改 src-tauri/Cargo.toml 的 version"
+        );
     }
 
     #[test]
