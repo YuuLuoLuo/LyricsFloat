@@ -88,18 +88,6 @@ pub fn game_is_on() -> bool {
 ///
 /// 和 `game_is_on` 分开：游戏模式本身不关任务栏歌词（默认还留着），
 /// 只有用户在全局或单个程序上勾了「关闭任务栏歌词」才关。
-/// 当前游戏是否要求关闭词板（和 game_hides_tray 同一套判定）。
-pub fn game_hides_board() -> bool {
-    if !ON.load(Ordering::Relaxed) {
-        return false;
-    }
-    let cur = CUR.lock().map(|g| g.clone()).unwrap_or_default();
-    if cur.is_empty() {
-        return false;
-    }
-    HIDE.lock().map(|g| g.iter().any(|x| *x == cur)).unwrap_or(false)
-}
-
 pub fn game_hides_tray() -> bool {
     if !ON.load(Ordering::Relaxed) {
         return false;

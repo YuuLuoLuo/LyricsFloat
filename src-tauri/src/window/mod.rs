@@ -22,6 +22,12 @@ pub(crate) static TRAY_ON: AtomicBool = AtomicBool::new(true);
 pub(crate) static HIDE_IDLE: AtomicBool = AtomicBool::new(true);
 /// 词板 WebView 当前是否处于挂起状态
 static BOARD_SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// 延迟挂起代次：每次状态变化 +1，等待中的挂起线程看到代次变了就放弃
+static SUSPEND_GEN: AtomicU64 = AtomicU64::new(0);
+/// 隐藏后多久才真正 TrySuspend。TrySuspend 是异步的，若紧接着又恢复（暂停/切歌/重开
+/// 网易云），Resume 会和它抢跑，页面就被冻住（音频可视化、歌词全部停住）——
+/// 所以短暂停放不挂起，只有持续空闲一段时间才释放内存
+const SUSPEND_DELAY_MS: u64 = 2500;
 /// 临时显形的截止时刻（epoch ms）。设置页拖宽高时反复刷新，
 /// 悬停轮询看到还没过期就不收起 —— 调尺寸时能看清面板的边界。
 pub(crate) static PEEK_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -111,46 +117,54 @@ fn board(app: &AppHandle) -> Option<WebviewWindow> {
 /// - 歌词面板总开关关了 → 挂起；
 /// - 无播放空闲（开着「无播放时关闭词板」且词板已停放/隐藏）且设置窗没打开 → 挂起；
 /// - 开始播放 / 打开设置窗 / 托盘或设置重新打开面板时恢复。
-pub(crate) fn refresh_board_suspend(app: &AppHandle) {
-    let Some(win) = board(app) else { return };
+fn should_suspend_board(app: &AppHandle) -> bool {
+    if !BOARD_ON.load(Ordering::Relaxed) {
+        return true;
+    }
     let settings_visible = app
         .get_webview_window("settings")
         .map(|w| w.is_visible().unwrap_or(false))
         .unwrap_or(false);
-    let has_track = crate::player::now_playing().is_some();
-    let suspend = if !BOARD_ON.load(Ordering::Relaxed) {
-        true
-    } else {
-        !settings_visible
-            && HIDE_IDLE.load(Ordering::Relaxed)
-            && PARKED.load(Ordering::Relaxed)
-            && !has_track
-    };
-    if suspend != BOARD_SUSPENDED.swap(suspend, Ordering::SeqCst) {
-        set_webview_suspended(&win, suspend);
-        crate::logbuf::info(if suspend {
-            "词板 WebView 挂起（释放内存）"
-        } else {
-            "词板 WebView 恢复运行"
+    !settings_visible
+        && HIDE_IDLE.load(Ordering::Relaxed)
+        && PARKED.load(Ordering::Relaxed)
+        && crate::player::now_playing().is_none()
+}
+
+pub(crate) fn refresh_board_suspend(app: &AppHandle) {
+    let Some(win) = board(app) else { return };
+    if should_suspend_board(app) {
+        // 已经挂起 / 已有等待中的挂起线程就什么都不做
+        if BOARD_SUSPENDED.load(Ordering::SeqCst) {
+            return;
+        }
+        let gen = SUSPEND_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(SUSPEND_DELAY_MS));
+            if SUSPEND_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if !should_suspend_board(&app2) {
+                return;
+            }
+            let Some(win) = board(&app2) else { return };
+            if !BOARD_SUSPENDED.swap(true, Ordering::SeqCst) {
+                set_webview_suspended(&win, true);
+                crate::logbuf::info("词板 WebView 挂起（释放内存）");
+            }
         });
+    } else {
+        // 取消尚未执行的挂起，并恢复已挂起的页面
+        SUSPEND_GEN.fetch_add(1, Ordering::SeqCst);
+        if BOARD_SUSPENDED.swap(false, Ordering::SeqCst) {
+            set_webview_suspended(&win, false);
+            crate::logbuf::info("词板 WebView 恢复运行");
+        }
     }
 }
 
-pub(crate) fn note_track_presence(app: &AppHandle, has_track: bool) {
-    // 「无播放时关闭词板」由后端直接落地：词板前端可能被挂起或还没跑到 watch，
-    // 只靠前端 900ms 的防抖会在停播时先闪一下示例文本、早启动时干脆不收起。
-    if BOARD_ON.load(Ordering::Relaxed)
-        && HIDE_IDLE.load(Ordering::Relaxed)
-        && !crate::game::game_hides_board()
-    {
-        if !has_track {
-            if !PARKED.load(Ordering::Relaxed) {
-                set_board_parked(app.clone(), true);
-            }
-        } else if PARKED.load(Ordering::Relaxed) {
-            set_board_parked(app.clone(), false);
-        }
-    }
+pub(crate) fn note_track_presence(app: &AppHandle, _has_track: bool) {
     refresh_board_suspend(app);
 }
 
@@ -177,33 +191,12 @@ pub(crate) fn init_from_settings() {
 #[tauri::command]
 pub fn board_enabled_changed(app: AppHandle, on: bool) {
     BOARD_ON.store(on, Ordering::Relaxed);
-    // 总开关重新打开时，若当前无播放且开着「无播放时关闭词板」，保持停放状态：
-    // 否则一开会把词板以“未在播放/示例文本”的样子放出来，直到下次切开关才收回去
-    if on
-        && HIDE_IDLE.load(Ordering::Relaxed)
-        && crate::player::now_playing().is_none()
-        && !crate::game::game_hides_board()
-        && !PARKED.load(Ordering::Relaxed)
-    {
-        set_board_parked(app.clone(), true);
-    }
     refresh_board_suspend(&app);
 }
 
 #[tauri::command]
 pub fn board_hide_idle_changed(app: AppHandle, hide: bool) {
     HIDE_IDLE.store(hide, Ordering::Relaxed);
-    // 开关本身立即生效：打开时无播放就马上收起，关闭时把因无播放藏起来的放出来
-    if BOARD_ON.load(Ordering::Relaxed) && !crate::game::game_hides_board() {
-        let has_track = crate::player::now_playing().is_some();
-        if hide && !has_track {
-            if !PARKED.load(Ordering::Relaxed) {
-                set_board_parked(app.clone(), true);
-            }
-        } else if !hide && PARKED.load(Ordering::Relaxed) {
-            set_board_parked(app.clone(), false);
-        }
-    }
     refresh_board_suspend(&app);
 }
 
@@ -615,6 +608,12 @@ fn set_webview_suspended(win: &WebviewWindow, suspend: bool) {
                     let _ = c3.TrySuspend(&handler);
                 } else {
                     let _ = c3.Resume();
+                    // TrySuspend 是异步的：极端情况下它刚完成挂起、把 Resume 吃掉，
+                    // 这里再确认并补一次，否则页面会停在冻结态
+                    let mut sus = windows_core::BOOL(0);
+                    if c3.IsSuspended(&mut sus).is_ok() && sus.as_bool() {
+                        let _ = c3.Resume();
+                    }
                 }
             }
             if let Ok(c19) = core.cast::<ICoreWebView2_19>() {
@@ -652,6 +651,9 @@ pub fn set_board_parked(app: AppHandle, parked: bool) {
         let _ = win.hide();
         crate::logbuf::info("词板已隐藏（无播放/无歌词）");
     } else {
+        // 恢复显示：先取消挂起状态（含等待中的挂起线程），再 Resume + show
+        SUSPEND_GEN.fetch_add(1, Ordering::SeqCst);
+        BOARD_SUSPENDED.store(false, Ordering::SeqCst);
         set_webview_suspended(&win, false);
         let _ = win.show();
         // show() 会让 tao 整份重写 GWL_STYLE / GWL_EXSTYLE，
