@@ -177,6 +177,16 @@ pub(crate) fn init_from_settings() {
 #[tauri::command]
 pub fn board_enabled_changed(app: AppHandle, on: bool) {
     BOARD_ON.store(on, Ordering::Relaxed);
+    // 总开关重新打开时，若当前无播放且开着「无播放时关闭词板」，保持停放状态：
+    // 否则一开会把词板以“未在播放/示例文本”的样子放出来，直到下次切开关才收回去
+    if on
+        && HIDE_IDLE.load(Ordering::Relaxed)
+        && crate::player::now_playing().is_none()
+        && !crate::game::game_hides_board()
+        && !PARKED.load(Ordering::Relaxed)
+    {
+        set_board_parked(app.clone(), true);
+    }
     refresh_board_suspend(&app);
 }
 

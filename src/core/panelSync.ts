@@ -30,9 +30,11 @@ export function vizCfg(forceOff = false) {
 export async function applyBoardOn(on: boolean): Promise<void> {
   if (!isTauri) return
   await vizConfigure(vizCfg(!on))
-  await setBoardParked(!on)
-  // 词板 WebView 挂起由 Rust 统一判定（总开关关闭 / 空闲且设置窗关闭），不再看任务栏开关
+  // 打开总开关时如果无播放且开着「无播放时关闭词板」，保持停放（不把示例文本放出来）
+  const park = !on || (settings.behavior.hideWhenIdle && !runtime.trackTitle)
+  // 先告诉 Rust 总开关状态（它也会按无播放保持隐藏），再落地停放，避免先闪一下窗口
   await boardEnabledChanged(on)
+  await setBoardParked(park)
 }
 
 /** 任务栏歌词总开关：关掉＝拆掉原生窗口释放内存，开＝重建并摆回去 */

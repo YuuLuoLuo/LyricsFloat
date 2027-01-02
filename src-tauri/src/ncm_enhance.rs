@@ -878,8 +878,10 @@ pub fn apply_to_snapshot(np: &mut NowPlaying) -> bool {
     apply_to_snapshot_inner(np, &mut g)
 }
 
-/// 没有 SMTC 会话时（例如网易云未注册 SMTC），若插件已连接、在播且播放来源允许网易云，
-/// 由插件数据单独造一份快照。
+/// 没有 SMTC 会话时（例如网易云未注册 SMTC，或暂停时会话消失），只要插件已连接、
+/// 有曲目且播放来源允许网易云，就由插件数据单独造一份快照。
+/// 暂停/未播放也合成：音乐软件还开着、有曲目时词板应停在暂停态（交给「暂停时隐藏」等
+/// 自己的规则处理），只有关掉音乐软件 / 插件断开才算无播放。
 pub fn synth_snapshot(pref_allows_ncm: bool) -> Option<NowPlaying> {
     let mut g = inner().lock().ok()?;
     let file_exists = plugin_exists(&g.plugin_path);
@@ -895,7 +897,7 @@ pub fn synth_snapshot(pref_allows_ncm: bool) -> Option<NowPlaying> {
         return None;
     }
     let (track, state) = match (g.track.clone(), g.state.as_ref()) {
-        (Some(t), Some(s)) if s.playing => (t, s.clone()),
+        (Some(t), Some(s)) => (t, s.clone()),
         _ => return None,
     };
     let pos = state.pos_now() / 1000.0;
@@ -910,7 +912,7 @@ pub fn synth_snapshot(pref_allows_ncm: bool) -> Option<NowPlaying> {
         position: pos,
         raw_position: pos,
         age: 0.0,
-        playing: true,
+        playing: state.playing,
         fresh: true,
         stale: false,
         estimated: false,
