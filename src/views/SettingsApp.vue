@@ -3385,7 +3385,7 @@ onBeforeUnmount(() => {
                           />
                           <i></i>
                         </label>
-                        <template v-if="settings.behavior.hideOnPause">
+                        <div v-if="settings.behavior.hideOnPause" class="numgrp">
                           <span class="lbl auto">延迟</span>
                           <input
                             class="num"
@@ -3397,7 +3397,7 @@ onBeforeUnmount(() => {
                             @change="onPauseDelayInput"
                           />
                           <span class="val unit">秒</span>
-                        </template>
+                        </div>
                       </div>
                       <div class="paircell">
                         <label class="switch">
@@ -3413,7 +3413,7 @@ onBeforeUnmount(() => {
                           />
                           <i></i>
                         </label>
-                        <template v-if="settings.behavior.hideOnPauseHover">
+                        <div v-if="settings.behavior.hideOnPauseHover" class="numgrp">
                           <span class="lbl auto">悬停</span>
                           <input
                             class="num"
@@ -3426,7 +3426,7 @@ onBeforeUnmount(() => {
                             @change="onHoverSecChange"
                           />
                           <span class="val unit">秒</span>
-                        </template>
+                        </div>
                       </div>
                     </div>
                     <Collapse :show="settings.behavior.hideOnPause">
@@ -3948,10 +3948,9 @@ onBeforeUnmount(() => {
                       </div>
                     </Collapse>
 
-                    <h3>音频可视化</h3>
-                    <div class="swrow single">
+                    <div class="swrow single viz-master">
                       <label class="switch">
-                        <span>音乐响应（跟随系统声音）</span>
+                        <span>音频可视化</span>
                         <input v-model="settings.viz.on" type="checkbox" />
                         <i></i>
                       </label>
@@ -4499,16 +4498,17 @@ onBeforeUnmount(() => {
                               />
                               <i></i>
                             </label>
-                            <input
-                              v-if="settings.media.clickDelay"
-                              v-model.number="settings.media.clickDelaySec"
-                              class="num"
-                              type="number"
-                              min="0"
-                              max="30"
-                              step="0.1"
-                            />
-                            <span v-if="settings.media.clickDelay" class="val unit">秒</span>
+                            <div v-if="settings.media.clickDelay" class="numgrp">
+                              <input
+                                v-model.number="settings.media.clickDelaySec"
+                                class="num"
+                                type="number"
+                                min="0"
+                                max="30"
+                                step="0.1"
+                              />
+                              <span class="val unit">秒</span>
+                            </div>
                           </template>
                         </div>
                       </div>
@@ -4609,7 +4609,7 @@ onBeforeUnmount(() => {
                             <input v-model="settings.tray.pauseHide" type="checkbox" />
                             <i></i>
                           </label>
-                          <template v-if="settings.tray.pauseHide">
+                          <div v-if="settings.tray.pauseHide" class="numgrp">
                             <span class="lbl auto">延迟</span>
                             <input
                               class="num"
@@ -4621,7 +4621,7 @@ onBeforeUnmount(() => {
                               @change="onTrayDelayChange"
                             />
                             <span class="val unit">秒</span>
-                          </template>
+                          </div>
                         </div>
                       </div>
                     </Collapse>
@@ -6736,8 +6736,22 @@ section > h3:first-child {
 .paircell {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
   min-width: 0;
+}
+
+.paircell .switch span {
+  white-space: nowrap;
+}
+
+/* 开关右边的数值控件组：整体靠列右侧 */
+.numgrp {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  white-space: nowrap;
 }
 
 /* 暂停隐藏那一行：两列都带开关+秒数，收紧间距和数字框宽度免得挤 */
@@ -6746,9 +6760,12 @@ section > h3:first-child {
 }
 
 .pause-row .paircell {
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.pause-row .numgrp {
   gap: 7px;
-  flex-wrap: wrap;
-  row-gap: 6px;
 }
 
 .pause-row .switch {
@@ -6785,6 +6802,11 @@ section > h3:first-child {
 .swrow.single {
   grid-template-columns: 1fr;
   margin-top: 14px;
+}
+
+/* 合并原标题后的「音频可视化」开关行：保留原 h3 的上间距 */
+.swrow.single.viz-master {
+  margin-top: 24px;
 }
 
 .switch input {
