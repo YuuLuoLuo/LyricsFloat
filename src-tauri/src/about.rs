@@ -19,7 +19,7 @@ pub(crate) const REPO: &str = "YuuLuoLuo/LyricsFloat";
 /// 注意：exe 的文件属性（ProductVersion / FileVersion）走的是资源格式里
 /// 的数字四段，写不了下划线，所以 Cargo.toml / tauri.conf.json 里同步写成
 /// `26.11.2`（点号版，语义完全一样），下面 `version_matches_cargo` 测试守着两边不走样。
-pub const APP_VERSION: &str = "27.01_1";
+pub const APP_VERSION: &str = "27.01_2";
 
 /// 详细日志：把每一拍的时间线细节写进 session.log（见 player.rs 的 `diag_sync`
 /// 与前端 player.ts 的 `diagSync`），用来查"歌词时快时慢"这类只有数字能讲清的问题。
@@ -332,7 +332,7 @@ mod tests {
         // 位不够时补 0：26.11 和 26.11_0 是同一个版本
         assert_eq!(ver_cmp("26.11", "26.11_0"), Ordering::Equal);
         assert_eq!(ver_cmp("27.1_1", "26.12_15"), Ordering::Greater);
-        // 27.01_1（APP_VERSION）与 27.1.1（semver）等价；跨年号升级正常
+        // 27.01_1（APP_VERSION 写法）与 27.1.1（semver）等价；跨年号升级正常
         assert_eq!(ver_cmp("27.01_1", "27.1.1"), Ordering::Equal);
         assert_eq!(ver_cmp("v27.01_1", "27.01_1"), Ordering::Equal);
         assert_eq!(ver_cmp("27.01_1", "26.12_61"), Ordering::Greater);
@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(ver_cmp("27.02_1", "27.01_9"), Ordering::Greater);
     }
 
-    /// APP_VERSION（如 27.01_1）和 Cargo.toml 的 package.version（合法 semver，如 27.1.1）
+    /// APP_VERSION（如 27.01_2）和 Cargo.toml 的 package.version（合法 semver，如 27.1.1）
     /// 数值必须对得上：月份补零导致两者的字符串不同，按数值比较。
     #[test]
     fn version_matches_cargo() {

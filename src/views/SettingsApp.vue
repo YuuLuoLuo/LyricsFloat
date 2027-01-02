@@ -6977,26 +6977,44 @@ section > h3:first-child {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin: -2px 0 12px;
-  padding: 6px 0 8px;
-  background: linear-gradient(rgba(22, 24, 30, 0.97), rgba(22, 24, 30, 0.92) 78%, rgba(22, 24, 30, 0));
-  -webkit-backdrop-filter: blur(12px) saturate(1.12);
-  backdrop-filter: blur(12px) saturate(1.12);
+  /* 负边距抵消 .scroll 的左右内边距（右多留 9px 覆盖滚动条），让模糊铺满整个顶部 */
+  margin: -2px -35px 12px -26px;
+  padding: 6px 35px 0 26px;
 }
 
-/* 底部渐变模糊：模糊向下延伸并渐隐，防止滚动内容从通知底部透出 */
-.upd-sticky::after {
+/* 整宽顶部模糊层：卡片下方一整块，底部用 mask 渐隐（多停靠点近似 ease-out），无硬边 */
+.upd-sticky::before {
   content: "";
   position: absolute;
   left: 0;
   right: 0;
-  top: 100%;
-  height: 16px;
+  top: -6px;
+  bottom: -34px;
+  z-index: -1;
   pointer-events: none;
-  -webkit-backdrop-filter: blur(10px) saturate(1.1);
-  backdrop-filter: blur(10px) saturate(1.1);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, transparent 100%);
+  background: linear-gradient(
+    to bottom,
+    rgba(22, 24, 30, 0.86) 0%,
+    rgba(22, 24, 30, 0.82) calc(100% - 36px),
+    rgba(22, 24, 30, 0.5) calc(100% - 18px),
+    rgba(22, 24, 30, 0) 100%
+  );
+  -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  backdrop-filter: blur(16px) saturate(1.15);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 36px),
+    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 36px),
+    rgba(0, 0, 0, 0.55) calc(100% - 18px),
+    transparent 100%
+  );
 }
 
 .upd-banner {
