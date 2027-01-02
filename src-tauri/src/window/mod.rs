@@ -197,6 +197,16 @@ pub fn board_enabled_changed(app: AppHandle, on: bool) {
 #[tauri::command]
 pub fn board_hide_idle_changed(app: AppHandle, hide: bool) {
     HIDE_IDLE.store(hide, Ordering::Relaxed);
+    // 关掉「无播放时关闭词板」：词板若正因无播放停放着，立刻放出来。
+    // 词板 WebView 挂起时前端 watch 不会跑，只靠同步会一直不出现；打开开关不在这里收，
+    // 仍交给词板前端防抖（避免短时间 hide/show 与 WebView 挂起抢跑）。
+    if !hide
+        && PARKED.load(Ordering::Relaxed)
+        && BOARD_ON.load(Ordering::Relaxed)
+        && !crate::game::game_hides_board()
+    {
+        set_board_parked(app.clone(), false);
+    }
     refresh_board_suspend(&app);
 }
 
