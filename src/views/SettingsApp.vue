@@ -4611,8 +4611,8 @@ onBeforeUnmount(() => {
               <transition name="lk" mode="out-in">
                 <div :key="trayTab" class="lkpane">
                   <template v-if="trayTab === 'general'">
-                    <div class="set-card">
                     <Collapse :show="settings.tray.on">
+                    <div class="set-card">
                       <div class="row">
                         <span class="lbl">显示屏幕</span>
                         <div class="seg grow">
@@ -4659,8 +4659,8 @@ onBeforeUnmount(() => {
                           </div>
                         </div>
                       </div>
-                    </Collapse>
                     </div>
+                    </Collapse>
                   </template>
 
                   <template v-else-if="trayTab === 'place'">
@@ -6648,7 +6648,24 @@ section > h3:first-child {
 .cols {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 0 26px;
+  gap: 0 18px;
+}
+
+/* 两列并排时每列更窄：收紧行内间距与数字框宽度，保证单位不被裁 */
+.cols .row {
+  gap: 8px;
+}
+
+.cols .rn {
+  gap: 6px;
+}
+
+.cols .rn .num {
+  width: 46px;
+}
+
+.cols .val {
+  width: 28px;
 }
 
 @media (max-width: 760px) {

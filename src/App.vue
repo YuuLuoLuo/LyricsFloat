@@ -114,7 +114,10 @@ function parkWant(): boolean {
 
 function syncPark(): void {
   const want = parkWant()
-  const immediate = want && ((runtime.gameOn && runtime.gameHide) || !settings.board.on)
+  // 没有曲目（停播/无播放）也立刻收起：后端会在同一拍里隐藏，这里不再等 900ms，
+  // 否则停播后会先闪出示例文本再消失
+  const immediate =
+    want && ((runtime.gameOn && runtime.gameHide) || !settings.board.on || !runtime.trackTitle)
   if (parkTimer) {
     clearTimeout(parkTimer)
     parkTimer = null

@@ -136,7 +136,21 @@ pub(crate) fn refresh_board_suspend(app: &AppHandle) {
     }
 }
 
-pub(crate) fn note_track_presence(app: &AppHandle, _has_track: bool) {
+pub(crate) fn note_track_presence(app: &AppHandle, has_track: bool) {
+    // 「无播放时关闭词板」由后端直接落地：词板前端可能被挂起或还没跑到 watch，
+    // 只靠前端 900ms 的防抖会在停播时先闪一下示例文本、早启动时干脆不收起。
+    if BOARD_ON.load(Ordering::Relaxed)
+        && HIDE_IDLE.load(Ordering::Relaxed)
+        && !crate::game::game_hides_board()
+    {
+        if !has_track {
+            if !PARKED.load(Ordering::Relaxed) {
+                set_board_parked(app.clone(), true);
+            }
+        } else if PARKED.load(Ordering::Relaxed) {
+            set_board_parked(app.clone(), false);
+        }
+    }
     refresh_board_suspend(app);
 }
 
@@ -169,6 +183,17 @@ pub fn board_enabled_changed(app: AppHandle, on: bool) {
 #[tauri::command]
 pub fn board_hide_idle_changed(app: AppHandle, hide: bool) {
     HIDE_IDLE.store(hide, Ordering::Relaxed);
+    // 开关本身立即生效：打开时无播放就马上收起，关闭时把因无播放藏起来的放出来
+    if BOARD_ON.load(Ordering::Relaxed) && !crate::game::game_hides_board() {
+        let has_track = crate::player::now_playing().is_some();
+        if hide && !has_track {
+            if !PARKED.load(Ordering::Relaxed) {
+                set_board_parked(app.clone(), true);
+            }
+        } else if !hide && PARKED.load(Ordering::Relaxed) {
+            set_board_parked(app.clone(), false);
+        }
+    }
     refresh_board_suspend(&app);
 }
 
